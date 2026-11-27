@@ -4,6 +4,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.core.database import init_db
+from app.modules.analytics import models as _analytics_models  # noqa: F401
+from app.modules.analytics.router import router as analytics_router
+from app.modules.analytics.scheduler import analytics_scheduler
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router
@@ -14,7 +17,11 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     _ = settings.resolved_media_dir
     init_db()
-    yield
+    analytics_scheduler.start()
+    try:
+        yield
+    finally:
+        analytics_scheduler.shutdown()
 
 
 def create_app() -> FastAPI:
@@ -40,6 +47,7 @@ def create_app() -> FastAPI:
 
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(facebook_router, prefix="/api/v1")
+    application.include_router(analytics_router, prefix="/api/v1")
     return application
 
 

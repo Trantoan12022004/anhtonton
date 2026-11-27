@@ -101,6 +101,7 @@ class TokenOut(BaseModel):
     is_locked: bool
     locked_at: datetime | None = None
     lock_reason: str | None = None
+    lock_source: str | None = None
     last_error: str | None = None
     last_synced_at: datetime | None = None
     page_count: int = 0

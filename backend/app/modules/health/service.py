@@ -28,8 +28,8 @@ REGISTERED_MODULES: list[ModuleSummary] = [
     ModuleSummary(
         id="analytics",
         name="Fanpage Analytics",
-        status="planned",
-        description="Thống kê lượt tiếp cận, tương tác và tăng trưởng đa Fanpage.",
+        status="active",
+        description="Thống kê Fanpage, danh sách Reels, biểu đồ tăng trưởng view, trạng thái khóa Page & Auto-Sync.",
     ),
     ModuleSummary(
         id="autopost",

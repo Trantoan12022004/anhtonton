@@ -46,6 +46,7 @@ class FbToken(Base):
     is_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     lock_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lock_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
