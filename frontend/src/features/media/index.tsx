@@ -17,9 +17,11 @@ import {
   formatFileSize,
   updateMediaSettings,
 } from "../../shared/components/media";
+import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 
 type StudioSection =
   | { kind: "folder"; folderId: number }
+  | { kind: "dir_path"; dirPath: string }
   | { kind: "reels_downloader" };
 
 export function MediaStudioModule() {
@@ -113,6 +115,22 @@ export function MediaStudioModule() {
     addFolderMutation.mutate({ name: name.trim(), dirPath: picked.trim() });
   };
 
+  const handleOpenFolderFromDownloader = (dirPath?: string) => {
+    if (dirPath) {
+      const matched = folders.find((f) => f.dir_path.toLowerCase() === dirPath.toLowerCase());
+      if (matched) {
+        setSection({ kind: "folder", folderId: matched.id });
+      } else {
+        setSection({ kind: "dir_path", dirPath });
+      }
+      return;
+    }
+    const defaultReels = folders.find((f) => f.slug === "reels_download") ?? folders[0];
+    if (defaultReels) {
+      setSection({ kind: "folder", folderId: defaultReels.id });
+    }
+  };
+
   const activeFolder =
     section?.kind === "folder" ? folders.find((f) => f.id === section.folderId) ?? null : null;
 
@@ -123,11 +141,19 @@ export function MediaStudioModule() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">Media Studio</h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Kho quản lý video cục bộ (xem frame đầu, hover zoom, trình phát preview dùng chung) và bộ công cụ xử lý media.
+            Kho quản lý video cục bộ (xem frame đầu, hover zoom, trình phát preview dùng chung) và công cụ tải Reels chất lượng cao nhất.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSection({ kind: "reels_downloader" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+          >
+            <Download className="h-4 w-4" />
+            Tải Reels Facebook
+          </button>
           <button
             type="button"
             onClick={() => void handlePickReelsDir()}
@@ -239,16 +265,13 @@ export function MediaStudioModule() {
               onClick={() => setSection({ kind: "reels_downloader" })}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                 section?.kind === "reels_downloader"
-                  ? "bg-indigo-600/20 text-indigo-200"
+                  ? "bg-emerald-600/20 text-emerald-200"
                   : "text-zinc-300 hover:bg-zinc-800/70"
               }`}
             >
               <span className="flex items-center gap-2">
                 <Download className="h-4 w-4 text-emerald-400" />
                 <span>Tải Reels Facebook</span>
-              </span>
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                Nhánh 2
               </span>
             </button>
           </div>
@@ -257,21 +280,9 @@ export function MediaStudioModule() {
         {/* Right Main Content */}
         <div>
           {section?.kind === "reels_downloader" ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-12 text-center">
-              <div className="rounded-xl bg-zinc-900 p-3 text-emerald-400">
-                <Download className="h-6 w-6" />
-              </div>
-              <h2 className="mt-4 text-lg font-semibold text-white">
-                Tải Reels Facebook &amp; API tải video dùng chung
-              </h2>
-              <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-400">
-                Tính năng phụ này sẽ được triển khai ngay ở nhánh con tiếp theo{" "}
-                <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-indigo-300">
-                  feat/media-reels-download
-                </code>{" "}
-                sau khi bạn kiểm tra ổn phần Thư viện &amp; Preview Video dùng chung.
-              </p>
-            </div>
+            <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
+          ) : section?.kind === "dir_path" ? (
+            <VideoListBrowser dirPath={section.dirPath} />
           ) : activeFolder ? (
             <VideoListBrowser
               folderId={activeFolder.id}

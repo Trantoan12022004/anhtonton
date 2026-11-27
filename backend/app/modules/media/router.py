@@ -1,12 +1,16 @@
+import asyncio
 from pathlib import Path
 from typing import Iterator
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import get_db
 from app.modules.media import service
+from app.modules.media.downloader import VideoDownloader, get_video_downloader
 from app.modules.media.schemas import (
+    DownloadCreateRequest,
+    DownloadJobOut,
     MediaFolderCreate,
     MediaFolderOut,
     MediaSettingsOut,
@@ -22,6 +26,7 @@ from app.modules.media.video_utils import guess_video_mime
 router = APIRouter(prefix="/media", tags=["Media Studio"])
 
 CHUNK_SIZE = 64 * 1024
+_bg_tasks: set[asyncio.Task] = set()
 
 
 def _iter_file_range(path: Path, start: int, end: int) -> Iterator[bytes]:
@@ -175,3 +180,41 @@ def post_delete_videos(
     payload: VideoDeleteRequest, db: Session = Depends(get_db)
 ) -> VideoDeleteResponse:
     return service.delete_videos(db, payload.paths)
+
+
+# --- Shared Video Download API ---
+
+
+@router.post("/downloads", response_model=DownloadJobOut, status_code=status.HTTP_202_ACCEPTED)
+async def post_download_videos(
+    payload: DownloadCreateRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+) -> DownloadJobOut:
+    job = service.create_download_job(db, payload)
+    job_id = job.id
+
+    if inline:
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await service.run_download_job_by_id(job_id, downloader, session_factory=inline_factory)
+        db.expire_all()
+        return service.get_download_job(db, job_id)
+
+    task = asyncio.create_task(service.run_download_job_by_id(job_id, downloader))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return service.get_download_job(db, job_id)
+
+
+@router.get("/downloads", response_model=list[DownloadJobOut])
+def get_download_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[DownloadJobOut]:
+    return service.list_download_jobs(db, limit=limit)
+
+
+@router.get("/downloads/{job_id}", response_model=DownloadJobOut)
+def get_download_job(job_id: int, db: Session = Depends(get_db)) -> DownloadJobOut:
+    return service.get_download_job(db, job_id)
