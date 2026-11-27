@@ -70,6 +70,24 @@ class Settings(BaseSettings):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    @property
+    def resolved_studio_dir(self) -> Path:
+        path = self.resolved_media_dir / "studio"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_filters_dir(self) -> Path:
+        path = self.resolved_studio_dir / "filters"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_previews_dir(self) -> Path:
+        path = self.resolved_studio_dir / ".previews"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
 
 @lru_cache
 def get_settings() -> Settings:
