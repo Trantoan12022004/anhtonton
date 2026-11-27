@@ -1,10 +1,61 @@
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain } from "electron";
 
 const BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
 
+interface InAppBrowserOptions {
+  title?: string;
+  width?: number;
+  height?: number;
+}
+
 let mainWindow: BrowserWindow | null = null;
+
+function parseSafeHttpUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function openInAppBrowserWindow(rawUrl: string, options?: InAppBrowserOptions): boolean {
+  const safeUrl = parseSafeHttpUrl(rawUrl);
+  if (!safeUrl) return false;
+
+  const popup = new BrowserWindow({
+    width: options?.width ?? 1040,
+    height: options?.height ?? 720,
+    minWidth: 640,
+    minHeight: 480,
+    title: options?.title ?? "Anhtonton Browser",
+    backgroundColor: "#09090b",
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      partition: "persist:in-app-browser",
+    },
+  });
+
+  popup.webContents.setWindowOpenHandler(({ url }) => {
+    const targetUrl = parseSafeHttpUrl(url);
+    if (targetUrl) {
+      void popup.loadURL(targetUrl);
+    }
+    return { action: "deny" };
+  });
+
+  void popup.loadURL(safeUrl);
+  return true;
+}
 
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
@@ -20,6 +71,11 @@ function createMainWindow(): void {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openInAppBrowserWindow(url);
+    return { action: "deny" };
   });
 
   if (!app.isPackaged) {
@@ -56,15 +112,16 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
-  ipcMain.handle("shell:open-external", async (_event, rawUrl: string) => {
-    if (typeof rawUrl !== "string") return false;
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    await shell.openExternal(parsed.toString());
-    return true;
-  });
+  ipcMain.handle(
+    "browser:open-in-app",
+    (_event, rawUrl: string, options?: InAppBrowserOptions) =>
+      openInAppBrowserWindow(rawUrl, options),
+  );
+
+  // Kept for backward compatibility; always opens inside the in-app Chromium popup.
+  ipcMain.handle("shell:open-external", (_event, rawUrl: string) =>
+    openInAppBrowserWindow(rawUrl),
+  );
 }
 
 app.whenReady().then(() => {

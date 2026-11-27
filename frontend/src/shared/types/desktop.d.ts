@@ -8,9 +8,16 @@ export interface DesktopAppInfo {
   backendUrl: string;
 }
 
+export interface InAppBrowserOptions {
+  title?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface DesktopApi {
   getAppInfo: () => Promise<DesktopAppInfo>;
   selectDirectory: () => Promise<string | null>;
+  openInAppBrowser: (url: string, options?: InAppBrowserOptions) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
 }
 

@@ -10,10 +10,18 @@ export interface DesktopAppInfo {
   backendUrl: string;
 }
 
+export interface InAppBrowserOptions {
+  title?: string;
+  width?: number;
+  height?: number;
+}
+
 contextBridge.exposeInMainWorld("desktopApi", {
   getAppInfo: (): Promise<DesktopAppInfo> => ipcRenderer.invoke("app:get-info"),
   selectDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke("dialog:select-directory"),
+  openInAppBrowser: (url: string, options?: InAppBrowserOptions): Promise<boolean> =>
+    ipcRenderer.invoke("browser:open-in-app", url, options),
   openExternal: (url: string): Promise<boolean> =>
-    ipcRenderer.invoke("shell:open-external", url),
+    ipcRenderer.invoke("browser:open-in-app", url),
 });
