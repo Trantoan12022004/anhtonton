@@ -12,6 +12,8 @@ from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
+from app.modules.stories import models as _stories_models  # noqa: F401
+from app.modules.stories.router import router as stories_router
 
 
 @asynccontextmanager
@@ -51,6 +53,7 @@ def create_app() -> FastAPI:
     application.include_router(facebook_router, prefix="/api/v1")
     application.include_router(analytics_router, prefix="/api/v1")
     application.include_router(media_router, prefix="/api/v1")
+    application.include_router(stories_router, prefix="/api/v1")
     return application
 
 
