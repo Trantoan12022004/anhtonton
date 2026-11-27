@@ -1,0 +1,166 @@
+from datetime import datetime
+from typing import Any
+from pydantic import BaseModel, Field
+
+
+class AgyStatusOut(BaseModel):
+    available: bool
+    binary: str
+    version: str | None = None
+    error: str | None = None
+
+
+class StoryConfigOut(BaseModel):
+    api_base_url: str
+    website_domain: str | None = None
+    has_api_token: bool
+    masked_api_token: str | None = None
+    has_upload_token: bool
+    masked_upload_token: str | None = None
+    default_author: str | None = None
+    default_category_id: int | None = None
+    default_tag_ids: list[int] = Field(default_factory=list)
+    story_output_dir: str
+    ai_enabled: bool
+    agy_model: str | None = None
+    auto_download_images: bool
+    auto_translate_en: bool
+    agy_status: AgyStatusOut
+    updated_at: datetime
+
+
+class StoryConfigUpdate(BaseModel):
+    api_base_url: str | None = None
+    website_domain: str | None = None
+    api_token: str | None = None
+    clear_api_token: bool = False
+    upload_token: str | None = None
+    clear_upload_token: bool = False
+    default_author: str | None = None
+    default_category_id: int | None = None
+    clear_default_category: bool = False
+    default_tag_ids: list[int] | None = None
+    story_output_dir: str | None = None
+    ai_enabled: bool | None = None
+    agy_model: str | None = None
+    auto_download_images: bool | None = None
+    auto_translate_en: bool | None = None
+
+
+class CmsCategoryOut(BaseModel):
+    id: int
+    name: str
+
+
+class CmsTagOut(BaseModel):
+    id: int
+    name: str
+
+
+class CmsSeriesOut(BaseModel):
+    id: int
+    name: str
+    slug: str | None = None
+    category_id: int | None = None
+    thumb: str | None = None
+
+
+class CmsMetadataOut(BaseModel):
+    api_base_url: str
+    categories: list[CmsCategoryOut] = Field(default_factory=list)
+    tags: list[CmsTagOut] = Field(default_factory=list)
+    series: list[CmsSeriesOut] = Field(default_factory=list)
+
+
+class SiteProfileOut(BaseModel):
+    id: int
+    domain: str
+    parser_type: str
+    recipe: dict[str, Any] = Field(default_factory=dict)
+    learned_at: datetime
+    updated_at: datetime
+
+
+class StoryElementOut(BaseModel):
+    type: str  # "text" | "heading" | "quote" | "image"
+    text: str | None = None
+    url: str | None = None
+    local_path: str | None = None
+    alt: str | None = None
+
+
+class StoryChapterOut(BaseModel):
+    id: int
+    chapter_number: int
+    title: str
+    source_url: str | None = None
+    featured_image_url: str | None = None
+    word_count: int = 0
+    elements: list[StoryElementOut] = Field(default_factory=list)
+
+
+class StoryScrapeRequest(BaseModel):
+    url: str = Field(..., min_length=8)
+    download_images: bool | None = None
+    translate_to_en: bool | None = None
+    use_ai: bool | None = None
+    force_relearn: bool = False
+    delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
+
+
+class StorySummaryOut(BaseModel):
+    id: int
+    source_url: str
+    source_domain: str
+    parser_used: str
+    detected_language: str
+    was_translated: bool
+    title: str
+    slug: str
+    cover_image_url: str | None = None
+    cover_local_path: str | None = None
+    output_dir: str | None = None
+    total_chapters: int
+    status: str
+    progress_message: str | None = None
+    error_message: str | None = None
+    ai_assisted: bool
+    cms_series_name: str | None = None
+    cms_series_id: int | None = None
+    cms_series_slug: str | None = None
+    first_chapter_url: str | None = None
+    verified: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class StoryDetailOut(StorySummaryOut):
+    publication: dict[str, Any] | None = None
+    chapters: list[StoryChapterOut] = Field(default_factory=list)
+
+
+class StoryPublishRequest(BaseModel):
+    title: str | None = None
+    category_id: int | None = None
+    tag_ids: list[int] | None = None
+    author: str | None = None
+    apply_image_to_all: bool = True
+    upload_images_to_cdn: bool = True
+
+
+class StoryPublishResultOut(BaseModel):
+    story: StoryDetailOut
+    series_id: int | None = None
+    series_name: str | None = None
+    series_slug: str | None = None
+    first_chapter_url: str | None = None
+    published_post_count: int = 0
+    uploaded_images_count: int = 0
+    verified: bool = False
+    message: str
+
+
+class StoryUnpublishOut(BaseModel):
+    story_id: int
+    deleted_posts_count: int
+    message: str

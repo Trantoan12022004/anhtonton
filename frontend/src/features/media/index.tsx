@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BookOpen,
   Download,
   Film,
   Folder,
@@ -18,11 +19,13 @@ import {
   updateMediaSettings,
 } from "../../shared/components/media";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
+import { StoryScraperView } from "./components/story/StoryScraperView";
 
 type StudioSection =
   | { kind: "folder"; folderId: number }
   | { kind: "dir_path"; dirPath: string }
-  | { kind: "reels_downloader" };
+  | { kind: "reels_downloader" }
+  | { kind: "story_scraper" };
 
 export function MediaStudioModule() {
   const queryClient = useQueryClient();
@@ -148,6 +151,14 @@ export function MediaStudioModule() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setSection({ kind: "story_scraper" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-violet-500"
+          >
+            <BookOpen className="h-4 w-4" />
+            Cào &amp; Đăng Truyện
+          </button>
+          <button
+            type="button"
             onClick={() => setSection({ kind: "reels_downloader" })}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
           >
@@ -260,26 +271,44 @@ export function MediaStudioModule() {
             <div className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
               Công cụ Media
             </div>
-            <button
-              type="button"
-              onClick={() => setSection({ kind: "reels_downloader" })}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
-                section?.kind === "reels_downloader"
-                  ? "bg-emerald-600/20 text-emerald-200"
-                  : "text-zinc-300 hover:bg-zinc-800/70"
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <Download className="h-4 w-4 text-emerald-400" />
-                <span>Tải Reels Facebook</span>
-              </span>
-            </button>
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setSection({ kind: "reels_downloader" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "reels_downloader"
+                    ? "bg-emerald-600/20 text-emerald-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Download className="h-4 w-4 text-emerald-400" />
+                  <span>Tải Reels Facebook</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection({ kind: "story_scraper" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "story_scraper"
+                    ? "bg-violet-600/20 text-violet-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <BookOpen className="h-4 w-4 text-violet-400" />
+                  <span>Cào &amp; Đăng Truyện</span>
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "reels_downloader" ? (
+          {section?.kind === "story_scraper" ? (
+            <StoryScraperView />
+          ) : section?.kind === "reels_downloader" ? (
             <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
           ) : section?.kind === "dir_path" ? (
             <VideoListBrowser dirPath={section.dirPath} />
