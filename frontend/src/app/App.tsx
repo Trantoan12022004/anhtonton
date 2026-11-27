@@ -10,6 +10,7 @@ import {
 import { SystemOverview } from "../features/system";
 import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
+import { MediaStudioModule } from "../features/media";
 
 type NavItemId = "system" | "facebook" | "analytics" | "autopost" | "media";
 
@@ -55,7 +56,7 @@ const NAV_ITEMS: NavItem[] = [
     label: "Media Studio",
     branch: "feat/media-studio",
     icon: <Film className="h-4 w-4" />,
-    ready: false,
+    ready: true,
   },
 ];
 
@@ -119,6 +120,8 @@ export function App() {
           <FacebookPagesModule />
         ) : activeNav === "analytics" ? (
           <FanpageAnalyticsModule onNavigateToTokens={() => setActiveNav("facebook")} />
+        ) : activeNav === "media" ? (
+          <MediaStudioModule />
         ) : (
           <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center">
             <div className="rounded-xl bg-zinc-900 p-3 text-indigo-400">

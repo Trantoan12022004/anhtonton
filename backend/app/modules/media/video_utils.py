@@ -1,0 +1,239 @@
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+
+INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+@dataclass
+class VideoMetadata:
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    aspect_ratio: str | None = None
+    fps: float | None = None
+    codec: str | None = None
+    size_bytes: int = 0
+
+
+_probe_cache: dict[tuple[str, int, int], VideoMetadata] = {}
+
+
+def is_video_file(path: Path) -> bool:
+    return path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
+
+
+def guess_video_mime(path: Path) -> str:
+    return VIDEO_MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+def natural_sort_key(name: str) -> list[Any]:
+    parts = re.split(r"(\d+)", name.lower())
+    return [int(p) if p.isdigit() else p for p in parts]
+
+
+def is_path_within_roots(target: Path, allowed_roots: list[Path]) -> bool:
+    try:
+        resolved_target = target.resolve()
+    except OSError:
+        return False
+
+    for root in allowed_roots:
+        try:
+            resolved_root = root.resolve()
+            if resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def format_aspect_ratio(width: int | None, height: int | None) -> str | None:
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    g = math.gcd(width, height)
+    rw, rh = width // g, height // g
+    # Map common slightly off aspect ratios to human-friendly labels
+    ratio = width / height
+    if abs(ratio - 9 / 16) < 0.03:
+        return "9:16"
+    if abs(ratio - 16 / 9) < 0.03:
+        return "16:9"
+    if abs(ratio - 1.0) < 0.03:
+        return "1:1"
+    if abs(ratio - 4 / 5) < 0.03:
+        return "4:5"
+    if abs(ratio - 3 / 4) < 0.03:
+        return "3:4"
+    return f"{rw}:{rh}"
+
+
+def _parse_fps(raw: str | None) -> float | None:
+    if not raw or raw in ("0/0", "N/A"):
+        return None
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        try:
+            d = float(den)
+            return round(float(num) / d, 2) if d > 0 else None
+        except ValueError:
+            return None
+    try:
+        return round(float(raw), 2)
+    except ValueError:
+        return None
+
+
+def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> VideoMetadata:
+    try:
+        st = video_path.stat()
+    except OSError:
+        return VideoMetadata()
+
+    cache_key = (str(video_path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _probe_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    meta = VideoMetadata(size_bytes=st.st_size)
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_path,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            fmt = data.get("format") or {}
+            if fmt.get("duration") is not None:
+                try:
+                    meta.duration_seconds = round(float(fmt["duration"]), 2)
+                except (TypeError, ValueError):
+                    pass
+
+            streams = data.get("streams") or []
+            video_stream = next(
+                (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+                None,
+            )
+            if video_stream:
+                w = video_stream.get("width")
+                h = video_stream.get("height")
+                # Respect display rotation metadata (e.g., 90/270 deg vertical phone video)
+                side_data = video_stream.get("side_data_list") or []
+                rotation = 0
+                for sd in side_data:
+                    if isinstance(sd, dict) and "rotation" in sd:
+                        try:
+                            rotation = abs(int(sd["rotation"]))
+                        except (TypeError, ValueError):
+                            pass
+                if rotation in (90, 270) and w and h:
+                    w, h = h, w
+
+                meta.width = int(w) if w else None
+                meta.height = int(h) if h else None
+                meta.aspect_ratio = format_aspect_ratio(meta.width, meta.height)
+                meta.fps = _parse_fps(
+                    video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate")
+                )
+                meta.codec = video_stream.get("codec_name")
+                if meta.duration_seconds is None and video_stream.get("duration") is not None:
+                    try:
+                        meta.duration_seconds = round(float(video_stream["duration"]), 2)
+                    except (TypeError, ValueError):
+                        pass
+    except (FileNotFoundError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+
+    _probe_cache[cache_key] = meta
+    return meta
+
+
+def thumbnail_cache_path(video_path: Path, thumbs_dir: Path) -> Path:
+    st = video_path.stat()
+    digest = hashlib.sha256(
+        f"{video_path.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+    ).hexdigest()[:24]
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    return thumbs_dir / f"{digest}.jpg"
+
+
+def ensure_first_frame_thumbnail(
+    video_path: Path, thumbs_dir: Path, ffmpeg_path: str = "ffmpeg"
+) -> Path | None:
+    try:
+        out_path = thumbnail_cache_path(video_path, thumbs_dir)
+    except OSError:
+        return None
+
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-vf",
+                "scale='min(480,iw)':-2",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path
+    except (FileNotFoundError, subprocess.SubprocessError):
+        pass
+
+    return None
+
+
+def sanitize_filename(new_name: str, fallback_ext: str) -> str:
+    cleaned = new_name.strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("Tên file không hợp lệ.")
+    if INVALID_FILENAME_CHARS.search(cleaned):
+        raise ValueError("Tên file chứa ký tự không hợp lệ trên Windows.")
+    if not Path(cleaned).suffix:
+        cleaned = f"{cleaned}{fallback_ext}"
+    return cleaned

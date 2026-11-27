@@ -19,6 +19,7 @@ export interface DesktopApi {
   selectDirectory: () => Promise<string | null>;
   openInAppBrowser: (url: string, options?: InAppBrowserOptions) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
+  revealInExplorer: (localPath: string) => Promise<boolean>;
 }
 
 declare global {

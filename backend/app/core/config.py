@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/anhtonton.db"
     media_dir: str = "./data/media"
     ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
     max_concurrent_video_jobs: int = 2
     meta_graph_api_version: str = "v21.0"
     meta_graph_timeout_seconds: float = 20.0
@@ -46,6 +47,18 @@ class Settings(BaseSettings):
         path = Path(self.media_dir)
         if not path.is_absolute():
             path = (BACKEND_ROOT / path).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_reels_download_dir(self) -> Path:
+        path = self.resolved_media_dir / "reels_download"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_thumbs_dir(self) -> Path:
+        path = self.resolved_media_dir / ".thumbs"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
