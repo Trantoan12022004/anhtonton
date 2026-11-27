@@ -30,6 +30,10 @@ export function VideoThumbnailCard({
   const streamSrc = `${backendBaseUrl}${video.stream_url}`;
 
   useEffect(() => {
+    setThumbError(false);
+  }, [thumbSrc]);
+
+  useEffect(() => {
     return () => {
       if (hoverTimerRef.current !== null) {
         window.clearTimeout(hoverTimerRef.current);
@@ -85,6 +89,7 @@ export function VideoThumbnailCard({
       >
         {!thumbError ? (
           <img
+            key={thumbSrc}
             src={thumbSrc}
             alt={video.name}
             loading="lazy"

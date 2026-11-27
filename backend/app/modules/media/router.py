@@ -100,13 +100,17 @@ def get_videos(
 @router.get("/videos/thumbnail")
 def get_video_thumbnail(
     path: str = Query(..., min_length=1),
+    v: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> FileResponse:
     thumb_path = service.get_video_thumbnail_path(db, path)
+    cache_header = (
+        "private, max-age=31536000, immutable" if v else "no-store, no-cache, must-revalidate"
+    )
     return FileResponse(
         path=str(thumb_path),
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": cache_header},
     )
 
 

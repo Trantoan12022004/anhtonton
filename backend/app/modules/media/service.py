@@ -284,11 +284,21 @@ def delete_folder_bookmark(db: Session, folder_id: int) -> None:
 # --- Video Listing, Metadata, Thumbnail, Rename & Delete ---
 
 
+def _build_media_urls(resolved: Path) -> tuple[str, str]:
+    st = resolved.stat()
+    encoded_path = quote(str(resolved), safe="")
+    version = f"{st.st_mtime_ns}_{st.st_size}"
+    return (
+        f"/api/v1/media/videos/thumbnail?path={encoded_path}&v={version}",
+        f"/api/v1/media/videos/stream?path={encoded_path}&v={version}",
+    )
+
+
 def _serialize_video(video_path: Path, ffprobe_path: str) -> VideoFileOut:
     resolved = video_path.resolve()
     st = resolved.stat()
     meta = probe_video_metadata(resolved, ffprobe_path=ffprobe_path)
-    encoded_path = quote(str(resolved), safe="")
+    thumb_url, stream_url = _build_media_urls(resolved)
     return VideoFileOut(
         name=resolved.name,
         stem=resolved.stem,
@@ -302,8 +312,8 @@ def _serialize_video(video_path: Path, ffprobe_path: str) -> VideoFileOut:
         fps=meta.fps,
         codec=meta.codec,
         modified_at=datetime.fromtimestamp(st.st_mtime, tz=timezone.utc),
-        thumbnail_url=f"/api/v1/media/videos/thumbnail?path={encoded_path}",
-        stream_url=f"/api/v1/media/videos/stream?path={encoded_path}",
+        thumbnail_url=thumb_url,
+        stream_url=stream_url,
     )
 
 
@@ -477,9 +487,12 @@ def _serialize_download_item(item: MediaDownloadItem) -> DownloadItemOut:
     thumb_url: str | None = None
     stream_url: str | None = None
     if item.saved_path:
-        encoded = quote(item.saved_path, safe="")
-        thumb_url = f"/api/v1/media/videos/thumbnail?path={encoded}"
-        stream_url = f"/api/v1/media/videos/stream?path={encoded}"
+        saved_p = Path(item.saved_path)
+        if saved_p.is_file():
+            try:
+                thumb_url, stream_url = _build_media_urls(saved_p.resolve())
+            except OSError:
+                pass
     return DownloadItemOut(
         id=item.id,
         job_id=item.job_id,
@@ -641,6 +654,16 @@ async def run_download_job_by_id(
                         db.commit()
 
             try:
+                # If overwriting an existing file with the same stem, remove its old cached thumbnail first
+                existing_target = output_dir / f"{index_num}.mp4"
+                if existing_target.is_file():
+                    try:
+                        thumbnail_cache_path(existing_target, cfg.resolved_thumbs_dir).unlink(
+                            missing_ok=True
+                        )
+                    except OSError:
+                        pass
+
                 result = await downloader.download_highest_quality(
                     url=url,
                     output_dir=output_dir,
