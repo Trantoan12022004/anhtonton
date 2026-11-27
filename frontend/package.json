@@ -1,0 +1,34 @@
+{
+  "name": "anhtonton-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Anhtonton Studio Desktop UI (Electron + React + Vite + TypeScript)",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev:vite": "vite --host 127.0.0.1 --port 5173",
+    "dev:electron": "tsc -p tsconfig.electron.json && wait-on http://127.0.0.1:5173 && electron .",
+    "dev": "concurrently -k \"npm run dev:vite\" \"npm run dev:electron\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "build": "vite build && tsc -p tsconfig.electron.json"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.66.0",
+    "anhtonton-studio": "file:..",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^34.2.0",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1",
+    "wait-on": "^8.0.2"
+  }
+}

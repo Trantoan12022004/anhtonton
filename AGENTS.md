@@ -1,0 +1,101 @@
+# AGENTS.md — Hướng dẫn làm việc cho AI Agent (Anhtonton Studio)
+
+Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo mật và tiêu chí hoàn thành (Definition of Done) cho mọi phiên làm việc trên repository **Anhtonton Studio**.
+
+---
+
+## 1. Tổng quan dự án & Kiến trúc
+
+**Anhtonton Studio** là ứng dụng Desktop chạy cục bộ trên Windows, thiết kế theo kiến trúc modular (mỗi tính năng là một module độc lập) cho quản lý nhiều Facebook Fanpage và xử lý media hàng loạt:
+
+- **Frontend (`frontend/`)**: Electron + React + Vite + TypeScript + Tailwind CSS.
+  - Chịu trách nhiệm giao diện Desktop, chọn thư mục local, System Tray, và giao tiếp với Backend qua REST API / WebSocket cục bộ (`http://127.0.0.1:8765`).
+- **Backend (`backend/`)**: Python 3.10+ + FastAPI + Uvicorn + SQLAlchemy 2.0 + SQLite (WAL mode) + Alembic + APScheduler + FFmpeg.
+  - Chịu trách nhiệm gọi Meta Graph API (System User Token), lưu trữ dữ liệu cục bộ, lập lịch đăng bài/đồng bộ thống kê, và điều phối worker xử lý video (FFmpeg) có giới hạn luồng song song.
+
+### Phạm vi & Tuân thủ
+- Chỉ tích hợp các luồng hợp lệ: Meta Graph API chính thức (System User Token), phân tích số liệu Fanpage, quản lý kho nội dung và biên tập video cho nội dung do người dùng sở hữu hoặc được cấp phép.
+- Không xây dựng cơ chế vượt rào kiểm duyệt bản quyền hoặc thu thập dữ liệu trái phép từ nguồn có bản quyền.
+
+---
+
+## 2. Quy trình Git bắt buộc (Feature Branch Workflow)
+
+1. **Không bao giờ sửa code hoặc commit trực tiếp lên `main`**.
+2. Trước khi bắt đầu tính năng mới:
+   - Đồng bộ `main` mới nhất (`git checkout main && git pull origin main`).
+   - Tạo nhánh mới theo quy ước:
+     - `feat/<ten-tinh-nang>` — tính năng mới (VD: `feat/fb-pages-auth`, `feat/fanpage-analytics`, `feat/auto-post`, `feat/media-studio`).
+     - `fix/<mo-ta-ngan>` — sửa lỗi.
+     - `chore/<mo-ta-ngan>` — cấu hình, nâng cấp thư viện, tài liệu.
+3. **Commit message** dùng **Conventional Commits**:
+   - `feat(facebook): add encrypted system user token storage`
+   - `fix(media): clamp ffmpeg concurrency limit on windows`
+   - `chore(init): scaffold electron frontend and fastapi backend`
+4. **Push & Merge**:
+   - Chỉ push nhánh lên `origin` khi tất cả kiểm chứng (build, typecheck, test) đã đạt.
+   - Chỉ merge vào `main` sau khi người dùng review và xác nhận.
+
+---
+
+## 3. Cấu trúc Modular (Frontend & Backend tách biệt)
+
+### Backend (`backend/app/`)
+- `core/`: Hạ tầng dùng chung (`config.py`, `database.py`, `security.py`, job queue, logging).
+- `modules/<feature>/`: Mỗi tính năng là 1 package độc lập gồm:
+  - `models.py` — SQLAlchemy ORM models (nhớ import vào `alembic/env.py` để tạo migration).
+  - `schemas.py` — Pydantic request/response models.
+  - `service.py` — Business logic (không đặt logic phức tạp trong router).
+  - `router.py` — FastAPI `APIRouter`, đăng ký tại `app/main.py` với prefix `/api/v1/<feature>`.
+- `tests/`: Unit & API tests theo từng module (`test_<feature>.py`).
+
+### Frontend (`frontend/`)
+- `electron/`: Electron main process (`main.ts`), `preload.ts` (contextIsolation = true, không bật `nodeIntegration`).
+- `src/app/`: Shell layout, sidebar, navigation, providers.
+- `src/shared/`: API client, common UI components, types dùng chung.
+- `src/features/<feature>/`: Mỗi tính năng là 1 thư mục độc lập (`api.ts`, `types.ts`, `components/`, `index.tsx`) khớp với module tương ứng ở Backend.
+
+### Quy tắc đồng bộ Contract
+- Mọi endpoint mới phải dùng prefix `/api/v1/...` và có Pydantic schema rõ ràng ở Backend + TypeScript interface tương ứng ở Frontend.
+- Mọi tác vụ chạy lâu (đồng bộ nhiều Fanpage, đăng hàng loạt, render video) phải chạy bất đồng bộ (background job) và trả về trạng thái/tiến độ, không block request HTTP.
+
+---
+
+## 4. Bảo mật & Dữ liệu cục bộ
+
+- **Cấm tuyệt đối** commit file `.env`, file cơ sở dữ liệu (`*.db`, `*.db-wal`, `*.db-shm`), Facebook Token thật, mật khẩu, hoặc file video dung lượng lớn.
+- Mọi Facebook System User Token / Page Access Token phải được mã hóa qua `backend/app/core/security.py` trước khi lưu xuống SQLite.
+- Luôn ẩn (mask) token trong log và API response (dùng `mask_secret()`).
+- Khi cần thêm biến môi trường mới, luôn cập nhật `backend/.env.example` và `README.md`.
+
+---
+
+## 5. Quy trình thực hiện mỗi tính năng
+
+Khi người dùng yêu cầu tính năng mới, Agent thực hiện theo thứ tự:
+1. Kiểm tra nhánh Git hiện tại (đảm bảo đang ở nhánh `feat/...` phù hợp, không ở `main`).
+2. Đề xuất thiết kế ngắn gọn (DB schema, API endpoints, giao diện, edge cases) nếu yêu cầu còn điểm mở.
+3. Triển khai theo cấu trúc modular (`backend/app/modules/<feature>` + `frontend/src/features/<feature>`).
+4. Tạo Alembic migration nếu có thay đổi bảng DB.
+5. Chạy đầy đủ bộ kiểm chứng ở Mục 6.
+6. Tóm tắt ngắn gọn thay đổi, hướng dẫn cách test thủ công trên Windows, và hỏi xác nhận trước khi push/merge vào `main`.
+
+---
+
+## 6. Tiêu chí hoàn thành (Definition of Done)
+
+Trước khi báo hoàn thành hoặc commit, bắt buộc chạy và pass toàn bộ lệnh sau:
+
+```powershell
+# 1. Kiểm chứng Backend
+backend\.venv\Scripts\pytest backend\tests
+
+# 2. Kiểm chứng Frontend (TypeScript + Vite + Electron build)
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+```
+
+Nếu thay đổi schema DB, kiểm tra thêm migration:
+```powershell
+cd backend; .\.venv\Scripts\alembic upgrade head
+```
