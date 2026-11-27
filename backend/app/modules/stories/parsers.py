@@ -7,12 +7,18 @@ from bs4 import BeautifulSoup, Tag
 
 DEFAULT_CONTENT_SELECTORS = [
     "article.story-article",
+    ".v5-prose",
     ".story-content",
     ".chapter-content",
     ".entry-content",
     ".post-content",
     ".article-content",
     ".reading-content",
+    ".story-body",
+    ".chapter-body",
+    ".post-body",
+    ".article-body",
+    ".prose",
     "article",
     "main",
 ]
@@ -28,13 +34,34 @@ DEFAULT_REMOVE_SELECTORS = [
     "footer",
     "aside",
     "form",
+    "button",
+    "[data-clone-skip]",
+    "[data-may-you-like]",
+    "[data-next-chapters]",
+    "[data-related]",
+    "[data-recommend]",
+    "[data-share]",
+    ".not-prose",
     ".ads",
     ".advertisement",
     ".ad-container",
     ".social-share",
     ".share-buttons",
+    ".share-box",
+    ".share-bar",
+    ".post-share",
     ".related-posts",
+    ".related-stories",
+    ".related-articles",
+    ".may-you-like",
+    ".you-may-like",
+    ".also-like",
+    ".more-stories",
     ".recommended",
+    ".recommended-posts",
+    ".author-box",
+    ".post-tags",
+    ".tag-list",
     ".comments",
     "#comments",
     ".breadcrumb",
@@ -43,6 +70,29 @@ DEFAULT_REMOVE_SELECTORS = [
     ".post-navigation",
     ".pagination",
 ]
+
+JUNK_WIDGET_HEADINGS_RE = re.compile(
+    r"^(?:"
+    r"may\s+you\s+like|you\s+may\s+(?:also\s+)?like|you\s+might\s+(?:also\s+)?like|"
+    r"related\s+(?:stories|posts|articles|chapters|reads|news)|"
+    r"recommended(?:\s+for\s+you|\s+stories|\s+posts)?|"
+    r"more\s+(?:stories|from\s+us|to\s+read|articles)|"
+    r"popular\s+(?:stories|posts)|trending(?:\s+now|\s+stories)?|"
+    r"also\s+read|read\s+also|read\s+next|don['’]t\s+miss|"
+    r"share(?:\s+this(?:\s+(?:story|article|post))?)?|"
+    r"next\s+chapters?|previous\s+chapter|next\s+chapter|table\s+of\s+contents|"
+    r"leave\s+a\s+(?:reply|comment)|comments?|"
+    r"advertisement|sponsored(?:\s+content)?"
+    r")[\s:!.\-–—]*$",
+    re.IGNORECASE,
+)
+
+CHAPTER_PREFIX_RE = re.compile(
+    r"^\s*(?:chapter|chương|chap|part|episode|cap[ií]tulo)\s*(\d+)\b\s*(?:[:\-–—|]\s*)?(.*)$",
+    re.IGNORECASE,
+)
+
+IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|avif|bmp)(?:\?|$)", re.IGNORECASE)
 
 JUNK_IMAGE_PATTERNS = re.compile(
     r"(logo|avatar|icon|favicon|emoji|spinner|loader|pixel|badge|banner|ads?|share|gravatar)",
@@ -191,6 +241,89 @@ def _clean_title(raw: str) -> str:
     return t or "Untitled Story"
 
 
+def format_chapter_display_title(chapter_number: int, raw_title: str | None) -> str:
+    """Return a clean chapter title without duplicating 'Chapter N' if already present."""
+    cleaned = re.sub(r"\s+", " ", (raw_title or "").strip())
+    if not cleaned:
+        return f"Chapter {chapter_number}"
+    if CHAPTER_PREFIX_RE.match(cleaned):
+        return cleaned
+    return f"Chapter {chapter_number} - {cleaned}"
+
+
+def format_cms_chapter_marker(chapter_number: int, raw_title: str | None) -> str:
+    """Return the CMS batch marker 'CHAPTER N - <subtitle>' without repeating Chapter N twice."""
+    cleaned = re.sub(r"\s+", " ", (raw_title or "").strip())
+    m = CHAPTER_PREFIX_RE.match(cleaned)
+    if m:
+        subtitle = m.group(2).strip()
+        if subtitle:
+            return f"CHAPTER {chapter_number} - {subtitle}"
+        return f"CHAPTER {chapter_number} - Part {chapter_number}"
+    if cleaned:
+        return f"CHAPTER {chapter_number} - {cleaned}"
+    return f"CHAPTER {chapter_number} - Part {chapter_number}"
+
+
+def _is_article_link_anchor(a_tag: Tag, base_url: str) -> bool:
+    href = a_tag.get("href")
+    if not isinstance(href, str) or not href.strip():
+        return False
+    norm = normalize_url(base_url, href)
+    if not norm or norm == base_url.split("#", 1)[0]:
+        return False
+    # Clicking an image to view the full image file is legitimate, not a related-story card
+    if IMAGE_EXT_RE.search(norm):
+        return False
+    return True
+
+
+def _strip_junk_widgets(container: Tag, base_url: str) -> None:
+    total_text_len = max(len(container.get_text(" ", strip=True)), 1)
+
+    # 1. Remove nested sections/divs that start with or contain a junk widget heading
+    #    (e.g. "May you like", "Related Stories", "Share", "Recommended", "Comments")
+    candidates = [
+        tag for tag in container.find_all(["section", "aside", "div"], recursive=True)
+        if isinstance(tag, Tag) and tag is not container
+    ]
+    for block in candidates:
+        if block.parent is None:
+            continue
+        block_text = re.sub(r"\s+", " ", block.get_text(" ", strip=True))
+        if not block_text:
+            continue
+
+        # Never strip a wrapper that holds nearly the entire chapter body
+        if len(block_text) > total_text_len * 0.65 and block.name == "div":
+            continue
+
+        first_heading = block.find(["h2", "h3", "h4", "h5", "p", "span", "strong"])
+        heading_text = (
+            re.sub(r"\s+", " ", first_heading.get_text(" ", strip=True))
+            if isinstance(first_heading, Tag)
+            else ""
+        )
+        if heading_text and JUNK_WIDGET_HEADINGS_RE.match(heading_text):
+            # Confirm the matched heading is near the start of this block
+            if block_text.lower().startswith(heading_text.lower()):
+                links = [a for a in block.find_all("a", href=True) if isinstance(a, Tag)]
+                if block.name in ("section", "aside") or len(links) >= 1 or len(block_text) <= 220:
+                    block.decompose()
+                    continue
+
+        # 2. Remove embedded link-card grids (multiple links to other stories with almost all text inside <a>)
+        article_links = [
+            a for a in block.find_all("a", href=True)
+            if isinstance(a, Tag) and _is_article_link_anchor(a, base_url)
+        ]
+        if len(article_links) >= 2 and len(block_text) <= total_text_len * 0.55:
+            link_text_len = sum(len(a.get_text(" ", strip=True)) for a in article_links)
+            has_card_imgs = any(a.find("img") is not None for a in article_links)
+            if link_text_len >= len(block_text) * 0.72 and (has_card_imgs or len(article_links) >= 3):
+                block.decompose()
+
+
 def extract_content_elements(
     soup: BeautifulSoup,
     base_url: str,
@@ -223,9 +356,12 @@ def extract_content_elements(
             continue
         try:
             for junk in container.select(sel):
-                junk.decompose()
+                if junk is not container:
+                    junk.decompose()
         except Exception:
             continue
+
+    _strip_junk_widgets(container, base_url)
 
     elements: list[ContentElement] = []
     seen_img_urls: set[str] = set()
@@ -236,6 +372,11 @@ def extract_content_elements(
             continue
         # Avoid double-processing nested <p> inside <blockquote>
         if node.name == "p" and node.find_parent("blockquote") is not None:
+            continue
+
+        # Skip elements wrapped inside a card link pointing to another article/story
+        parent_a = node.find_parent("a", href=True)
+        if isinstance(parent_a, Tag) and _is_article_link_anchor(parent_a, base_url):
             continue
 
         if node.name == "img":
@@ -255,6 +396,8 @@ def extract_content_elements(
 
         text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
         if not text:
+            continue
+        if JUNK_WIDGET_HEADINGS_RE.match(text):
             continue
         if node.name in ("h2", "h3", "h4"):
             elements.append(ContentElement(type="heading", text=text))
@@ -675,7 +818,14 @@ def parse_chapter_page(
     if not ch_title:
         h = soup.find(["h1", "h2"])
         ch_title = h.get_text(" ", strip=True) if isinstance(h, Tag) else f"Chapter {chapter_number}"
-    ch_title = re.sub(r"\s+", " ", ch_title).strip() or f"Chapter {chapter_number}"
+    ch_title = format_chapter_display_title(chapter_number, ch_title)
+
+    # Drop leading heading element if it duplicates the chapter title
+    if elements and elements[0].type == "heading" and elements[0].text:
+        norm_first = re.sub(r"\W+", "", elements[0].text.lower())
+        norm_title = re.sub(r"\W+", "", ch_title.lower())
+        if norm_first and (norm_first == norm_title or norm_title.endswith(norm_first)):
+            elements = elements[1:]
 
     next_url, next_disabled, prev_url = _find_next_prev_links(
         soup,

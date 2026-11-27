@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import get_settings
-from app.modules.stories.parsers import slugify
+from app.modules.stories.parsers import format_cms_chapter_marker, slugify
 
 
 class CmsApiError(Exception):
@@ -66,8 +66,8 @@ def build_chapter_batch_html(
 
     for ch in chapters:
         num = ch["chapter_number"]
-        ch_title = html.escape(str(ch.get("title") or f"Chapter {num}"), quote=True)
-        parts.append(f"<h2>CHAPTER {num} - {ch_title}</h2>")
+        marker = html.escape(format_cms_chapter_marker(num, str(ch.get("title") or "")), quote=True)
+        parts.append(f"<h2>{marker}</h2>")
         seen_imgs: set[str] = set()
         for el in ch.get("elements") or []:
             etype = el.get("type")

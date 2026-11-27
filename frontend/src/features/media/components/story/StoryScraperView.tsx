@@ -740,7 +740,7 @@ export function StoryScraperView() {
                     <div className="mt-3 max-h-96 space-y-2.5 overflow-y-auto pr-2 text-xs leading-relaxed text-zinc-300">
                       <div className="flex items-center justify-between">
                         <h4 className="text-sm font-semibold text-white">
-                          CHAPTER {activeChapter.chapter_number} — {activeChapter.title}
+                          {formatChapterHeading(activeChapter.chapter_number, activeChapter.title)}
                         </h4>
                         <span className="text-[11px] text-zinc-500">
                           {activeChapter.word_count} từ
@@ -799,6 +799,17 @@ export function StoryScraperView() {
       )}
     </div>
   );
+}
+
+function formatChapterHeading(chapterNumber: number, rawTitle: string): string {
+  const cleaned = (rawTitle || "").trim();
+  if (!cleaned) {
+    return `Chapter ${chapterNumber}`;
+  }
+  if (/^(?:chapter|chương|chap|part|episode|cap[ií]tulo)\s*\d+\b/i.test(cleaned)) {
+    return cleaned;
+  }
+  return `Chapter ${chapterNumber} — ${cleaned}`;
 }
 
 function StoryStatusDot({ status }: { status: string }) {

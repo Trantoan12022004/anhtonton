@@ -352,3 +352,64 @@ def test_unknown_domain_learns_ai_recipe_once_and_translates_non_english(tmp_pat
             assert agy.learn_calls == 1
     finally:
         app.dependency_overrides.clear()
+
+
+def test_strip_may_you_like_share_related_and_dedupe_chapter_title() -> None:
+    from app.modules.stories.cms_client import build_chapter_batch_html
+    from app.modules.stories.parsers import (
+        format_chapter_display_title,
+        format_cms_chapter_marker,
+        parse_chapter_page,
+    )
+
+    sample_html = """
+    <html><body>
+      <article class="max-w-[760px] mx-auto">
+        <h1>Chapter 3 - The Ghost in the Ledger</h1>
+        <div class="v5-prose prose">
+          <p>"How much?" I asked, turning away from Daniel's bedside without releasing his limp hand.</p>
+          <p>"Daniel is alive," I said.</p>
+          <section class="not-prose my-10" data-may-you-like="1" data-clone-skip="1">
+            <h3>May you like</h3>
+            <div class="grid">
+              <a href="/blog/other-story-1"><img src="https://img.example/other1.jpg" /><p>My five-year-old reached for the Christmas present...</p></a>
+              <a href="/blog/other-story-2"><img src="https://img.example/other2.jpg" /><p>I invited both of my divorced parents...</p></a>
+            </div>
+          </section>
+          <div class="generic-widget">
+            <h3>You may also like</h3>
+            <a href="/blog/other-story-3"><p>Another unrelated teaser story...</p></a>
+          </div>
+          <p>The line fell silent for three long seconds.</p>
+          <p>"He won't be for long," she said, and terminated the connection.</p>
+        </div>
+        <section data-clone-skip="1"><p>Share</p></section>
+        <section data-next-chapters=""><h2>Related Stories</h2><a href="/blog/rel-1"><p>Rel 1</p></a></section>
+      </article>
+    </body></html>
+    """
+    ch = parse_chapter_page("https://corenews.treeiq.biz/blog/demo/chapter-3", sample_html, 3)
+    assert ch.title == "Chapter 3 - The Ghost in the Ledger"
+    all_text = "\n".join(e.text or "" for e in ch.elements)
+    assert "May you like" not in all_text
+    assert "You may also like" not in all_text
+    assert "Christmas present" not in all_text
+    assert "divorced parents" not in all_text
+    assert "Another unrelated teaser" not in all_text
+    assert "Share" not in all_text
+    assert "Related Stories" not in all_text
+    assert "The line fell silent" in all_text
+    assert "terminated the connection" in all_text
+    assert not any(e.type == "image" for e in ch.elements)
+
+    # Display title & CMS marker never double-prefix "Chapter N"
+    assert format_chapter_display_title(3, "Chapter 3 - The Ghost in the Ledger") == "Chapter 3 - The Ghost in the Ledger"
+    assert format_chapter_display_title(3, "The Ghost in the Ledger") == "Chapter 3 - The Ghost in the Ledger"
+    assert format_cms_chapter_marker(3, "Chapter 3 - The Ghost in the Ledger") == "CHAPTER 3 - The Ghost in the Ledger"
+    assert format_cms_chapter_marker(3, "The Ghost in the Ledger") == "CHAPTER 3 - The Ghost in the Ledger"
+
+    batch_html = build_chapter_batch_html(
+        [{"chapter_number": 3, "title": ch.title, "elements": [e.to_dict() for e in ch.elements]}]
+    )
+    assert "<h2>CHAPTER 3 - The Ghost in the Ledger</h2>" in batch_html
+    assert "CHAPTER 3 - Chapter 3" not in batch_html

@@ -12,6 +12,7 @@ from app.modules.stories.language import detect_language, translate_batch_to_eng
 from app.modules.stories.parsers import (
     ContentElement,
     ParsedChapter,
+    format_chapter_display_title,
     parse_chapter_page,
     parse_story_entry,
     slugify,
@@ -158,7 +159,7 @@ def save_story_files_to_disk(
         ch_md = _chapter_to_markdown(ch)
         (ch_dir / "content.md").write_text(ch_md, encoding="utf-8")
 
-        full_lines.append(f"## CHAPTER {ch.chapter_number} - {ch.title}")
+        full_lines.append(f"## {format_chapter_display_title(ch.chapter_number, ch.title)}")
         full_lines.append("")
         for el in ch.elements:
             if el.type == "heading" and el.text:
