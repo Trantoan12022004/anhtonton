@@ -1,0 +1,974 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  BarChart3,
+  Clock,
+  ExternalLink,
+  Flame,
+  FolderPlus,
+  KeyRound,
+  Lock,
+  Pencil,
+  RefreshCw,
+  Search,
+  Settings2,
+  Trash2,
+  Trophy,
+  Unlock,
+} from "lucide-react";
+import {
+  assignPagesGroup,
+  bulkLockPages,
+  bulkUnlockPages,
+  createPageGroup,
+  deletePageGroup,
+  fetchAnalyticsPages,
+  fetchAnalyticsSettings,
+  fetchLatestSyncJob,
+  fetchPageGroups,
+  lockPageManual,
+  triggerAnalyticsSync,
+  unlockPage,
+  updateAnalyticsSettings,
+  updatePageGroup,
+} from "./api";
+import { AutoSyncSettingsModal } from "./components/AutoSyncSettingsModal";
+import { PageDetailView } from "./components/PageDetailView";
+import { PageGroupModal } from "./components/PageGroupModal";
+import { PageLockModal } from "./components/PageLockModal";
+import { PageStatusBadge, formatCompactNumber, openUrlInApp } from "./components/StatusBadge";
+import { TopReelsView } from "./components/TopReelsView";
+import type { PageGroup } from "./types";
+
+interface FanpageAnalyticsModuleProps {
+  onNavigateToTokens: () => void;
+}
+
+type SubTab = "pages" | "top_reels";
+type GroupSidebarFilter =
+  | { kind: "all" }
+  | { kind: "ungrouped" }
+  | { kind: "group"; groupId: number };
+
+export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsModuleProps) {
+  const queryClient = useQueryClient();
+  const [subTab, setSubTab] = useState<SubTab>("pages");
+  const [selectedPageId, setSelectedPageId] = useState<number | null>(null);
+  const [groupFilter, setGroupFilter] = useState<GroupSidebarFilter>({ kind: "all" });
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [search, setSearch] = useState("");
+  const [checkedPageIds, setCheckedPageIds] = useState<number[]>([]);
+  const [bulkGroupTarget, setBulkGroupTarget] = useState<string>("");
+  const [banner, setBanner] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(
+    null,
+  );
+
+  // Modals
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<PageGroup | null>(null);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [lockModalTarget, setLockModalTarget] = useState<
+    | { kind: "single"; pageId: number; pageName: string }
+    | { kind: "bulk"; pageIds: number[] }
+    | null
+  >(null);
+
+  const pageGroupsQuery = useQuery({
+    queryKey: ["analytics-page-groups"],
+    queryFn: fetchPageGroups,
+  });
+
+  const settingsQuery = useQuery({
+    queryKey: ["analytics-settings"],
+    queryFn: fetchAnalyticsSettings,
+  });
+
+  const latestJobQuery = useQuery({
+    queryKey: ["analytics-latest-job"],
+    queryFn: fetchLatestSyncJob,
+    refetchInterval: (query) => {
+      const job = query.state.data;
+      return job && (job.status === "pending" || job.status === "running") ? 1500 : 15000;
+    },
+  });
+
+  const pagesQuery = useQuery({
+    queryKey: ["analytics-pages", groupFilter, statusFilter, search],
+    queryFn: () =>
+      fetchAnalyticsPages({
+        pageGroupId: groupFilter.kind === "group" ? groupFilter.groupId : null,
+        ungroupedOnly: groupFilter.kind === "ungrouped",
+        statusFilter,
+        search,
+      }),
+  });
+
+  const invalidateAnalytics = () => {
+    void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-page-groups"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-page-detail"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-page-growth"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-settings"] });
+  };
+
+  // Refresh data automatically when a background sync job finishes
+  const prevJobStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const cur = latestJobQuery.data?.status ?? null;
+    if (
+      prevJobStatusRef.current &&
+      (prevJobStatusRef.current === "running" || prevJobStatusRef.current === "pending") &&
+      cur === "completed"
+    ) {
+      invalidateAnalytics();
+    }
+    prevJobStatusRef.current = cur;
+  }, [latestJobQuery.data?.status]);
+
+  const groupMutation = useMutation({
+    mutationFn: (payload: { name: string; description?: string | null; color?: string }) =>
+      editingGroup ? updatePageGroup(editingGroup.id, payload) : createPageGroup(payload),
+    onSuccess: () => {
+      setGroupModalOpen(false);
+      setEditingGroup(null);
+      invalidateAnalytics();
+    },
+  });
+
+  const deleteGroupMutation = useMutation({
+    mutationFn: deletePageGroup,
+    onSuccess: () => {
+      if (groupFilter.kind === "group") setGroupFilter({ kind: "all" });
+      invalidateAnalytics();
+    },
+  });
+
+  const settingsMutation = useMutation({
+    mutationFn: updateAnalyticsSettings,
+    onSuccess: () => {
+      setSettingsModalOpen(false);
+      setBanner({ tone: "ok", text: "Đã lưu cấu hình tự động cập nhật số liệu." });
+      invalidateAnalytics();
+    },
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: triggerAnalyticsSync,
+    onSuccess: (job) => {
+      setBanner({
+        tone: "ok",
+        text: `Đã bắt đầu làm mới số liệu (${job.scope_label} · ${job.total_pages} Page).`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const lockMutation = useMutation({
+    mutationFn: async ({
+      durationHours,
+      reason,
+    }: {
+      durationHours: number | null;
+      reason: string | null;
+    }) => {
+      if (!lockModalTarget) return;
+      if (lockModalTarget.kind === "single") {
+        await lockPageManual(lockModalTarget.pageId, durationHours, reason);
+        return `Đã khóa thủ công Page '${lockModalTarget.pageName}'.`;
+      }
+      const res = await bulkLockPages(lockModalTarget.pageIds, durationHours, reason);
+      return res.message;
+    },
+    onSuccess: (msg) => {
+      setLockModalTarget(null);
+      if (msg) setBanner({ tone: "warn", text: msg });
+      invalidateAnalytics();
+    },
+  });
+
+  const unlockOneMutation = useMutation({
+    mutationFn: unlockPage,
+    onSuccess: (p) => {
+      setBanner({ tone: "ok", text: `Đã mở khóa Page '${p.name}'.` });
+      invalidateAnalytics();
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const bulkUnlockMutation = useMutation({
+    mutationFn: bulkUnlockPages,
+    onSuccess: (res) => {
+      setBanner({
+        tone: res.skipped_count > 0 ? "warn" : "ok",
+        text: res.message,
+      });
+      invalidateAnalytics();
+    },
+  });
+
+  const bulkAssignGroupMutation = useMutation({
+    mutationFn: ({ pageIds, pageGroupId }: { pageIds: number[]; pageGroupId: number | null }) =>
+      assignPagesGroup(pageIds, pageGroupId),
+    onSuccess: (res) => {
+      setBanner({ tone: "ok", text: res.message });
+      invalidateAnalytics();
+    },
+  });
+
+  const pageGroups = pageGroupsQuery.data ?? [];
+  const listData = pagesQuery.data;
+  const pages = listData?.pages ?? [];
+  const latestJob = latestJobQuery.data;
+  const isJobRunning = Boolean(
+    latestJob && (latestJob.status === "pending" || latestJob.status === "running"),
+  );
+
+  const visibleIds = useMemo(() => pages.map((p) => p.id), [pages]);
+  const allVisibleChecked =
+    visibleIds.length > 0 && visibleIds.every((id) => checkedPageIds.includes(id));
+
+  const toggleCheckAll = () => {
+    if (allVisibleChecked) {
+      setCheckedPageIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setCheckedPageIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  };
+
+  const toggleCheckOne = (id: number) => {
+    setCheckedPageIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  // Detail sub-view
+  if (selectedPageId !== null) {
+    return (
+      <>
+        <PageDetailView
+          pageId={selectedPageId}
+          onBack={() => setSelectedPageId(null)}
+          onNavigateToTokens={onNavigateToTokens}
+          onSyncPage={(pid) => syncMutation.mutate({ pageIds: [pid] })}
+          onOpenLock={(pid, name) =>
+            setLockModalTarget({ kind: "single", pageId: pid, pageName: name })
+          }
+          onUnlockPage={(pid) => unlockOneMutation.mutate(pid)}
+          isSyncing={isJobRunning || syncMutation.isPending}
+        />
+
+        {lockModalTarget && (
+          <PageLockModal
+            title={
+              lockModalTarget.kind === "single"
+                ? `Khóa Page: ${lockModalTarget.pageName}`
+                : `Khóa hàng loạt ${lockModalTarget.pageIds.length} Page`
+            }
+            isSubmitting={lockMutation.isPending}
+            error={lockMutation.error?.message ?? null}
+            onClose={() => setLockModalTarget(null)}
+            onSubmit={(durationHours, reason) =>
+              lockMutation.mutate({ durationHours, reason })
+            }
+          />
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Header + Auto-Sync Controls */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            Thống kê số liệu Fanpage
+          </h1>
+          <p className="mt-1 text-sm text-zinc-400">
+            Theo dõi hiệu suất Page, Reels, biểu đồ tăng trưởng View, trạng thái khóa theo ca &amp; bài viết nổi bật.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              settingsMutation.reset();
+              setSettingsModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            <Settings2 className="h-4 w-4 text-indigo-400" />
+            {settingsQuery.data?.auto_sync_enabled
+              ? `Auto-Sync: ${settingsQuery.data.sync_interval_minutes}p`
+              : "Auto-Sync: Tắt"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setEditingGroup(null);
+              groupMutation.reset();
+              setGroupModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            <FolderPlus className="h-4 w-4" />
+            Tạo nhóm Page
+          </button>
+
+          <button
+            type="button"
+            disabled={isJobRunning || syncMutation.isPending}
+            onClick={() => syncMutation.mutate({})}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${isJobRunning || syncMutation.isPending ? "animate-spin" : ""}`}
+            />
+            {isJobRunning ? "Đang đồng bộ..." : "Làm mới tất cả"}
+          </button>
+        </div>
+      </div>
+
+      {/* Live Sync Job Progress Bar */}
+      {latestJob && (isJobRunning || latestJob.error_summary) && (
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            isJobRunning
+              ? "border-indigo-500/35 bg-indigo-500/10 text-indigo-200"
+              : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium">
+              <Clock className="h-3.5 w-3.5" />
+              {isJobRunning ? (
+                <span>
+                  Đang đồng bộ ({latestJob.scope_label}):{" "}
+                  <strong>
+                    {latestJob.processed_pages}/{latestJob.total_pages}
+                  </strong>{" "}
+                  Page
+                  {latestJob.current_page_name ? ` · ${latestJob.current_page_name}` : ""}
+                </span>
+              ) : (
+                <span>
+                  Lần đồng bộ gần nhất ({latestJob.scope_label}): {latestJob.succeeded_pages} OK ·{" "}
+                  {latestJob.failed_pages} lỗi · {latestJob.skipped_pages} bỏ qua (khóa)
+                </span>
+              )}
+            </div>
+            {settingsQuery.data?.next_auto_sync_at && (
+              <span className="text-[11px] opacity-80">
+                Lần auto kế tiếp:{" "}
+                {new Date(settingsQuery.data.next_auto_sync_at).toLocaleTimeString("vi-VN")}
+              </span>
+            )}
+          </div>
+          {isJobRunning && latestJob.total_pages > 0 && (
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+              <div
+                className="h-full bg-indigo-500 transition-all"
+                style={{
+                  width: `${Math.round((latestJob.processed_pages / latestJob.total_pages) * 100)}%`,
+                }}
+              />
+            </div>
+          )}
+          {!isJobRunning && latestJob.error_summary && (
+            <div className="mt-1 text-[11px] opacity-90">{latestJob.error_summary}</div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tabs */}
+      <div className="flex items-center gap-2 border-b border-zinc-800">
+        <button
+          type="button"
+          onClick={() => setSubTab("pages")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+            subTab === "pages"
+              ? "border-indigo-500 text-indigo-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <BarChart3 className="h-4 w-4" />
+          Danh sách Fanpage ({listData?.total_pages ?? 0})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("top_reels")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+            subTab === "top_reels"
+              ? "border-indigo-500 text-indigo-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <Trophy className="h-4 w-4" />
+          Bài viết nổi bật
+          {(listData?.total_viral_reels ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-orange-500/20 px-2 py-0.5 text-[10px] font-semibold text-orange-300">
+              <Flame className="h-2.5 w-2.5" />
+              {listData?.total_viral_reels}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-xs ${
+            banner.tone === "ok"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+              : banner.tone === "warn"
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="opacity-70 hover:opacity-100"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
+
+      {subTab === "top_reels" ? (
+        <TopReelsView
+          pageGroups={pageGroups}
+          onSelectPage={(pid) => setSelectedPageId(pid)}
+        />
+      ) : (
+        <div className="space-y-4">
+          {/* Summary KPI Strip */}
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <SummaryBox
+              label="Sẵn sàng tất cả ca"
+              value={listData?.ready_count ?? 0}
+              tone="green"
+            />
+            <SummaryBox
+              label="Cảnh báo 1 phần Token"
+              value={listData?.partial_token_lock_count ?? 0}
+              tone="amber"
+            />
+            <SummaryBox
+              label="Khóa hoàn toàn do Token"
+              value={listData?.locked_by_token_count ?? 0}
+              tone="red"
+            />
+            <SummaryBox
+              label="Khóa tay / Nghỉ sau đăng"
+              value={(listData?.locked_manual_count ?? 0) + (listData?.locked_cooldown_count ?? 0)}
+              tone="orange"
+            />
+            <SummaryBox
+              label="Tổng View Reels"
+              value={formatCompactNumber(listData?.total_reel_views ?? 0)}
+              tone="neutral"
+            />
+          </div>
+
+          <div className="grid gap-5 lg:grid-cols-[250px_1fr]">
+            {/* Left Sidebar: Page Groups */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="mb-2 flex items-center justify-between px-1">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Nhóm Page ({pageGroups.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingGroup(null);
+                    groupMutation.reset();
+                    setGroupModalOpen(true);
+                  }}
+                  className="text-xs text-indigo-400 hover:text-indigo-300"
+                >
+                  + Thêm
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter({ kind: "all" })}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                    groupFilter.kind === "all"
+                      ? "bg-indigo-600/20 text-indigo-200"
+                      : "text-zinc-300 hover:bg-zinc-800/70"
+                  }`}
+                >
+                  <span>Tất cả Fanpage</span>
+                  <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+                    {listData?.total_pages ?? 0}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter({ kind: "ungrouped" })}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                    groupFilter.kind === "ungrouped"
+                      ? "bg-indigo-600/20 text-indigo-200"
+                      : "text-zinc-300 hover:bg-zinc-800/70"
+                  }`}
+                >
+                  <span>Chưa phân nhóm</span>
+                </button>
+
+                {pageGroups.length > 0 && <div className="my-2 border-t border-zinc-800" />}
+
+                {pageGroups.map((g) => {
+                  const active = groupFilter.kind === "group" && groupFilter.groupId === g.id;
+                  return (
+                    <div
+                      key={g.id}
+                      className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-xs transition ${
+                        active
+                          ? "bg-indigo-600/20 text-indigo-200"
+                          : "text-zinc-300 hover:bg-zinc-800/70"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setGroupFilter({ kind: "group", groupId: g.id })}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: g.color }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium">{g.name}</div>
+                          <div className="text-[10px] text-zinc-500">
+                            {g.page_count} page · {formatCompactNumber(g.total_reel_views)} view
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => syncMutation.mutate({ pageGroupId: g.id })}
+                          title="Làm mới nhóm Page này"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingGroup(g);
+                            groupMutation.reset();
+                            setGroupModalOpen(true);
+                          }}
+                          title="Sửa nhóm"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`Xóa Nhóm Page '${g.name}'?`)) {
+                              deleteGroupMutation.mutate(g.id);
+                            }
+                          }}
+                          title="Xóa nhóm"
+                          className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right Main Table */}
+            <div className="space-y-3">
+              {/* Filter & Search Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+                    <input
+                      type="text"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Tìm tên Page, Page ID..."
+                      className="w-52 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="all">Tất cả trạng thái</option>
+                    <option value="ready">Sẵn sàng</option>
+                    <option value="partial_token_lock">Cảnh báo 1 phần Token</option>
+                    <option value="locked_by_token">Khóa do Token</option>
+                    <option value="locked_manual">Khóa thủ công</option>
+                    <option value="locked_post_cooldown">Nghỉ sau đăng bài</option>
+                    <option value="all_locked">Tất cả đang khóa / cảnh báo</option>
+                  </select>
+                </div>
+
+                <div className="text-[11px] text-zinc-500">
+                  Bấm vào 1 Fanpage để xem danh sách Reels &amp; biểu đồ tăng trưởng View
+                </div>
+              </div>
+
+              {/* Bulk Actions Bar */}
+              {checkedPageIds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-3 text-xs">
+                  <span className="font-medium text-indigo-200">
+                    Đang chọn {checkedPageIds.length} Fanpage
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={bulkGroupTarget}
+                        onChange={(e) => setBulkGroupTarget(e.target.value)}
+                        className="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                      >
+                        <option value="">Chưa phân nhóm</option>
+                        {pageGroups.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          bulkAssignGroupMutation.mutate({
+                            pageIds: checkedPageIds,
+                            pageGroupId: bulkGroupTarget ? Number(bulkGroupTarget) : null,
+                          })
+                        }
+                        className="rounded-lg bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100 hover:bg-zinc-700"
+                      >
+                        Gán nhóm
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        lockMutation.reset();
+                        setLockModalTarget({ kind: "bulk", pageIds: checkedPageIds });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-orange-600/90 px-2.5 py-1 font-medium text-white hover:bg-orange-500"
+                    >
+                      <Lock className="h-3 w-3" />
+                      Khóa hàng loạt
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => bulkUnlockMutation.mutate(checkedPageIds)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/90 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
+                    >
+                      <Unlock className="h-3 w-3" />
+                      Mở khóa
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => syncMutation.mutate({ pageIds: checkedPageIds })}
+                      disabled={isJobRunning}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Làm mới đã chọn
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Pages Table */}
+              <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
+                {pagesQuery.isLoading ? (
+                  <div className="p-8 text-center text-xs text-zinc-400">
+                    Đang tải danh sách Fanpage...
+                  </div>
+                ) : pages.length === 0 ? (
+                  <div className="p-10 text-center text-xs text-zinc-400">
+                    Chưa có Fanpage nào. Hãy thêm System User Token ở tab <strong>Token</strong> trước.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
+                          <th className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              checked={allVisibleChecked}
+                              onChange={toggleCheckAll}
+                              className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-indigo-600"
+                            />
+                          </th>
+                          <th className="px-3 py-3 font-medium">Fanpage</th>
+                          <th className="px-3 py-3 font-medium">Followers</th>
+                          <th className="px-3 py-3 font-medium">Reels / Tổng View</th>
+                          <th className="px-3 py-3 font-medium">Trạng thái &amp; Ghi chú</th>
+                          <th className="px-3 py-3 text-right font-medium">Thao tác</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/60">
+                        {pages.map((p) => {
+                          const eff = p.effective_status;
+                          return (
+                            <tr key={p.id} className="hover:bg-zinc-900/80">
+                              <td className="px-3 py-3">
+                                <input
+                                  type="checkbox"
+                                  checked={checkedPageIds.includes(p.id)}
+                                  onChange={() => toggleCheckOne(p.id)}
+                                  className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-indigo-600"
+                                />
+                              </td>
+
+                              <td className="px-3 py-3">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedPageId(p.id)}
+                                  className="flex items-center gap-2.5 text-left group"
+                                >
+                                  {p.avatar_url ? (
+                                    <img
+                                      src={p.avatar_url}
+                                      alt=""
+                                      className="h-9 w-9 shrink-0 rounded-lg object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[11px] font-semibold text-zinc-300">
+                                      {p.name.slice(0, 2).toUpperCase()}
+                                    </div>
+                                  )}
+                                  <div>
+                                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100 group-hover:text-indigo-300">
+                                      <span>{p.name}</span>
+                                      {p.page_group_name && (
+                                        <span
+                                          className="rounded-full px-2 py-0.5 text-[10px] text-white"
+                                          style={{
+                                            backgroundColor: `${p.page_group_color ?? "#10b981"}33`,
+                                          }}
+                                        >
+                                          {p.page_group_name}
+                                        </span>
+                                      )}
+                                      {p.viral_reels_count > 0 && (
+                                        <span className="inline-flex items-center gap-0.5 rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-300">
+                                          <Flame className="h-2.5 w-2.5" /> {p.viral_reels_count}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="font-mono text-[10px] text-zinc-500">
+                                      {p.fb_page_id}
+                                      {p.last_synced_at
+                                        ? ` · Sync: ${new Date(p.last_synced_at).toLocaleTimeString("vi-VN")}`
+                                        : " · Chưa sync Reels"}
+                                    </div>
+                                  </div>
+                                </button>
+                              </td>
+
+                              <td className="px-3 py-3 text-zinc-200">
+                                <div className="font-medium">
+                                  {p.followers_count.toLocaleString("vi-VN")}
+                                </div>
+                                <div className="text-[10px] text-zinc-500">
+                                  {p.fan_count.toLocaleString("vi-VN")} fans
+                                </div>
+                              </td>
+
+                              <td className="px-3 py-3">
+                                <div className="font-semibold text-white">
+                                  {formatCompactNumber(p.total_reel_views)} view
+                                </div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {p.reels_count} Reels
+                                  {p.views_delta_24h > 0 && (
+                                    <span className="ml-1 text-emerald-400">
+                                      +{formatCompactNumber(p.views_delta_24h)} (24h)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+
+                              <td className="max-w-xs px-3 py-3">
+                                <PageStatusBadge status={eff} />
+                                {eff.lock_reason && (
+                                  <div
+                                    className="mt-1 line-clamp-2 text-[10px] text-zinc-400"
+                                    title={eff.lock_reason}
+                                  >
+                                    {eff.lock_reason}
+                                  </div>
+                                )}
+                                {p.last_error && (
+                                  <div
+                                    className="mt-0.5 line-clamp-1 text-[10px] text-rose-400"
+                                    title={p.last_error}
+                                  >
+                                    Lỗi sync: {p.last_error}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-3 py-3 text-right">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openUrlInApp(p.page_url, `Fanpage — ${p.name}`)
+                                    }
+                                    title="Mở Page bằng cửa sổ Chromium trong app"
+                                    className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => syncMutation.mutate({ pageIds: [p.id] })}
+                                    disabled={isJobRunning}
+                                    title="Làm mới số liệu Page này"
+                                    className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+                                  >
+                                    <RefreshCw className="h-3.5 w-3.5" />
+                                  </button>
+
+                                  {eff.can_manual_unlock ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => unlockOneMutation.mutate(p.id)}
+                                      title="Mở khóa thủ công"
+                                      className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-1.5 text-emerald-300 hover:bg-emerald-500/20"
+                                    >
+                                      <Unlock className="h-3.5 w-3.5" />
+                                    </button>
+                                  ) : eff.status === "locked_by_token" ? (
+                                    <button
+                                      type="button"
+                                      onClick={onNavigateToTokens}
+                                      title="Mở bên tab Token để gỡ khóa"
+                                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        lockMutation.reset();
+                                        setLockModalTarget({
+                                          kind: "single",
+                                          pageId: p.id,
+                                          pageName: p.name,
+                                        });
+                                      }}
+                                      title="Khóa thủ công Page theo giờ"
+                                      className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:border-orange-500/40 hover:bg-orange-500/10 hover:text-orange-300"
+                                    >
+                                      <Lock className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modals */}
+      {groupModalOpen && (
+        <PageGroupModal
+          initial={editingGroup}
+          isSubmitting={groupMutation.isPending}
+          error={groupMutation.error?.message ?? null}
+          onClose={() => {
+            setGroupModalOpen(false);
+            setEditingGroup(null);
+          }}
+          onSubmit={(payload) => groupMutation.mutate(payload)}
+        />
+      )}
+
+      {settingsModalOpen && settingsQuery.data && (
+        <AutoSyncSettingsModal
+          settings={settingsQuery.data}
+          isSubmitting={settingsMutation.isPending}
+          error={settingsMutation.error?.message ?? null}
+          onClose={() => setSettingsModalOpen(false)}
+          onSubmit={(payload) => settingsMutation.mutate(payload)}
+        />
+      )}
+
+      {lockModalTarget && (
+        <PageLockModal
+          title={
+            lockModalTarget.kind === "single"
+              ? `Khóa Page: ${lockModalTarget.pageName}`
+              : `Khóa hàng loạt ${lockModalTarget.pageIds.length} Page`
+          }
+          isSubmitting={lockMutation.isPending}
+          error={lockMutation.error?.message ?? null}
+          onClose={() => setLockModalTarget(null)}
+          onSubmit={(durationHours, reason) => lockMutation.mutate({ durationHours, reason })}
+        />
+      )}
+    </div>
+  );
+}
+
+function SummaryBox({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: number | string;
+  tone: "neutral" | "green" | "amber" | "orange" | "red";
+}) {
+  const cls =
+    tone === "green"
+      ? "text-emerald-300"
+      : tone === "amber"
+        ? "text-amber-300"
+        : tone === "orange"
+          ? "text-orange-300"
+          : tone === "red"
+            ? "text-rose-300"
+            : "text-white";
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5">
+      <div className="text-[11px] font-medium text-zinc-400">{label}</div>
+      <div className={`mt-1 text-2xl font-semibold ${cls}`}>{value}</div>
+    </div>
+  );
+}

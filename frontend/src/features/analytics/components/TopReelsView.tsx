@@ -1,0 +1,214 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  ExternalLink,
+  Flame,
+  Heart,
+  MessageCircle,
+  Share2,
+  Trophy,
+} from "lucide-react";
+import { fetchTopReels } from "../api";
+import type { PageGroup } from "../types";
+import { formatCompactNumber, formatWatchSeconds, openUrlInApp } from "./StatusBadge";
+
+interface TopReelsViewProps {
+  pageGroups: PageGroup[];
+  onSelectPage: (pageId: number) => void;
+}
+
+export function TopReelsView({ pageGroups, onSelectPage }: TopReelsViewProps) {
+  const [groupId, setGroupId] = useState<string>("");
+  const [period, setPeriod] = useState<"24h" | "7d" | "30d" | "all">("all");
+  const [sortBy, setSortBy] = useState<"views" | "delta_24h" | "engagement" | "watch_time">("views");
+  const [viralOnly, setViralOnly] = useState(false);
+
+  const query = useQuery({
+    queryKey: ["analytics-top-reels", groupId, period, sortBy, viralOnly],
+    queryFn: () =>
+      fetchTopReels({
+        pageGroupId: groupId ? Number(groupId) : null,
+        period,
+        sortBy,
+        viralOnly,
+        limit: 50,
+      }),
+  });
+
+  const items = query.data ?? [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={groupId}
+            onChange={(e) => setGroupId(e.target.value)}
+            className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">Tất cả Nhóm Page</option>
+            {pageGroups.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={period}
+            onChange={(e) => setPeriod(e.target.value as typeof period)}
+            className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="all">Mọi thời gian đăng</option>
+            <option value="24h">Đăng trong 24 giờ</option>
+            <option value="7d">Đăng trong 7 ngày</option>
+            <option value="30d">Đăng trong 30 ngày</option>
+          </select>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+            className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="views">Xếp theo Tổng View</option>
+            <option value="delta_24h">Xếp theo Tăng trưởng 24h</option>
+            <option value="engagement">Xếp theo Tỷ lệ tương tác</option>
+            <option value="watch_time">Xếp theo Thời gian xem TB</option>
+          </select>
+        </div>
+
+        <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-orange-300">
+          <input
+            type="checkbox"
+            checked={viralOnly}
+            onChange={(e) => setViralOnly(e.target.checked)}
+          />
+          <Flame className="h-3.5 w-3.5" />
+          <span>Chỉ hiện bài 🔥 Đang Viral</span>
+        </label>
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
+        {query.isLoading ? (
+          <div className="p-8 text-center text-xs text-zinc-400">
+            Đang tổng hợp bài viết nổi bật...
+          </div>
+        ) : items.length === 0 ? (
+          <div className="p-10 text-center text-xs text-zinc-400">
+            <Trophy className="mx-auto h-7 w-7 text-zinc-600" />
+            <div className="mt-2">Chưa có bài Reels nổi bật nào khớp bộ lọc.</div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
+                  <th className="px-3 py-3 font-medium">#</th>
+                  <th className="px-3 py-3 font-medium">Bài Reels</th>
+                  <th className="px-3 py-3 font-medium">Fanpage</th>
+                  <th className="px-3 py-3 font-medium">Views</th>
+                  <th className="px-3 py-3 font-medium">+24h</th>
+                  <th className="px-3 py-3 font-medium">Tương tác</th>
+                  <th className="px-3 py-3 font-medium">Xem TB</th>
+                  <th className="px-3 py-3 text-right font-medium">Mở trong app</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/60">
+                {items.map((item, idx) => (
+                  <tr key={item.id} className="hover:bg-zinc-900/80">
+                    <td className="px-3 py-2.5 font-semibold text-zinc-400">#{idx + 1}</td>
+                    <td className="max-w-sm px-3 py-2.5">
+                      <div className="flex items-center gap-2.5">
+                        {item.thumbnail_url ? (
+                          <img
+                            src={item.thumbnail_url}
+                            alt=""
+                            className="h-11 w-8 shrink-0 rounded object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-11 w-8 shrink-0 items-center justify-center rounded bg-zinc-800 text-[10px] text-zinc-500">
+                            Reel
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-medium text-zinc-100">
+                              {item.description || `Reel #${item.fb_reel_id.slice(-6)}`}
+                            </span>
+                            {item.is_viral && (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-300">
+                                <Flame className="h-2.5 w-2.5" /> Viral
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-zinc-500">
+                            {item.published_at
+                              ? new Date(item.published_at).toLocaleString("vi-VN")
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => onSelectPage(item.page_id)}
+                        className="text-left hover:text-indigo-300"
+                      >
+                        <div className="font-medium text-zinc-200">{item.page_name}</div>
+                        {item.page_group_name && (
+                          <div className="text-[10px] text-zinc-500">{item.page_group_name}</div>
+                        )}
+                      </button>
+                    </td>
+                    <td className="px-3 py-2.5 font-semibold text-white">
+                      {formatCompactNumber(item.views)}
+                    </td>
+                    <td className="px-3 py-2.5 font-medium text-emerald-400">
+                      {item.views_delta_24h > 0
+                        ? `+${formatCompactNumber(item.views_delta_24h)}`
+                        : "0"}
+                    </td>
+                    <td className="px-3 py-2.5 text-zinc-300">
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-0.5">
+                          <Heart className="h-3 w-3 text-pink-400" />
+                          {formatCompactNumber(item.likes)}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5">
+                          <MessageCircle className="h-3 w-3 text-sky-400" />
+                          {formatCompactNumber(item.comments)}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5">
+                          <Share2 className="h-3 w-3 text-emerald-400" />
+                          {formatCompactNumber(item.shares)}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-zinc-300">
+                      {formatWatchSeconds(item.avg_watch_time_ms)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      {item.permalink_url && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openUrlInApp(item.permalink_url!, `Reel — ${item.page_name}`)
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          Xem
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

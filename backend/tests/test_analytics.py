@@ -1,0 +1,395 @@
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core.database import Base, get_db
+from app.main import app
+from app.modules.analytics import service as analytics_service
+from app.modules.analytics.graph_analytics import (
+    RemotePageStats,
+    RemoteReelItem,
+    get_analytics_client,
+)
+from app.modules.analytics.models import FbReelSnapshot
+from app.modules.facebook.graph_client import (
+    MetaManagedPage,
+    MetaSystemUser,
+    get_graph_client,
+)
+
+
+class FakeGraphForSetup:
+    def __init__(self) -> None:
+        self.pages = [
+            MetaManagedPage(
+                fb_page_id="1001",
+                name="Page Ngôn Tình 01",
+                access_token="ptok_1001",
+                category="Entertainment",
+                followers_count=15000,
+                fan_count=14000,
+                tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+            ),
+            MetaManagedPage(
+                fb_page_id="1002",
+                name="Page Review Phim 02",
+                access_token="ptok_1002",
+                category="Media",
+                followers_count=8500,
+                fan_count=8000,
+                tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+            ),
+        ]
+
+    async def fetch_system_user(self, token: str) -> MetaSystemUser:
+        return MetaSystemUser(id=f"su_{token[-4:]}", name=f"SU {token[-4:]}")
+
+    async def fetch_permissions(self, token: str) -> list[str]:
+        return ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "read_insights"]
+
+    async def fetch_managed_pages(self, token: str) -> list[MetaManagedPage]:
+        return [
+            MetaManagedPage(
+                fb_page_id=p.fb_page_id,
+                name=p.name,
+                access_token=f"{token}_{p.fb_page_id}",
+                category=p.category,
+                followers_count=p.followers_count,
+                fan_count=p.fan_count,
+                tasks=p.tasks,
+            )
+            for p in self.pages
+        ]
+
+
+class FakeAnalyticsClient:
+    def __init__(self) -> None:
+        self.round = 1
+
+    async def fetch_page_basic_stats(
+        self, page_access_token: str, fb_page_id: str
+    ) -> RemotePageStats:
+        bump = 250 * (self.round - 1)
+        if fb_page_id == "1001":
+            return RemotePageStats(
+                fb_page_id="1001",
+                name="Page Ngôn Tình 01",
+                category="Entertainment",
+                followers_count=15000 + bump,
+                fan_count=14000 + bump,
+            )
+        return RemotePageStats(
+            fb_page_id="1002",
+            name="Page Review Phim 02",
+            category="Media",
+            followers_count=8500 + bump,
+            fan_count=8000 + bump,
+        )
+
+    async def fetch_page_reels(
+        self, page_access_token: str, fb_page_id: str, limit: int = 30
+    ) -> list[RemoteReelItem]:
+        now = datetime.now(timezone.utc)
+        if fb_page_id == "1001":
+            return [
+                RemoteReelItem(
+                    fb_reel_id="reel_a1",
+                    description="Tập 1 ngôn tình siêu cuốn",
+                    permalink_url="https://www.facebook.com/reel/reel_a1",
+                    length_seconds=45.0,
+                    published_at=now - timedelta(hours=5),
+                    likes=120 * self.round,
+                    comments=30 * self.round,
+                ),
+                RemoteReelItem(
+                    fb_reel_id="reel_a2",
+                    description="Tập 2 nhẹ nhàng",
+                    permalink_url="https://www.facebook.com/reel/reel_a2",
+                    length_seconds=30.0,
+                    published_at=now - timedelta(days=2),
+                    likes=40,
+                    comments=10,
+                ),
+            ]
+        return [
+            RemoteReelItem(
+                fb_reel_id="reel_b1",
+                description="Review phim bom tấn",
+                permalink_url="https://www.facebook.com/reel/reel_b1",
+                length_seconds=60.0,
+                published_at=now - timedelta(hours=12),
+                likes=80,
+                comments=20,
+            )
+        ]
+
+    async def fetch_reel_insights(
+        self, page_access_token: str, fb_reel_id: str
+    ) -> dict[str, int]:
+        if fb_reel_id == "reel_a1":
+            # Round 1: 1000 views -> Round 2: 3200 views (+2200 -> viral!)
+            views = 1000 if self.round == 1 else 3200
+            return {
+                "views": views,
+                "plays": views,
+                "replays": 150 * self.round,
+                "reach": int(views * 0.85),
+                "avg_watch_time_ms": 18500,
+                "shares": 45 * self.round,
+                "likes": 120 * self.round,
+                "comments": 30 * self.round,
+            }
+        if fb_reel_id == "reel_a2":
+            views = 900 if self.round == 1 else 950
+            return {
+                "views": views,
+                "plays": views,
+                "replays": 20,
+                "reach": 800,
+                "avg_watch_time_ms": 9200,
+                "shares": 5,
+                "likes": 40,
+                "comments": 10,
+            }
+        return {
+            "views": 2000 if self.round == 1 else 2100,
+            "plays": 2000 if self.round == 1 else 2100,
+            "replays": 50,
+            "reach": 1800,
+            "avg_watch_time_ms": 21000,
+            "shares": 15,
+            "likes": 80,
+            "comments": 20,
+        }
+
+
+def _build_client(fake_setup: FakeGraphForSetup, fake_analytics: FakeAnalyticsClient):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_graph_client] = lambda: fake_setup
+    app.dependency_overrides[get_analytics_client] = lambda: fake_analytics
+    return TestClient(app), TestingSessionLocal
+
+
+def test_analytics_sync_growth_viral_and_page_groups() -> None:
+    fake_setup = FakeGraphForSetup()
+    fake_analytics = FakeAnalyticsClient()
+    client, SessionLocal = _build_client(fake_setup, fake_analytics)
+
+    try:
+        with client:
+            # Seed 1 token with 2 pages
+            res_tok = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Sáng", "access_token": "EAA_ANALYTICS_SEED_0001"},
+            )
+            assert res_tok.status_code == 201
+
+            # Create Page Group & assign Page 1
+            pg_grp = client.post(
+                "/api/v1/analytics/page-groups",
+                json={"name": "Ngôn Tình", "color": "#ec4899"},
+            )
+            assert pg_grp.status_code == 201
+            group_id = pg_grp.json()["id"]
+
+            pages_initial = client.get("/api/v1/analytics/pages").json()
+            assert pages_initial["total_pages"] == 2
+            p1 = next(p for p in pages_initial["pages"] if p["fb_page_id"] == "1001")
+
+            assign = client.post(
+                "/api/v1/analytics/pages/assign-group",
+                json={"page_ids": [p1["id"]], "page_group_id": group_id},
+            )
+            assert assign.status_code == 200
+            assert assign.json()["affected_count"] == 1
+
+            # Sync round 1 (inline=true for deterministic test)
+            j1 = client.post("/api/v1/analytics/sync?inline=true", json={})
+            assert j1.status_code == 202
+            assert j1.json()["status"] == "completed"
+            assert j1.json()["succeeded_pages"] == 2
+
+            # Shift round 1 snapshots back by 1 hour so round 2 creates a distinct time bucket
+            with SessionLocal() as db:
+                snaps = db.execute(select(FbReelSnapshot)).scalars().all()
+                for s in snaps:
+                    s.captured_at = datetime.now(timezone.utc) - timedelta(hours=1)
+                db.commit()
+
+            # Sync round 2 -> reel_a1 jumps from 1000 to 3200 (+2200 -> viral!)
+            fake_analytics.round = 2
+            j2 = client.post("/api/v1/analytics/sync?inline=true", json={})
+            assert j2.status_code == 202
+            assert j2.json()["succeeded_pages"] == 2
+
+            detail = client.get(f"/api/v1/analytics/pages/{p1['id']}").json()
+            assert detail["page"]["page_group_name"] == "Ngôn Tình"
+            assert detail["page"]["viral_reels_count"] == 1
+            reel_a1 = next(r for r in detail["reels"] if r["fb_reel_id"] == "reel_a1")
+            assert reel_a1["views"] == 3200
+            assert reel_a1["views_delta_last"] == 2200
+            assert reel_a1["views_delta_24h"] == 2200
+            assert reel_a1["is_viral"] is True
+
+            # Growth chart cumulative & delta
+            cum = client.get(
+                f"/api/v1/analytics/pages/{p1['id']}/growth?mode=cumulative&range=7d"
+            ).json()
+            assert cum["snapshot_count"] == 2
+            assert len(cum["points"]) == 2
+            key_a1 = next(s["data_key"] for s in cum["series"] if s["fb_reel_id"] == "reel_a1")
+            assert cum["points"][0][key_a1] == 1000
+            assert cum["points"][1][key_a1] == 3200
+
+            delta = client.get(
+                f"/api/v1/analytics/pages/{p1['id']}/growth?mode=delta&range=7d"
+            ).json()
+            assert delta["points"][0][key_a1] == 0
+            assert delta["points"][1][key_a1] == 2200
+
+            # Top reels leaderboard with viral_only & group filter
+            top_viral = client.get(
+                f"/api/v1/analytics/top-reels?page_group_id={group_id}&viral_only=true"
+            ).json()
+            assert len(top_viral) == 1
+            assert top_viral[0]["fb_reel_id"] == "reel_a1"
+
+            # Settings update
+            cfg = client.patch(
+                "/api/v1/analytics/settings",
+                json={"auto_sync_enabled": False, "sync_interval_minutes": 30, "reels_limit_per_page": 50},
+            ).json()
+            assert cfg["auto_sync_enabled"] is False
+            assert cfg["sync_interval_minutes"] == 30
+            assert cfg["reels_limit_per_page"] == 50
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_flexible_per_shift_page_locks_and_bulk_actions() -> None:
+    fake_setup = FakeGraphForSetup()
+    fake_analytics = FakeAnalyticsClient()
+    client, SessionLocal = _build_client(fake_setup, fake_analytics)
+
+    try:
+        with client:
+            # 3 shift groups with 3 tokens managing the same pages
+            g1 = client.post("/api/v1/facebook/groups", json={"name": "Sáng"}).json()
+            g2 = client.post("/api/v1/facebook/groups", json={"name": "Chiều"}).json()
+            g3 = client.post("/api/v1/facebook/groups", json={"name": "Đêm"}).json()
+
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Sáng 1", "access_token": "EAA_SHIFT_SANG_0001", "group_id": g1["id"]},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Chiều 1", "access_token": "EAA_SHIFT_CHIEU_0002", "group_id": g2["id"]},
+            ).json()["token"]
+            t3 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Đêm 1", "access_token": "EAA_SHIFT_DEM_0003", "group_id": g3["id"]},
+            ).json()["token"]
+
+            pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            p1_id = pages[0]["id"]
+            p2_id = pages[1]["id"]
+            assert pages[0]["effective_status"]["status"] == "ready"
+
+            # 1. Method 2: Lock 1 of 3 tokens (user manual) -> partial_token_lock (2/3 active)
+            client.post(f"/api/v1/facebook/tokens/{t2['id']}/lock", json={"reason": "Tạm dừng ca chiều"})
+            p1_after_1 = client.get(f"/api/v1/analytics/pages/{p1_id}").json()["page"]
+            eff1 = p1_after_1["effective_status"]
+            assert eff1["status"] == "partial_token_lock"
+            assert eff1["active_token_count"] == 2
+            assert eff1["total_enabled_token_count"] == 3
+            assert "Do người dùng khóa Token" in eff1["lock_reason"]
+
+            # 2. Lock remaining 2 tokens -> ALL locked -> locked_by_token
+            client.post(f"/api/v1/facebook/tokens/{t1['id']}/lock", json={"reason": "Test lock 1"})
+            client.post(f"/api/v1/facebook/tokens/{t3['id']}/lock", json={"reason": "Test lock 3"})
+            p1_all_locked = client.get(f"/api/v1/analytics/pages/{p1_id}").json()["page"]
+            assert p1_all_locked["effective_status"]["status"] == "locked_by_token"
+            assert p1_all_locked["effective_status"]["can_manual_unlock"] is False
+
+            # Cannot manually unlock a page that is locked_by_token
+            unlock_blocked = client.post(f"/api/v1/analytics/pages/{p1_id}/unlock")
+            assert unlock_blocked.status_code == 409
+
+            # Bulk unlock skips locked_by_token pages cleanly
+            bulk_un = client.post(
+                "/api/v1/analytics/pages/bulk-unlock",
+                json={"page_ids": [p1_id, p2_id]},
+            ).json()
+            assert bulk_un["affected_count"] == 0
+            assert bulk_un["skipped_count"] == 2
+
+            # Unlock 1 token -> page automatically unlocks to partial_token_lock
+            client.post(
+                f"/api/v1/facebook/tokens/{t1['id']}/unlock",
+                json={"verify_after_unlock": False},
+            )
+            p1_partial = client.get(f"/api/v1/analytics/pages/{p1_id}").json()["page"]
+            assert p1_partial["effective_status"]["status"] == "partial_token_lock"
+
+            # Unlock remaining tokens -> ready
+            client.post(f"/api/v1/facebook/tokens/{t2['id']}/unlock", json={"verify_after_unlock": False})
+            client.post(f"/api/v1/facebook/tokens/{t3['id']}/unlock", json={"verify_after_unlock": False})
+            assert client.get(f"/api/v1/analytics/pages/{p1_id}").json()["page"]["effective_status"]["status"] == "ready"
+
+            # 3. Manual timed page lock (4 hours) -> unlockable manually
+            locked_m = client.post(
+                f"/api/v1/analytics/pages/{p1_id}/lock",
+                json={"duration_hours": 4, "reason": "Đang tối ưu nội dung"},
+            ).json()
+            assert locked_m["effective_status"]["status"] == "locked_manual"
+            assert locked_m["effective_status"]["can_manual_unlock"] is True
+            assert locked_m["effective_status"]["remaining_minutes"] >= 238
+
+            unlocked_m = client.post(f"/api/v1/analytics/pages/{p1_id}/unlock").json()
+            assert unlocked_m["effective_status"]["status"] == "ready"
+
+            # 4. Post cooldown lock -> unlockable manually
+            with SessionLocal() as db:
+                cd = analytics_service.apply_post_cooldown_lock(db, p2_id, 2.0, "Nghỉ sau đăng Reels")
+                assert cd.effective_status.status == "locked_post_cooldown"
+                assert cd.effective_status.can_manual_unlock is True
+
+            # Bulk lock & bulk unlock
+            bl = client.post(
+                "/api/v1/analytics/pages/bulk-lock",
+                json={"page_ids": [p1_id, p2_id], "duration_hours": 6, "reason": "Bảo trì"},
+            ).json()
+            assert bl["affected_count"] == 2
+
+            bu = client.post(
+                "/api/v1/analytics/pages/bulk-unlock",
+                json={"page_ids": [p1_id, p2_id]},
+            ).json()
+            assert bu["affected_count"] == 2
+            assert bu["skipped_count"] == 0
+    finally:
+        app.dependency_overrides.clear()

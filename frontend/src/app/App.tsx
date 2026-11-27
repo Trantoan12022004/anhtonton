@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { SystemOverview } from "../features/system";
 import { FacebookPagesModule } from "../features/facebook";
+import { FanpageAnalyticsModule } from "../features/analytics";
 
 type NavItemId = "system" | "facebook" | "analytics" | "autopost" | "media";
 
@@ -40,7 +41,7 @@ const NAV_ITEMS: NavItem[] = [
     label: "Fanpage Analytics",
     branch: "feat/fanpage-analytics",
     icon: <BarChart3 className="h-4 w-4" />,
-    ready: false,
+    ready: true,
   },
   {
     id: "autopost",
@@ -116,6 +117,8 @@ export function App() {
           <SystemOverview />
         ) : activeNav === "facebook" ? (
           <FacebookPagesModule />
+        ) : activeNav === "analytics" ? (
+          <FanpageAnalyticsModule onNavigateToTokens={() => setActiveNav("facebook")} />
         ) : (
           <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center">
             <div className="rounded-xl bg-zinc-900 p-3 text-indigo-400">

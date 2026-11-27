@@ -1,0 +1,1257 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.database import SessionLocal
+from app.core.security import decrypt_secret
+from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
+from app.modules.analytics.models import (
+    AnalyticsSettings,
+    AnalyticsSyncJob,
+    FbPageGroup,
+    FbPageSnapshot,
+    FbPageState,
+    FbReel,
+    FbReelSnapshot,
+)
+from app.modules.analytics.schemas import (
+    AnalyticsPageSummaryOut,
+    AnalyticsPagesListResponse,
+    AnalyticsSettingsOut,
+    AnalyticsSettingsUpdate,
+    BulkActionResponse,
+    GrowthSeriesMeta,
+    PageDetailOut,
+    PageEffectiveStatusOut,
+    PageGroupCreate,
+    PageGroupOut,
+    PageGroupUpdate,
+    PageGrowthResponse,
+    PageLockRequest,
+    ReelOut,
+    SyncJobOut,
+    TokenLockNoteOut,
+    TopReelItemOut,
+)
+from app.modules.facebook.graph_client import MetaGraphError
+from app.modules.facebook.models import FbPage, FbToken, FbTokenPage
+
+CHART_COLORS = [
+    "#6366f1",
+    "#10b981",
+    "#f59e0b",
+    "#ec4899",
+    "#06b6d4",
+    "#a855f7",
+    "#f97316",
+    "#84cc16",
+]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _get_or_create_page_state(db: Session, page_id: int) -> FbPageState:
+    state = db.execute(
+        select(FbPageState)
+        .options(selectinload(FbPageState.page_group))
+        .where(FbPageState.page_id == page_id)
+    ).scalar_one_or_none()
+    if state is None:
+        state = FbPageState(page_id=page_id)
+        db.add(state)
+        db.flush()
+    return state
+
+
+def get_or_create_settings(db: Session) -> AnalyticsSettings:
+    settings = db.execute(select(AnalyticsSettings).where(AnalyticsSettings.id == 1)).scalar_one_or_none()
+    if settings is None:
+        settings = AnalyticsSettings(
+            id=1,
+            auto_sync_enabled=True,
+            sync_interval_minutes=60,
+            reels_limit_per_page=30,
+        )
+        db.add(settings)
+        db.commit()
+        db.refresh(settings)
+    return settings
+
+
+def _format_token_lock_note(tok: FbToken) -> TokenLockNoteOut:
+    group_name = tok.group.name if tok.group else None
+    prefix = f"{group_name} · {tok.name}" if group_name else tok.name
+    if tok.lock_source == "user_manual":
+        note = f"Do người dùng khóa Token '{prefix}'"
+        if tok.lock_reason and tok.lock_reason not in ("Người dùng khóa thủ công.", "Khóa thủ công từ màn hình quản lý."):
+            note = f"{note}: {tok.lock_reason}"
+    else:
+        reason = tok.lock_reason or tok.last_error or "Token gặp lỗi xác thực/quyền"
+        note = f"Token '{prefix}' lỗi: {reason}"
+
+    return TokenLockNoteOut(
+        token_id=tok.id,
+        token_name=tok.name,
+        group_name=group_name,
+        lock_source=tok.lock_source,
+        lock_reason=tok.lock_reason,
+        locked_at=_ensure_utc(tok.locked_at),
+        note=note,
+    )
+
+
+def compute_page_effective_status(
+    db: Session,
+    page: FbPage,
+    state: FbPageState | None,
+) -> PageEffectiveStatusOut:
+    now = _utcnow()
+
+    # Auto-expire timed manual / cooldown locks
+    if state is not None and state.lock_type in ("manual", "post_cooldown"):
+        until = _ensure_utc(state.locked_until)
+        if until is not None and until <= now:
+            state.lock_type = "none"
+            state.locked_at = None
+            state.locked_until = None
+            state.lock_reason = None
+            db.flush()
+
+    enabled_links = [link for link in (page.token_links or []) if link.is_enabled and link.token is not None]
+    total_enabled = len(enabled_links)
+    locked_token_notes: list[TokenLockNoteOut] = []
+    active_count = 0
+
+    for link in enabled_links:
+        tok = link.token
+        if tok.is_locked:
+            locked_token_notes.append(_format_token_lock_note(tok))
+        else:
+            active_count += 1
+
+    # 1. Explicit page-level lock (manual or post_cooldown)
+    if state is not None and state.lock_type in ("manual", "post_cooldown"):
+        until = _ensure_utc(state.locked_until)
+        remaining_min = (
+            max(1, int((until - now).total_seconds() // 60) + (1 if (until - now).total_seconds() % 60 > 0 else 0))
+            if until is not None
+            else None
+        )
+        is_manual = state.lock_type == "manual"
+        return PageEffectiveStatusOut(
+            status="locked_manual" if is_manual else "locked_post_cooldown",
+            label="Khóa thủ công" if is_manual else "Nghỉ sau đăng bài",
+            can_manual_unlock=True,
+            active_token_count=active_count,
+            total_enabled_token_count=total_enabled,
+            locked_tokens=locked_token_notes,
+            lock_type=state.lock_type,
+            locked_at=_ensure_utc(state.locked_at),
+            locked_until=until,
+            remaining_minutes=remaining_min,
+            lock_reason=state.lock_reason or ("Người dùng khóa thủ công." if is_manual else "Nghỉ giãn cách sau đăng bài."),
+        )
+
+    # 2. No enabled tokens at all
+    if total_enabled == 0:
+        return PageEffectiveStatusOut(
+            status="unavailable",
+            label="Chưa có Token bật",
+            can_manual_unlock=False,
+            active_token_count=0,
+            total_enabled_token_count=0,
+            locked_tokens=[],
+            lock_type="none",
+            lock_reason="Page chưa có Token nào đang bật bên tab Token.",
+        )
+
+    # 3. Option 2 (Flexible per shift): ALL enabled tokens locked -> full locked_by_token
+    if active_count == 0:
+        combined = " | ".join(item.note for item in locked_token_notes)
+        earliest_lock = min((item.locked_at for item in locked_token_notes if item.locked_at), default=None)
+        return PageEffectiveStatusOut(
+            status="locked_by_token",
+            label="Khóa do Token",
+            can_manual_unlock=False,
+            active_token_count=0,
+            total_enabled_token_count=total_enabled,
+            locked_tokens=locked_token_notes,
+            lock_type="token",
+            locked_at=earliest_lock,
+            lock_reason=combined,
+        )
+
+    # 4. Option 2 (Flexible per shift): SOME tokens locked, SOME active -> partial_token_lock
+    if locked_token_notes:
+        combined = " | ".join(item.note for item in locked_token_notes)
+        return PageEffectiveStatusOut(
+            status="partial_token_lock",
+            label=f"Cảnh báo ({active_count}/{total_enabled} Token sống)",
+            can_manual_unlock=False,
+            active_token_count=active_count,
+            total_enabled_token_count=total_enabled,
+            locked_tokens=locked_token_notes,
+            lock_type="partial_token",
+            lock_reason=combined,
+        )
+
+    # 5. Ready across all enabled tokens
+    return PageEffectiveStatusOut(
+        status="ready",
+        label="Sẵn sàng",
+        can_manual_unlock=False,
+        active_token_count=active_count,
+        total_enabled_token_count=total_enabled,
+        locked_tokens=[],
+        lock_type="none",
+        lock_reason=None,
+    )
+
+
+def _serialize_page_summary(
+    db: Session,
+    page: FbPage,
+    state: FbPageState | None,
+) -> AnalyticsPageSummaryOut:
+    eff = compute_page_effective_status(db, page, state)
+    group = state.page_group if state else None
+    return AnalyticsPageSummaryOut(
+        id=page.id,
+        fb_page_id=page.fb_page_id,
+        name=page.name,
+        category=page.category,
+        avatar_url=page.avatar_url,
+        page_url=f"https://www.facebook.com/{page.fb_page_id}",
+        followers_count=page.followers_count,
+        fan_count=page.fan_count,
+        page_group_id=group.id if group else None,
+        page_group_name=group.name if group else None,
+        page_group_color=group.color if group else None,
+        reels_count=state.reels_count if state else 0,
+        total_reel_views=state.total_reel_views if state else 0,
+        total_reel_engagements=state.total_reel_engagements if state else 0,
+        views_delta_24h=state.views_delta_24h if state else 0,
+        viral_reels_count=state.viral_reels_count if state else 0,
+        last_synced_at=_ensure_utc(state.last_synced_at) if state else None,
+        last_error=state.last_error if state else None,
+        effective_status=eff,
+    )
+
+
+def _serialize_reel(reel: FbReel) -> ReelOut:
+    return ReelOut(
+        id=reel.id,
+        page_id=reel.page_id,
+        fb_reel_id=reel.fb_reel_id,
+        description=reel.description,
+        permalink_url=reel.permalink_url or f"https://www.facebook.com/reel/{reel.fb_reel_id}",
+        thumbnail_url=reel.thumbnail_url,
+        length_seconds=reel.length_seconds,
+        published_at=_ensure_utc(reel.published_at),
+        views=reel.views,
+        plays=reel.plays,
+        replays=reel.replays,
+        reach=reel.reach,
+        likes=reel.likes,
+        comments=reel.comments,
+        shares=reel.shares,
+        avg_watch_time_ms=reel.avg_watch_time_ms,
+        engagement_rate=round(reel.engagement_rate, 2),
+        views_delta_last=reel.views_delta_last,
+        views_delta_24h=reel.views_delta_24h,
+        is_viral=reel.is_viral,
+        last_synced_at=_ensure_utc(reel.last_synced_at),
+    )
+
+
+def _load_all_pages_with_states(db: Session) -> tuple[list[FbPage], dict[int, FbPageState]]:
+    pages = (
+        db.execute(
+            select(FbPage)
+            .options(
+                selectinload(FbPage.token_links)
+                .selectinload(FbTokenPage.token)
+                .selectinload(FbToken.group)
+            )
+            .order_by(FbPage.name.asc())
+        )
+        .scalars()
+        .all()
+    )
+    states = (
+        db.execute(select(FbPageState).options(selectinload(FbPageState.page_group)))
+        .scalars()
+        .all()
+    )
+    state_by_page = {s.page_id: s for s in states}
+    return list(pages), state_by_page
+
+
+# --- Page Groups CRUD ---
+
+
+def list_page_groups(db: Session) -> list[PageGroupOut]:
+    groups = (
+        db.execute(select(FbPageGroup).order_by(FbPageGroup.sort_order.asc(), FbPageGroup.id.asc()))
+        .scalars()
+        .all()
+    )
+    pages, state_by_page = _load_all_pages_with_states(db)
+    summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id)) for p in pages]
+    db.commit()
+
+    out: list[PageGroupOut] = []
+    for g in groups:
+        g_pages = [s for s in summaries if s.page_group_id == g.id]
+        out.append(
+            PageGroupOut(
+                id=g.id,
+                name=g.name,
+                description=g.description,
+                color=g.color,
+                sort_order=g.sort_order,
+                page_count=len(g_pages),
+                ready_count=sum(
+                    1
+                    for s in g_pages
+                    if s.effective_status.status in ("ready", "partial_token_lock")
+                ),
+                locked_count=sum(
+                    1
+                    for s in g_pages
+                    if s.effective_status.status
+                    in ("locked_by_token", "locked_manual", "locked_post_cooldown")
+                ),
+                total_reel_views=sum(s.total_reel_views for s in g_pages),
+                created_at=g.created_at,
+                updated_at=g.updated_at,
+            )
+        )
+    return out
+
+
+def create_page_group(db: Session, payload: PageGroupCreate) -> PageGroupOut:
+    name = payload.name.strip()
+    existing = db.execute(select(FbPageGroup).where(FbPageGroup.name == name)).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Nhóm Page '{name}' đã tồn tại.",
+        )
+    group = FbPageGroup(
+        name=name,
+        description=payload.description.strip() if payload.description else None,
+        color=payload.color.strip() or "#10b981",
+        sort_order=payload.sort_order,
+    )
+    db.add(group)
+    db.commit()
+    db.refresh(group)
+    return PageGroupOut(
+        id=group.id,
+        name=group.name,
+        description=group.description,
+        color=group.color,
+        sort_order=group.sort_order,
+        created_at=group.created_at,
+        updated_at=group.updated_at,
+    )
+
+
+def update_page_group(db: Session, group_id: int, payload: PageGroupUpdate) -> PageGroupOut:
+    group = db.execute(select(FbPageGroup).where(FbPageGroup.id == group_id)).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Page.")
+    if payload.name is not None:
+        cleaned = payload.name.strip()
+        conflict = db.execute(
+            select(FbPageGroup).where(FbPageGroup.name == cleaned, FbPageGroup.id != group_id)
+        ).scalar_one_or_none()
+        if conflict is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Nhóm Page '{cleaned}' đã tồn tại.",
+            )
+        group.name = cleaned
+    if payload.description is not None:
+        group.description = payload.description.strip() or None
+    if payload.color is not None:
+        group.color = payload.color.strip() or "#10b981"
+    if payload.sort_order is not None:
+        group.sort_order = payload.sort_order
+    db.commit()
+    for item in list_page_groups(db):
+        if item.id == group_id:
+            return item
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Page.")
+
+
+def delete_page_group(db: Session, group_id: int) -> None:
+    group = db.execute(select(FbPageGroup).where(FbPageGroup.id == group_id)).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Page.")
+    states = db.execute(select(FbPageState).where(FbPageState.page_group_id == group_id)).scalars().all()
+    for st in states:
+        st.page_group_id = None
+    db.delete(group)
+    db.commit()
+
+
+def assign_pages_group(
+    db: Session, page_ids: list[int], page_group_id: int | None
+) -> BulkActionResponse:
+    if page_group_id is not None:
+        group = db.execute(
+            select(FbPageGroup).where(FbPageGroup.id == page_group_id)
+        ).scalar_one_or_none()
+        if group is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Nhóm Page đích không tồn tại."
+            )
+
+    pages = db.execute(select(FbPage).where(FbPage.id.in_(page_ids))).scalars().all()
+    for page in pages:
+        state = _get_or_create_page_state(db, page.id)
+        state.page_group_id = page_group_id
+    db.commit()
+    return BulkActionResponse(
+        affected_count=len(pages),
+        message=f"Đã cập nhật nhóm cho {len(pages)} Fanpage.",
+    )
+
+
+# --- Page List, Detail, Locking & Growth ---
+
+
+def list_analytics_pages(
+    db: Session,
+    *,
+    page_group_id: int | None = None,
+    ungrouped_only: bool = False,
+    status_filter: str | None = None,
+    search: str | None = None,
+) -> AnalyticsPagesListResponse:
+    pages, state_by_page = _load_all_pages_with_states(db)
+    all_summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id)) for p in pages]
+    db.commit()
+
+    ready_count = sum(1 for s in all_summaries if s.effective_status.status == "ready")
+    partial_count = sum(1 for s in all_summaries if s.effective_status.status == "partial_token_lock")
+    tok_locked_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_by_token")
+    manual_locked_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_manual")
+    cooldown_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_post_cooldown")
+    total_views = sum(s.total_reel_views for s in all_summaries)
+    total_viral = sum(s.viral_reels_count for s in all_summaries)
+
+    filtered = all_summaries
+    if ungrouped_only:
+        filtered = [s for s in filtered if s.page_group_id is None]
+    elif page_group_id is not None:
+        filtered = [s for s in filtered if s.page_group_id == page_group_id]
+
+    if status_filter == "all_locked":
+        filtered = [
+            s
+            for s in filtered
+            if s.effective_status.status
+            in ("locked_by_token", "locked_manual", "locked_post_cooldown", "partial_token_lock")
+        ]
+    elif status_filter and status_filter != "all":
+        filtered = [s for s in filtered if s.effective_status.status == status_filter]
+
+    if search:
+        q = search.strip().lower()
+        filtered = [
+            s
+            for s in filtered
+            if q in s.name.lower()
+            or q in s.fb_page_id.lower()
+            or (s.category and q in s.category.lower())
+            or (s.page_group_name and q in s.page_group_name.lower())
+        ]
+
+    return AnalyticsPagesListResponse(
+        total_pages=len(all_summaries),
+        ready_count=ready_count,
+        partial_token_lock_count=partial_count,
+        locked_by_token_count=tok_locked_count,
+        locked_manual_count=manual_locked_count,
+        locked_cooldown_count=cooldown_count,
+        total_reel_views=total_views,
+        total_viral_reels=total_viral,
+        pages=filtered,
+    )
+
+
+def get_page_detail(db: Session, page_id: int) -> PageDetailOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    state = db.execute(
+        select(FbPageState).options(selectinload(FbPageState.page_group)).where(FbPageState.page_id == page_id)
+    ).scalar_one_or_none()
+    summary = _serialize_page_summary(db, page, state)
+    db.commit()
+
+    reels = (
+        db.execute(
+            select(FbReel)
+            .where(FbReel.page_id == page_id)
+            .order_by(desc(FbReel.published_at), desc(FbReel.views))
+        )
+        .scalars()
+        .all()
+    )
+    serialized = [_serialize_reel(r) for r in reels]
+    top_reels = sorted(serialized, key=lambda r: (r.views, r.views_delta_24h), reverse=True)[:5]
+
+    return PageDetailOut(page=summary, top_reels=top_reels, reels=serialized)
+
+
+def lock_page_manual(
+    db: Session, page_id: int, payload: PageLockRequest
+) -> AnalyticsPageSummaryOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    state = _get_or_create_page_state(db, page_id)
+    now = _utcnow()
+    state.lock_type = "manual"
+    state.locked_at = now
+    state.locked_until = (
+        now + timedelta(hours=payload.duration_hours) if payload.duration_hours else None
+    )
+    state.lock_reason = (payload.reason or "").strip() or (
+        f"Người dùng khóa thủ công ({payload.duration_hours:g} giờ)."
+        if payload.duration_hours
+        else "Người dùng khóa thủ công (vô thời hạn)."
+    )
+    db.commit()
+    db.refresh(state)
+    return _serialize_page_summary(db, page, state)
+
+
+def apply_post_cooldown_lock(
+    db: Session, page_id: int, duration_hours: float, reason: str | None = None
+) -> AnalyticsPageSummaryOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    state = _get_or_create_page_state(db, page_id)
+    now = _utcnow()
+    state.lock_type = "post_cooldown"
+    state.locked_at = now
+    state.locked_until = now + timedelta(hours=duration_hours)
+    state.lock_reason = (reason or "").strip() or f"Nghỉ giãn cách sau khi đăng bài ({duration_hours:g} giờ)."
+    db.commit()
+    db.refresh(state)
+    return _serialize_page_summary(db, page, state)
+
+
+def unlock_page(db: Session, page_id: int) -> AnalyticsPageSummaryOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    state = _get_or_create_page_state(db, page_id)
+    eff = compute_page_effective_status(db, page, state)
+
+    if eff.status == "locked_by_token":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Page đang bị khóa do toàn bộ Token quản lý đều bị khóa. Hãy mở khóa Token bên tab Token để Page tự động mở.",
+        )
+
+    if state.lock_type in ("manual", "post_cooldown"):
+        state.lock_type = "none"
+        state.locked_at = None
+        state.locked_until = None
+        state.lock_reason = None
+        db.commit()
+        db.refresh(state)
+
+    return _serialize_page_summary(db, page, state)
+
+
+def bulk_lock_pages(
+    db: Session, page_ids: list[int], duration_hours: float | None, reason: str | None
+) -> BulkActionResponse:
+    pages = db.execute(select(FbPage).where(FbPage.id.in_(page_ids))).scalars().all()
+    now = _utcnow()
+    until = now + timedelta(hours=duration_hours) if duration_hours else None
+    text_reason = (reason or "").strip() or (
+        f"Khóa hàng loạt ({duration_hours:g} giờ)." if duration_hours else "Khóa hàng loạt (vô thời hạn)."
+    )
+    for p in pages:
+        state = _get_or_create_page_state(db, p.id)
+        state.lock_type = "manual"
+        state.locked_at = now
+        state.locked_until = until
+        state.lock_reason = text_reason
+    db.commit()
+    return BulkActionResponse(
+        affected_count=len(pages),
+        message=f"Đã khóa thủ công {len(pages)} Fanpage.",
+    )
+
+
+def bulk_unlock_pages(db: Session, page_ids: list[int]) -> BulkActionResponse:
+    pages = (
+        db.execute(
+            select(FbPage)
+            .options(
+                selectinload(FbPage.token_links)
+                .selectinload(FbTokenPage.token)
+                .selectinload(FbToken.group)
+            )
+            .where(FbPage.id.in_(page_ids))
+        )
+        .scalars()
+        .all()
+    )
+    unlocked = 0
+    skipped = 0
+    for p in pages:
+        state = _get_or_create_page_state(db, p.id)
+        eff = compute_page_effective_status(db, p, state)
+        if state.lock_type in ("manual", "post_cooldown"):
+            state.lock_type = "none"
+            state.locked_at = None
+            state.locked_until = None
+            state.lock_reason = None
+            unlocked += 1
+        elif eff.status in ("locked_by_token", "partial_token_lock"):
+            skipped += 1
+    db.commit()
+    msg = f"Đã mở khóa {unlocked} Fanpage."
+    if skipped > 0:
+        msg += f" Bỏ qua {skipped} Fanpage đang bị khóa do Token (cần mở bên tab Token)."
+    return BulkActionResponse(affected_count=unlocked, skipped_count=skipped, message=msg)
+
+
+# --- Growth Chart & Top Reels ---
+
+
+def get_page_growth(
+    db: Session,
+    page_id: int,
+    *,
+    reel_ids: list[int] | None = None,
+    mode: str = "cumulative",
+    time_range: str = "7d",
+) -> PageGrowthResponse:
+    page = db.execute(select(FbPage).where(FbPage.id == page_id)).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    if reel_ids:
+        selected_reels = (
+            db.execute(
+                select(FbReel)
+                .where(FbReel.page_id == page_id, FbReel.id.in_(reel_ids[:8]))
+                .order_by(desc(FbReel.views))
+            )
+            .scalars()
+            .all()
+        )
+    else:
+        selected_reels = (
+            db.execute(
+                select(FbReel)
+                .where(FbReel.page_id == page_id)
+                .order_by(desc(FbReel.views), desc(FbReel.views_delta_24h))
+                .limit(5)
+            )
+            .scalars()
+            .all()
+        )
+
+    if not selected_reels:
+        return PageGrowthResponse(
+            page_id=page_id,
+            mode="delta" if mode == "delta" else "cumulative",
+            range=time_range if time_range in ("24h", "7d", "30d", "all") else "7d",  # type: ignore[arg-type]
+            snapshot_count=0,
+            series=[],
+            points=[],
+        )
+
+    now = _utcnow()
+    cutoff: datetime | None = None
+    if time_range == "24h":
+        cutoff = now - timedelta(hours=24)
+    elif time_range == "7d":
+        cutoff = now - timedelta(days=7)
+    elif time_range == "30d":
+        cutoff = now - timedelta(days=30)
+
+    reel_id_list = [r.id for r in selected_reels]
+    snap_stmt = (
+        select(FbReelSnapshot)
+        .where(FbReelSnapshot.reel_id.in_(reel_id_list))
+        .order_by(FbReelSnapshot.captured_at.asc(), FbReelSnapshot.id.asc())
+    )
+    if cutoff is not None:
+        snap_stmt = snap_stmt.where(FbReelSnapshot.captured_at >= cutoff)
+    snapshots = db.execute(snap_stmt).scalars().all()
+
+    series: list[GrowthSeriesMeta] = []
+    for idx, reel in enumerate(selected_reels):
+        raw_title = (reel.description or f"Reel {reel.fb_reel_id[-6:]}").strip()
+        short_label = raw_title if len(raw_title) <= 34 else raw_title[:31] + "..."
+        series.append(
+            GrowthSeriesMeta(
+                data_key=f"r_{reel.id}",
+                reel_id=reel.id,
+                fb_reel_id=reel.fb_reel_id,
+                label=short_label,
+                color=CHART_COLORS[idx % len(CHART_COLORS)],
+                total_views=reel.views,
+                views_delta_24h=reel.views_delta_24h,
+                is_viral=reel.is_viral,
+            )
+        )
+
+    # Group snapshots by second-level timestamp bucket (all reels synced in one run share same captured_at)
+    buckets: dict[str, dict[int, int]] = {}
+    bucket_dt: dict[str, datetime] = {}
+    for snap in snapshots:
+        dt = _ensure_utc(snap.captured_at) or now
+        key = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        buckets.setdefault(key, {})[snap.reel_id] = snap.views
+        bucket_dt[key] = dt
+
+    sorted_keys = sorted(buckets.keys())
+    points: list[dict[str, Any]] = []
+    prev_views: dict[int, int] = {}
+
+    for key in sorted_keys:
+        dt = bucket_dt[key]
+        row: dict[str, Any] = {
+            "timestamp": key,
+            "label": dt.strftime("%H:%M %d/%m"),
+        }
+        reel_map = buckets[key]
+        for reel in selected_reels:
+            data_key = f"r_{reel.id}"
+            if reel.id in reel_map:
+                cur_val = reel_map[reel.id]
+                if mode == "delta":
+                    delta_val = max(0, cur_val - prev_views[reel.id]) if reel.id in prev_views else 0
+                    row[data_key] = delta_val
+                else:
+                    row[data_key] = cur_val
+                prev_views[reel.id] = cur_val
+        points.append(row)
+
+    return PageGrowthResponse(
+        page_id=page_id,
+        mode="delta" if mode == "delta" else "cumulative",
+        range=time_range if time_range in ("24h", "7d", "30d", "all") else "7d",  # type: ignore[arg-type]
+        snapshot_count=len(sorted_keys),
+        series=series,
+        points=points,
+    )
+
+
+def list_top_reels(
+    db: Session,
+    *,
+    page_group_id: int | None = None,
+    period: str = "all",
+    sort_by: str = "views",
+    viral_only: bool = False,
+    limit: int = 30,
+) -> list[TopReelItemOut]:
+    pages, state_by_page = _load_all_pages_with_states(db)
+    page_by_id = {p.id: p for p in pages}
+
+    allowed_page_ids: set[int] | None = None
+    if page_group_id is not None:
+        allowed_page_ids = {
+            pid for pid, st in state_by_page.items() if st.page_group_id == page_group_id
+        }
+        if not allowed_page_ids:
+            return []
+
+    stmt = select(FbReel)
+    if allowed_page_ids is not None:
+        stmt = stmt.where(FbReel.page_id.in_(allowed_page_ids))
+    if viral_only:
+        stmt = stmt.where(FbReel.is_viral.is_(True))
+
+    now = _utcnow()
+    if period == "24h":
+        stmt = stmt.where(FbReel.published_at >= now - timedelta(hours=24))
+    elif period == "7d":
+        stmt = stmt.where(FbReel.published_at >= now - timedelta(days=7))
+    elif period == "30d":
+        stmt = stmt.where(FbReel.published_at >= now - timedelta(days=30))
+
+    if sort_by == "delta_24h":
+        stmt = stmt.order_by(desc(FbReel.views_delta_24h), desc(FbReel.views))
+    elif sort_by == "engagement":
+        stmt = stmt.order_by(desc(FbReel.engagement_rate), desc(FbReel.views))
+    elif sort_by == "watch_time":
+        stmt = stmt.order_by(desc(FbReel.avg_watch_time_ms), desc(FbReel.views))
+    else:
+        stmt = stmt.order_by(desc(FbReel.views), desc(FbReel.views_delta_24h))
+
+    reels = db.execute(stmt.limit(limit)).scalars().all()
+    results: list[TopReelItemOut] = []
+    for reel in reels:
+        page = page_by_id.get(reel.page_id)
+        if page is None:
+            continue
+        state = state_by_page.get(page.id)
+        group = state.page_group if state else None
+        base = _serialize_reel(reel)
+        results.append(
+            TopReelItemOut(
+                **base.model_dump(),
+                page_name=page.name,
+                page_fb_id=page.fb_page_id,
+                page_avatar_url=page.avatar_url,
+                page_group_name=group.name if group else None,
+                page_group_color=group.color if group else None,
+            )
+        )
+    return results
+
+
+# --- Sync Engine (Background & Inline) ---
+
+
+def _pick_candidate_page_tokens(page: FbPage) -> list[tuple[FbTokenPage, str]]:
+    enabled = [
+        link
+        for link in (page.token_links or [])
+        if link.is_enabled and link.token is not None and not link.token.is_locked
+    ]
+    # Prefer tokens that already passed insights verification
+    enabled.sort(
+        key=lambda l: (
+            0 if l.token.insights_check_status == "passed" else 1,
+            l.token.id,
+        )
+    )
+    return [(link, decrypt_secret(link.encrypted_page_access_token)) for link in enabled]
+
+
+def _recompute_viral_flags(reels: list[FbReel]) -> int:
+    positive_deltas = [max(r.views_delta_24h, r.views_delta_last) for r in reels if max(r.views_delta_24h, r.views_delta_last) > 0]
+    avg_delta = (sum(positive_deltas) / len(positive_deltas)) if positive_deltas else 0.0
+
+    viral_count = 0
+    for r in reels:
+        delta = max(r.views_delta_24h, r.views_delta_last)
+        base_views = max(1, r.views - delta)
+        pct_growth = delta / base_views if delta > 0 else 0.0
+        is_viral = (delta >= 300 and delta >= avg_delta * 2.0) or (
+            delta >= 100 and pct_growth >= 0.20
+        )
+        r.is_viral = bool(is_viral)
+        if r.is_viral:
+            viral_count += 1
+    return viral_count
+
+
+async def sync_single_page(
+    db: Session,
+    page: FbPage,
+    analytics_client: MetaAnalyticsClient,
+    reels_limit: int,
+) -> tuple[bool, str | None]:
+    candidates = _pick_candidate_page_tokens(page)
+    state = _get_or_create_page_state(db, page.id)
+
+    if not candidates:
+        return False, "SKIPPED_NO_ACTIVE_TOKEN"
+
+    last_exc: Exception | None = None
+    now = _utcnow()
+
+    for _link, page_token in candidates:
+        try:
+            stats = await analytics_client.fetch_page_basic_stats(page_token, page.fb_page_id)
+            remote_reels = await analytics_client.fetch_page_reels(
+                page_token, page.fb_page_id, limit=reels_limit
+            )
+
+            # Enrich each reel with video_insights concurrently (bounded semaphore)
+            sem = asyncio.Semaphore(4)
+
+            async def _enrich(r_item):
+                async with sem:
+                    try:
+                        ins = await analytics_client.fetch_reel_insights(page_token, r_item.fb_reel_id)
+                        r_item.views = max(r_item.views, ins["views"])
+                        r_item.plays = max(r_item.plays, ins["plays"])
+                        r_item.replays = max(r_item.replays, ins["replays"])
+                        r_item.reach = max(r_item.reach, ins["reach"])
+                        r_item.avg_watch_time_ms = max(r_item.avg_watch_time_ms, ins["avg_watch_time_ms"])
+                        r_item.shares = max(r_item.shares, ins["shares"])
+                        r_item.likes = max(r_item.likes, ins["likes"])
+                        r_item.comments = max(r_item.comments, ins["comments"])
+                    except MetaGraphError:
+                        pass
+
+            await asyncio.gather(*[_enrich(r) for r in remote_reels])
+
+            # Update page basic info
+            page.name = stats.name
+            page.category = stats.category
+            page.avatar_url = stats.avatar_url
+            page.followers_count = stats.followers_count
+            page.fan_count = stats.fan_count
+
+            existing_reels = {
+                r.fb_reel_id: r
+                for r in db.execute(select(FbReel).where(FbReel.page_id == page.id)).scalars().all()
+            }
+
+            cutoff_24h = now - timedelta(hours=24)
+            updated_reels: list[FbReel] = []
+
+            for item in remote_reels:
+                reel = existing_reels.get(item.fb_reel_id)
+                prev_views = reel.views if reel is not None else None
+                if reel is None:
+                    reel = FbReel(page_id=page.id, fb_reel_id=item.fb_reel_id)
+                    db.add(reel)
+                    db.flush()
+
+                reel.description = item.description
+                reel.permalink_url = item.permalink_url
+                reel.thumbnail_url = item.thumbnail_url
+                reel.length_seconds = item.length_seconds
+                reel.published_at = item.published_at
+                reel.views = item.views
+                reel.plays = item.plays
+                reel.replays = item.replays
+                reel.reach = item.reach
+                reel.likes = item.likes
+                reel.comments = item.comments
+                reel.shares = item.shares
+                reel.avg_watch_time_ms = item.avg_watch_time_ms
+
+                total_eng = item.likes + item.comments + item.shares
+                denom = max(item.reach, item.views)
+                reel.engagement_rate = (total_eng / denom * 100.0) if denom > 0 else 0.0
+                reel.views_delta_last = max(0, item.views - prev_views) if prev_views is not None else 0
+
+                # Compute 24h delta against earliest snapshot within the last 24h (or latest prior)
+                oldest_24h = (
+                    db.execute(
+                        select(FbReelSnapshot)
+                        .where(
+                            FbReelSnapshot.reel_id == reel.id,
+                            FbReelSnapshot.captured_at >= cutoff_24h,
+                        )
+                        .order_by(FbReelSnapshot.captured_at.asc())
+                        .limit(1)
+                    )
+                    .scalars()
+                    .first()
+                )
+                if oldest_24h is not None:
+                    reel.views_delta_24h = max(0, item.views - oldest_24h.views)
+                else:
+                    reel.views_delta_24h = reel.views_delta_last
+
+                reel.last_synced_at = now
+                db.add(
+                    FbReelSnapshot(
+                        reel_id=reel.id,
+                        captured_at=now,
+                        views=reel.views,
+                        plays=reel.plays,
+                        reach=reel.reach,
+                        likes=reel.likes,
+                        comments=reel.comments,
+                        shares=reel.shares,
+                        avg_watch_time_ms=reel.avg_watch_time_ms,
+                    )
+                )
+                updated_reels.append(reel)
+
+            # Recompute aggregates across all reels of this page
+            all_page_reels = (
+                db.execute(select(FbReel).where(FbReel.page_id == page.id)).scalars().all()
+            )
+            viral_count = _recompute_viral_flags(list(all_page_reels))
+
+            state.reels_count = len(all_page_reels)
+            state.total_reel_views = sum(r.views for r in all_page_reels)
+            state.total_reel_engagements = sum(r.likes + r.comments + r.shares for r in all_page_reels)
+            state.views_delta_24h = sum(r.views_delta_24h for r in all_page_reels)
+            state.viral_reels_count = viral_count
+            state.last_synced_at = now
+            state.last_error = None
+
+            db.add(
+                FbPageSnapshot(
+                    page_id=page.id,
+                    captured_at=now,
+                    followers_count=page.followers_count,
+                    fan_count=page.fan_count,
+                    reels_count=state.reels_count,
+                    total_reel_views=state.total_reel_views,
+                    total_reel_engagements=state.total_reel_engagements,
+                )
+            )
+            db.commit()
+            return True, None
+        except MetaGraphError as exc:
+            last_exc = exc
+            db.rollback()
+            continue
+
+    err_text = last_exc.format_short() if isinstance(last_exc, MetaGraphError) else str(last_exc)
+    state = _get_or_create_page_state(db, page.id)
+    state.last_error = err_text
+    db.commit()
+    return False, err_text
+
+
+def _serialize_sync_job(job: AnalyticsSyncJob) -> SyncJobOut:
+    return SyncJobOut(
+        id=job.id,
+        trigger_type=job.trigger_type,
+        scope_label=job.scope_label,
+        status=job.status,
+        total_pages=job.total_pages,
+        processed_pages=job.processed_pages,
+        succeeded_pages=job.succeeded_pages,
+        failed_pages=job.failed_pages,
+        skipped_pages=job.skipped_pages,
+        current_page_name=job.current_page_name,
+        error_summary=job.error_summary,
+        started_at=_ensure_utc(job.started_at),
+        finished_at=_ensure_utc(job.finished_at),
+        created_at=_ensure_utc(job.created_at) or _utcnow(),
+    )
+
+
+async def run_sync_job_by_id(
+    job_id: int,
+    target_page_ids: list[int],
+    analytics_client: MetaAnalyticsClient,
+    session_factory=SessionLocal,
+) -> None:
+    with session_factory() as db:
+        job = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+        if job is None:
+            return
+        settings = get_or_create_settings(db)
+        reels_limit = settings.reels_limit_per_page
+        job.status = "running"
+        job.started_at = _utcnow()
+        job.total_pages = len(target_page_ids)
+        db.commit()
+
+    errors: list[str] = []
+    for pid in target_page_ids:
+        with session_factory() as db:
+            page = db.execute(
+                select(FbPage)
+                .options(
+                    selectinload(FbPage.token_links)
+                    .selectinload(FbTokenPage.token)
+                    .selectinload(FbToken.group)
+                )
+                .where(FbPage.id == pid)
+            ).scalar_one_or_none()
+            job = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+            if job is None:
+                return
+            if page is None:
+                job.processed_pages += 1
+                job.skipped_pages += 1
+                db.commit()
+                continue
+
+            job.current_page_name = page.name
+            db.commit()
+
+            ok, err = await sync_single_page(db, page, analytics_client, reels_limit)
+            job = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+            if job is None:
+                return
+            job.processed_pages += 1
+            if ok:
+                job.succeeded_pages += 1
+            elif err == "SKIPPED_NO_ACTIVE_TOKEN":
+                job.skipped_pages += 1
+            else:
+                job.failed_pages += 1
+                if err:
+                    errors.append(f"{page.name}: {err}")
+            db.commit()
+
+    with session_factory() as db:
+        job = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+        if job is None:
+            return
+        job.current_page_name = None
+        job.status = "completed"
+        job.finished_at = _utcnow()
+        if errors:
+            job.error_summary = " | ".join(errors[:5])
+        if job.trigger_type == "auto":
+            settings = get_or_create_settings(db)
+            settings.last_auto_sync_at = job.finished_at
+        db.commit()
+
+
+def create_sync_job(
+    db: Session,
+    *,
+    trigger_type: str = "manual",
+    page_ids: list[int] | None = None,
+    page_group_id: int | None = None,
+) -> tuple[AnalyticsSyncJob, list[int]]:
+    scope_label = "Tất cả Fanpage"
+    if page_ids:
+        pages = db.execute(select(FbPage.id).where(FbPage.id.in_(page_ids))).scalars().all()
+        target_ids = list(pages)
+        scope_label = f"{len(target_ids)} Fanpage đã chọn"
+    elif page_group_id is not None:
+        group = db.execute(select(FbPageGroup).where(FbPageGroup.id == page_group_id)).scalar_one_or_none()
+        if group is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Page.")
+        target_ids = list(
+            db.execute(
+                select(FbPageState.page_id).where(FbPageState.page_group_id == page_group_id)
+            )
+            .scalars()
+            .all()
+        )
+        scope_label = f"Nhóm: {group.name}"
+    else:
+        target_ids = list(db.execute(select(FbPage.id).order_by(FbPage.id.asc())).scalars().all())
+
+    job = AnalyticsSyncJob(
+        trigger_type=trigger_type,
+        scope_label=scope_label,
+        status="pending",
+        total_pages=len(target_ids),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job, target_ids
+
+
+def get_sync_job(db: Session, job_id: int) -> SyncJobOut:
+    job = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tiến trình đồng bộ.")
+    return _serialize_sync_job(job)
+
+
+def get_latest_sync_job(db: Session) -> SyncJobOut | None:
+    job = (
+        db.execute(select(AnalyticsSyncJob).order_by(desc(AnalyticsSyncJob.id)).limit(1))
+        .scalars()
+        .first()
+    )
+    return _serialize_sync_job(job) if job else None
+
+
+def get_settings_out(db: Session, next_run_at: datetime | None = None) -> AnalyticsSettingsOut:
+    s = get_or_create_settings(db)
+    return AnalyticsSettingsOut(
+        auto_sync_enabled=s.auto_sync_enabled,
+        sync_interval_minutes=s.sync_interval_minutes,
+        reels_limit_per_page=s.reels_limit_per_page,
+        last_auto_sync_at=_ensure_utc(s.last_auto_sync_at),
+        next_auto_sync_at=_ensure_utc(next_run_at),
+    )
+
+
+def update_settings(
+    db: Session, payload: AnalyticsSettingsUpdate
+) -> AnalyticsSettings:
+    s = get_or_create_settings(db)
+    if payload.auto_sync_enabled is not None:
+        s.auto_sync_enabled = payload.auto_sync_enabled
+    if payload.sync_interval_minutes is not None:
+        s.sync_interval_minutes = payload.sync_interval_minutes
+    if payload.reels_limit_per_page is not None:
+        s.reels_limit_per_page = payload.reels_limit_per_page
+    db.commit()
+    db.refresh(s)
+    return s
+
+
+async def trigger_auto_sync_tick() -> None:
+    with SessionLocal() as db:
+        running = (
+            db.execute(
+                select(AnalyticsSyncJob.id).where(AnalyticsSyncJob.status == "running").limit(1)
+            )
+            .scalars()
+            .first()
+        )
+        if running is not None:
+            return
+        job, target_ids = create_sync_job(db, trigger_type="auto")
+        job_id = job.id
+    if target_ids:
+        await run_sync_job_by_id(job_id, target_ids, get_analytics_client())
+    else:
+        with SessionLocal() as db:
+            job_row = db.execute(select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)).scalar_one_or_none()
+            if job_row:
+                job_row.status = "completed"
+                job_row.finished_at = _utcnow()
+                db.commit()

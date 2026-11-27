@@ -67,12 +67,13 @@ def _loads_insights_sample(raw: str | None) -> list[InsightMetricSample]:
         return []
 
 
-def _lock_token(token: FbToken, reason: str) -> None:
+def _lock_token(token: FbToken, reason: str, source: str = "meta_error") -> None:
     now = _utcnow()
     token.is_locked = True
     token.status = "locked"
     token.locked_at = now
     token.lock_reason = reason
+    token.lock_source = source
     token.last_error = reason
 
 
@@ -81,6 +82,7 @@ def _unlock_token(token: FbToken) -> None:
     token.status = "active"
     token.locked_at = None
     token.lock_reason = None
+    token.lock_source = None
 
 
 def _load_token_full(db: Session, token_id: int) -> FbToken:
@@ -120,6 +122,7 @@ def _serialize_token(token: FbToken) -> TokenOut:
         is_locked=token.is_locked,
         locked_at=token.locked_at,
         lock_reason=token.lock_reason,
+        lock_source=token.lock_source,
         last_error=token.last_error,
         last_synced_at=token.last_synced_at,
         page_count=len(links),
@@ -585,7 +588,7 @@ async def sync_group_tokens(
 def lock_token_manual(db: Session, token_id: int, payload: TokenLockRequest) -> TokenOut:
     token = _load_token_full(db, token_id)
     reason = (payload.reason or "").strip() or "Người dùng khóa thủ công."
-    _lock_token(token, reason)
+    _lock_token(token, reason, source="user_manual")
     db.commit()
     return _serialize_token(_load_token_full(db, token_id))
 

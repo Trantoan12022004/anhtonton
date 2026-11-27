@@ -16,7 +16,8 @@
     "anhtonton-studio": "file:..",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "recharts": "^3.11.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
