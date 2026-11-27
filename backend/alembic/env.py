@@ -8,6 +8,7 @@ from app.modules.analytics import models as _analytics_models  # noqa: F401
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.stories import models as _stories_models  # noqa: F401
+from app.modules.studio import models as _studio_models  # noqa: F401
 
 # Import ORM models here as modules are added so Alembic autogenerate detects them.
 

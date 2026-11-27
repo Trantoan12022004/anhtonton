@@ -8,6 +8,7 @@ import {
   Folder,
   FolderCog,
   FolderPlus,
+  Palette,
   Trash2,
 } from "lucide-react";
 import {
@@ -22,12 +23,14 @@ import {
 import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
+import { CapcutFilterGallery } from "./components/studio/CapcutFilterGallery";
 
 type StudioSection =
   | { kind: "folder"; folderId: number }
   | { kind: "dir_path"; dirPath: string }
   | { kind: "reels_downloader" }
   | { kind: "story_scraper" }
+  | { kind: "capcut_filters" }
   | { kind: "api_docs" };
 
 export function MediaStudioModule() {
@@ -152,6 +155,14 @@ export function MediaStudioModule() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSection({ kind: "capcut_filters" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-500"
+          >
+            <Palette className="h-4 w-4" />
+            Kho Filter CapCut
+          </button>
           <button
             type="button"
             onClick={() => setSection({ kind: "story_scraper" })}
@@ -313,6 +324,20 @@ export function MediaStudioModule() {
               </button>
               <button
                 type="button"
+                onClick={() => setSection({ kind: "capcut_filters" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "capcut_filters"
+                    ? "bg-amber-600/20 text-amber-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Palette className="h-4 w-4 text-amber-400" />
+                  <span>Kho Filter Màu CapCut</span>
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSection({ kind: "api_docs" })}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                   section?.kind === "api_docs"
@@ -331,7 +356,9 @@ export function MediaStudioModule() {
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "api_docs" ? (
+          {section?.kind === "capcut_filters" ? (
+            <CapcutFilterGallery />
+          ) : section?.kind === "api_docs" ? (
             <MediaApiDocsView />
           ) : section?.kind === "story_scraper" ? (
             <StoryScraperView />
