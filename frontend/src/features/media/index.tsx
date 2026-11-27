@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
+  Code2,
   Download,
   Film,
   Folder,
@@ -18,6 +19,7 @@ import {
   formatFileSize,
   updateMediaSettings,
 } from "../../shared/components/media";
+import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
 
@@ -25,7 +27,8 @@ type StudioSection =
   | { kind: "folder"; folderId: number }
   | { kind: "dir_path"; dirPath: string }
   | { kind: "reels_downloader" }
-  | { kind: "story_scraper" };
+  | { kind: "story_scraper" }
+  | { kind: "api_docs" };
 
 export function MediaStudioModule() {
   const queryClient = useQueryClient();
@@ -167,6 +170,14 @@ export function MediaStudioModule() {
           </button>
           <button
             type="button"
+            onClick={() => setSection({ kind: "api_docs" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500"
+          >
+            <Code2 className="h-4 w-4" />
+            API Media
+          </button>
+          <button
+            type="button"
             onClick={() => void handlePickReelsDir()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
           >
@@ -300,13 +311,29 @@ export function MediaStudioModule() {
                   <span>Cào &amp; Đăng Truyện</span>
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => setSection({ kind: "api_docs" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "api_docs"
+                    ? "bg-sky-600/20 text-sky-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Code2 className="h-4 w-4 text-sky-400" />
+                  <span>API &amp; Hướng dẫn</span>
+                </span>
+              </button>
             </div>
           </div>
         </div>
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "story_scraper" ? (
+          {section?.kind === "api_docs" ? (
+            <MediaApiDocsView />
+          ) : section?.kind === "story_scraper" ? (
             <StoryScraperView />
           ) : section?.kind === "reels_downloader" ? (
             <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
