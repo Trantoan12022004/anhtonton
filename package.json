@@ -1,0 +1,12 @@
+{
+  "name": "anhtonton-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Anhtonton Studio — Local Windows Desktop Super-App (Electron + React + FastAPI)",
+  "scripts": {
+    "dev:backend": "backend\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8765 --reload",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "test:backend": "backend\\.venv\\Scripts\\pytest.exe backend\\tests",
+    "check:frontend": "npm --prefix frontend run typecheck && npm --prefix frontend run build"
+  }
+}
