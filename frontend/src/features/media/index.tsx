@@ -1,0 +1,302 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Download,
+  Film,
+  Folder,
+  FolderCog,
+  FolderPlus,
+  Trash2,
+} from "lucide-react";
+import {
+  VideoListBrowser,
+  createMediaFolder,
+  deleteMediaFolder,
+  fetchMediaFolders,
+  fetchMediaSettings,
+  formatFileSize,
+  updateMediaSettings,
+} from "../../shared/components/media";
+
+type StudioSection =
+  | { kind: "folder"; folderId: number }
+  | { kind: "reels_downloader" };
+
+export function MediaStudioModule() {
+  const queryClient = useQueryClient();
+  const [section, setSection] = useState<StudioSection | null>(null);
+  const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  const foldersQuery = useQuery({
+    queryKey: ["media-folders"],
+    queryFn: fetchMediaFolders,
+  });
+
+  const settingsQuery = useQuery({
+    queryKey: ["media-settings"],
+    queryFn: fetchMediaSettings,
+  });
+
+  const folders = foldersQuery.data ?? [];
+
+  useEffect(() => {
+    if (section === null && folders.length > 0) {
+      const reelsFolder = folders.find((f) => f.slug === "reels_download") ?? folders[0];
+      setSection({ kind: "folder", folderId: reelsFolder.id });
+    }
+  }, [folders, section]);
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["media-folders"] });
+    void queryClient.invalidateQueries({ queryKey: ["media-settings"] });
+    void queryClient.invalidateQueries({ queryKey: ["media-videos"] });
+  };
+
+  const changeReelsDirMutation = useMutation({
+    mutationFn: (dir: string) => updateMediaSettings({ reels_download_dir: dir }),
+    onSuccess: (cfg) => {
+      setBanner({
+        tone: "ok",
+        text: `Đã đổi thư mục lưu reels_download sang: ${cfg.reels_download_dir}`,
+      });
+      invalidate();
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const addFolderMutation = useMutation({
+    mutationFn: ({ name, dirPath }: { name: string; dirPath: string }) =>
+      createMediaFolder(name, dirPath),
+    onSuccess: (created) => {
+      setSection({ kind: "folder", folderId: created.id });
+      setBanner({ tone: "ok", text: `Đã gắn thư mục '${created.name}' vào Media Studio.` });
+      invalidate();
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const removeFolderMutation = useMutation({
+    mutationFn: deleteMediaFolder,
+    onSuccess: () => {
+      const defaultReels = folders.find((f) => f.slug === "reels_download");
+      if (defaultReels) setSection({ kind: "folder", folderId: defaultReels.id });
+      invalidate();
+    },
+  });
+
+  const handlePickReelsDir = async () => {
+    if (!window.desktopApi) {
+      const manual = window.prompt(
+        "Nhập đường dẫn thư mục lưu reels_download:",
+        settingsQuery.data?.reels_download_dir ?? "",
+      );
+      if (manual?.trim()) changeReelsDirMutation.mutate(manual.trim());
+      return;
+    }
+    const picked = await window.desktopApi.selectDirectory();
+    if (picked) {
+      changeReelsDirMutation.mutate(picked);
+    }
+  };
+
+  const handleAddCustomFolder = async () => {
+    let picked: string | null = null;
+    if (window.desktopApi) {
+      picked = await window.desktopApi.selectDirectory();
+    } else {
+      picked = window.prompt("Nhập đường dẫn thư mục video trên máy:");
+    }
+    if (!picked?.trim()) return;
+    const defaultName = picked.split(/[\\/]/).filter(Boolean).pop() ?? "Video Folder";
+    const name = window.prompt("Đặt tên hiển thị cho thư mục trong Media Studio:", defaultName);
+    if (!name?.trim()) return;
+    addFolderMutation.mutate({ name: name.trim(), dirPath: picked.trim() });
+  };
+
+  const activeFolder =
+    section?.kind === "folder" ? folders.find((f) => f.id === section.folderId) ?? null : null;
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">Media Studio</h1>
+          <p className="mt-1 text-sm text-zinc-400">
+            Kho quản lý video cục bộ (xem frame đầu, hover zoom, trình phát preview dùng chung) và bộ công cụ xử lý media.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handlePickReelsDir()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            <FolderCog className="h-4 w-4 text-indigo-400" />
+            Đổi nơi lưu reels_download
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleAddCustomFolder()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+          >
+            <FolderPlus className="h-4 w-4" />
+            Gắn thư mục video
+          </button>
+        </div>
+      </div>
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-xs ${
+            banner.tone === "ok"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button type="button" onClick={() => setBanner(null)} className="opacity-70 hover:opacity-100">
+            Đóng
+          </button>
+        </div>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-[260px_1fr]">
+        {/* Left Navigation inside Media Studio */}
+        <div className="space-y-4">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                Thư viện Video ({folders.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleAddCustomFolder()}
+                className="text-xs text-indigo-400 hover:text-indigo-300"
+              >
+                + Thêm
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              {folders.map((folder) => {
+                const active =
+                  section?.kind === "folder" && section.folderId === folder.id;
+                return (
+                  <div
+                    key={folder.id}
+                    className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-xs transition ${
+                      active
+                        ? "bg-indigo-600/20 text-indigo-200"
+                        : "text-zinc-300 hover:bg-zinc-800/70"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSection({ kind: "folder", folderId: folder.id })}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <Folder className="h-4 w-4 shrink-0 text-indigo-400" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{folder.name}</div>
+                        <div className="text-[10px] text-zinc-500">
+                          {folder.video_count} video · {formatFileSize(folder.total_size_bytes)}
+                        </div>
+                      </div>
+                    </button>
+
+                    {!folder.is_system && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Gỡ thư mục '${folder.name}' khỏi danh sách? (Không xóa file trên ổ cứng)`,
+                            )
+                          ) {
+                            removeFolderMutation.mutate(folder.id);
+                          }
+                        }}
+                        title="Gỡ khỏi danh sách"
+                        className="rounded p-1 text-zinc-500 opacity-0 hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+            <div className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Công cụ Media
+            </div>
+            <button
+              type="button"
+              onClick={() => setSection({ kind: "reels_downloader" })}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                section?.kind === "reels_downloader"
+                  ? "bg-indigo-600/20 text-indigo-200"
+                  : "text-zinc-300 hover:bg-zinc-800/70"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Download className="h-4 w-4 text-emerald-400" />
+                <span>Tải Reels Facebook</span>
+              </span>
+              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-500">
+                Nhánh 2
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Right Main Content */}
+        <div>
+          {section?.kind === "reels_downloader" ? (
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-12 text-center">
+              <div className="rounded-xl bg-zinc-900 p-3 text-emerald-400">
+                <Download className="h-6 w-6" />
+              </div>
+              <h2 className="mt-4 text-lg font-semibold text-white">
+                Tải Reels Facebook &amp; API tải video dùng chung
+              </h2>
+              <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-400">
+                Tính năng phụ này sẽ được triển khai ngay ở nhánh con tiếp theo{" "}
+                <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-indigo-300">
+                  feat/media-reels-download
+                </code>{" "}
+                sau khi bạn kiểm tra ổn phần Thư viện &amp; Preview Video dùng chung.
+              </p>
+            </div>
+          ) : activeFolder ? (
+            <VideoListBrowser
+              folderId={activeFolder.id}
+              title={activeFolder.name}
+              headerActions={
+                activeFolder.slug === "reels_download" ? (
+                  <button
+                    type="button"
+                    onClick={() => void handlePickReelsDir()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                  >
+                    <FolderCog className="h-3.5 w-3.5" />
+                    Đổi thư mục lưu
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-10 text-center text-xs text-zinc-400">
+              <Film className="mx-auto h-7 w-7 text-zinc-600" />
+              <div className="mt-2">Đang tải thư viện Media...</div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
