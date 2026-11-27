@@ -1,0 +1,501 @@
+from dataclasses import dataclass
+from functools import lru_cache
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from PIL import Image, ImageDraw, ImageFont
+
+from app.modules.media.video_utils import probe_video_metadata
+from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
+from app.modules.studio.schemas import CanvasOverlayItem, SubtitleConfigSchema
+from app.modules.studio.subtitle_engine import WordTiming, generate_ass_subtitles_for_video
+from app.modules.studio.upscale_engine import (
+    build_hd_fast_ffmpeg_filters,
+    find_realesrgan_binary,
+    upscale_video_realesrgan_vulkan,
+)
+
+
+@dataclass
+class RenderPresetSpec:
+    filter_cube_path: Path | None = None
+    filter_intensity: float = 100.0
+    zoom_percent: float = 100.0
+    offset_y_percent: float = 0.0
+    background_mode: str = "blur"  # "blur" | "black"
+    speed: float = 1.0
+    enhance_mode: str = "none"  # "none" | "hd_fast" | "ai_realesrgan"
+    enhance_strength: float = 55.0
+    subtitle_enabled: bool = False
+    subtitle_model: str = "small.en"
+    subtitle_config: SubtitleConfigSchema | None = None
+    overlays: list[CanvasOverlayItem] | None = None
+    icon_paths_by_id: dict[int, Path] | None = None
+    realesrgan_bin_path: str | None = None
+    use_nvenc: bool = True
+    max_duration_seconds: float | None = None
+
+
+@dataclass
+class RenderVideoResult:
+    output_path: Path
+    subtitle_segments_count: int
+    encoder_used: str
+
+
+@lru_cache(maxsize=1)
+def is_nvenc_available(ffmpeg_path: str = "ffmpeg") -> bool:
+    try:
+        res = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return "h264_nvenc" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def _has_audio_stream(ffprobe_path: str, video_path: Path) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_path,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return "audio" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _hex_to_rgba(hex_color: str | None, opacity: float = 1.0) -> tuple[int, int, int, int]:
+    s = (hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        s = "FFFFFF"
+    try:
+        r = int(s[0:2], 16)
+        g = int(s[2:4], 16)
+        b = int(s[4:6], 16)
+    except ValueError:
+        r, g, b = 255, 255, 255
+    a = max(0, min(255, int(round(max(0.0, min(1.0, opacity)) * 255))))
+    return (r, g, b, a)
+
+
+def _resolve_windows_font(font_name: str, bold: bool, size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    win_fonts = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+    lname = (font_name or "arial").strip().lower()
+
+    candidates: list[str] = []
+    if "impact" in lname:
+        candidates = ["impact.ttf", "arialbd.ttf"]
+    elif "segoe" in lname:
+        candidates = ["segoeuib.ttf" if bold else "segoeui.ttf", "arialbd.ttf"]
+    elif "georgia" in lname or "serif" in lname:
+        candidates = ["georgiab.ttf" if bold else "georgia.ttf", "timesbd.ttf"]
+    elif "tahoma" in lname:
+        candidates = ["tahomabd.ttf" if bold else "tahoma.ttf"]
+    elif "verdana" in lname:
+        candidates = ["verdanab.ttf" if bold else "verdana.ttf"]
+    else:
+        candidates = ["arialbd.ttf" if bold else "arial.ttf", "segoeuib.ttf", "segoeui.ttf"]
+
+    for fname in candidates:
+        p = win_fonts / fname
+        if p.is_file():
+            try:
+                return ImageFont.truetype(str(p), size=max(12, size_px))
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font, max_px: int) -> list[str]:
+    lines: list[str] = []
+    for raw_para in text.splitlines():
+        words = raw_para.split()
+        if not words:
+            lines.append("")
+            continue
+        cur = words[0]
+        for w in words[1:]:
+            test = f"{cur} {w}"
+            bbox = draw.textbbox((0, 0), test, font=font)
+            if (bbox[2] - bbox[0]) <= max_px:
+                cur = test
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+    return lines or [text]
+
+
+def render_overlays_rgba_png(
+    canvas_w: int,
+    canvas_h: int,
+    overlays: list[CanvasOverlayItem],
+    icon_paths_by_id: dict[int, Path],
+    out_png_path: Path,
+) -> Path | None:
+    """Composite all Text boxes and Icon stickers onto one RGBA PNG matching the Frontend Canvas."""
+    if not overlays:
+        return None
+
+    scale_factor = canvas_w / 1080.0
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    ordered = sorted(overlays, key=lambda item: item.z_index)
+    drew_anything = False
+
+    for item in ordered:
+        cx = int(round(canvas_w * (item.x_percent / 100.0)))
+        cy = int(round(canvas_h * (item.y_percent / 100.0)))
+
+        if item.kind == "icon" and item.icon_id is not None:
+            icon_file = icon_paths_by_id.get(item.icon_id)
+            if not icon_file or not icon_file.is_file():
+                continue
+            try:
+                with Image.open(icon_file) as src_icon:
+                    ico = src_icon.convert("RGBA")
+                target_w = max(16, int(round(canvas_w * (item.width_percent / 100.0))))
+                ratio = ico.height / max(1, ico.width)
+                target_h = max(16, int(round(target_w * ratio)))
+                ico = ico.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                if item.opacity < 0.99:
+                    alpha = ico.getchannel("A").point(lambda v: int(v * item.opacity))
+                    ico.putalpha(alpha)
+                paste_x = int(round(cx - target_w / 2.0))
+                paste_y = int(round(cy - target_h / 2.0))
+                canvas.alpha_composite(ico, (paste_x, paste_y))
+                drew_anything = True
+            except Exception:
+                continue
+
+        elif item.kind == "text" and item.text and item.text.strip():
+            font_px = max(14, int(round(item.font_size * scale_factor)))
+            font = _resolve_windows_font(item.font_name, item.bold, font_px)
+            max_box_w = max(80, int(round(canvas_w * (item.max_width_percent / 100.0))))
+            lines = _wrap_text_lines(draw, item.text.strip(), font, max_box_w)
+
+            line_heights: list[int] = []
+            line_widths: list[int] = []
+            stroke_w = max(0, int(round(item.stroke_width * scale_factor)))
+            for ln in lines:
+                bbox = draw.textbbox((0, 0), ln or " ", font=font, stroke_width=stroke_w)
+                line_widths.append(bbox[2] - bbox[0])
+                line_heights.append(max(font_px, bbox[3] - bbox[1]))
+
+            line_gap = max(4, int(round(font_px * 0.22)))
+            total_text_w = max(line_widths) if line_widths else 0
+            total_text_h = sum(line_heights) + line_gap * max(0, len(lines) - 1)
+
+            pad_x = int(round(item.padding_x * scale_factor))
+            pad_y = int(round(item.padding_y * scale_factor))
+            box_w = total_text_w + pad_x * 2
+            box_h = total_text_h + pad_y * 2
+            left = int(round(cx - box_w / 2.0))
+            top = int(round(cy - box_h / 2.0))
+
+            if item.bg_color and item.bg_opacity > 0.01:
+                bg_rgba = _hex_to_rgba(item.bg_color, item.bg_opacity * item.opacity)
+                radius = max(0, int(round(item.border_radius * scale_factor)))
+                draw.rounded_rectangle(
+                    [left, top, left + box_w, top + box_h],
+                    radius=radius,
+                    fill=bg_rgba,
+                )
+
+            text_rgba = _hex_to_rgba(item.text_color, item.opacity)
+            stroke_rgba = _hex_to_rgba(item.stroke_color, item.opacity) if item.stroke_color and stroke_w > 0 else None
+
+            cur_y = top + pad_y
+            for ln, lw, lh in zip(lines, line_widths, line_heights):
+                tx = int(round(cx - lw / 2.0))
+                draw.text(
+                    (tx, cur_y),
+                    ln,
+                    font=font,
+                    fill=text_rgba,
+                    stroke_width=stroke_w if stroke_rgba else 0,
+                    stroke_fill=stroke_rgba,
+                )
+                cur_y += lh + line_gap
+            drew_anything = True
+
+    if not drew_anything:
+        return None
+
+    out_png_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png_path, format="PNG")
+    return out_png_path
+
+
+def _build_atempo_chain(speed: float) -> str:
+    """Build FFmpeg atempo chain valid for any speed in [0.25, 4.0]."""
+    spd = max(0.25, min(4.0, float(speed)))
+    filters: list[str] = []
+    while spd > 2.0:
+        filters.append("atempo=2.0")
+        spd /= 2.0
+    while spd < 0.5:
+        filters.append("atempo=0.5")
+        spd /= 0.5
+    filters.append(f"atempo={spd:.5f}")
+    return ",".join(filters)
+
+
+def render_video_with_preset(
+    *,
+    ffmpeg_path: str,
+    ffprobe_path: str,
+    input_video: Path,
+    output_video: Path,
+    spec: RenderPresetSpec,
+    precomputed_words: list[WordTiming] | None = None,
+) -> RenderVideoResult:
+    """Execute the full local video render pipeline from a StudioPreset specification."""
+    if not input_video.is_file():
+        raise RuntimeError(f"Không tìm thấy video nguồn: {input_video}")
+
+    meta = probe_video_metadata(input_video, ffprobe_path)
+    src_w = meta.width or 1080
+    src_h = meta.height or 1920
+    src_fps = meta.fps or 30.0
+
+    # Keep even dimensions; if hd_fast is enabled on low-res vertical source (<1080w), upscale cleanly to 1080w
+    target_w = src_w - (src_w % 2)
+    target_h = src_h - (src_h % 2)
+    if spec.enhance_mode == "hd_fast" and target_h >= target_w and target_w < 1080:
+        scale_ratio = 1080.0 / float(target_w)
+        target_w = 1080
+        target_h = int(round(target_h * scale_ratio))
+        target_h -= target_h % 2
+
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    subtitle_count = 0
+
+    with tempfile.TemporaryDirectory(prefix="anhtonton_render_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        working_video = input_video
+
+        # Step 1: Optional AI Upscale via Real-ESRGAN Vulkan GPU
+        if spec.enhance_mode == "ai_realesrgan":
+            realesrgan_bin = find_realesrgan_binary(spec.realesrgan_bin_path)
+            if realesrgan_bin is None:
+                raise RuntimeError(
+                    "Chưa cài gói AI Upscale (realesrgan-ncnn-vulkan.exe). "
+                    "Hãy bấm nút 'Cài AI Upscale (GPU)' trong tab Làm nét hoặc chọn chế độ 'HD Nhanh'."
+                )
+            upscaled_path = tmp_dir / "upscaled_ai.mp4"
+            working_video = upscale_video_realesrgan_vulkan(
+                ffmpeg_path,
+                input_video,
+                upscaled_path,
+                fps=src_fps,
+                realesrgan_bin=realesrgan_bin,
+                use_nvenc=spec.use_nvenc and is_nvenc_available(ffmpeg_path),
+            )
+            up_meta = probe_video_metadata(working_video, ffprobe_path)
+            if up_meta.width and up_meta.height:
+                # Cap output to 1080x1920 if 2x exceeded 1080p so encoding & playback stay crisp and fast
+                if up_meta.height >= up_meta.width and up_meta.width > 1080:
+                    target_w = 1080
+                    target_h = int(round(up_meta.height * (1080.0 / up_meta.width)))
+                    target_h -= target_h % 2
+                else:
+                    target_w = up_meta.width - (up_meta.width % 2)
+                    target_h = up_meta.height - (up_meta.height % 2)
+
+        # Step 2: Optional Offline English Subtitles (.ass) via faster-whisper
+        ass_path: Path | None = None
+        if spec.subtitle_enabled:
+            sub_cfg = spec.subtitle_config or SubtitleConfigSchema()
+            cand_ass = tmp_dir / "subtitles.ass"
+            subtitle_count = generate_ass_subtitles_for_video(
+                working_video,
+                cand_ass,
+                config=sub_cfg,
+                model_size=spec.subtitle_model,
+                speed=spec.speed,
+                play_res=(target_w, target_h),
+                precomputed_words=precomputed_words,
+            )
+            if subtitle_count > 0 and cand_ass.is_file():
+                ass_path = cand_ass
+
+        # Step 3: Composite Text + Icon overlays into a single RGBA PNG
+        overlay_png: Path | None = None
+        if spec.overlays:
+            overlay_png = render_overlays_rgba_png(
+                target_w,
+                target_h,
+                spec.overlays,
+                spec.icon_paths_by_id or {},
+                tmp_dir / "overlays.png",
+            )
+
+        # Step 4: Build FFmpeg filter_complex graph
+        has_audio = _has_audio_stream(ffprobe_path, working_video)
+        inputs: list[str] = ["-i", str(working_video)]
+        overlay_input_idx: int | None = None
+        if overlay_png is not None:
+            overlay_input_idx = 1
+            inputs.extend(["-i", str(overlay_png)])
+
+        graph_parts: list[str] = []
+        v_cur = "[0:v]"
+
+        # 4a. Speed (video PTS)
+        spd = max(0.5, min(2.0, float(spec.speed or 1.0)))
+        if abs(spd - 1.0) > 0.005:
+            graph_parts.append(f"{v_cur}setpts=PTS/{spd:.5f}[v_spd]")
+            v_cur = "[v_spd]"
+
+        # 4b. Normalize base frame size & Zoom + Offset Y + Blur/Black background
+        zoom = max(100.0, min(250.0, float(spec.zoom_percent or 100.0)))
+        offset_y = max(-50.0, min(50.0, float(spec.offset_y_percent or 0.0)))
+
+        graph_parts.append(
+            f"{v_cur}scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[v_base]"
+        )
+        v_cur = "[v_base]"
+
+        if zoom > 100.1 or abs(offset_y) > 0.1:
+            fg_w = int(round(target_w * zoom / 100.0))
+            fg_h = int(round(target_h * zoom / 100.0))
+            fg_w -= fg_w % 2
+            fg_h -= fg_h % 2
+            shift_y_px = int(round(target_h * (offset_y / 100.0)))
+
+            if spec.background_mode == "blur":
+                graph_parts.append(f"{v_cur}split[v_bg_src][v_fg_src]")
+                graph_parts.append(
+                    f"[v_bg_src]scale={target_w}:{target_h}:flags=fast_bilinear,boxblur=24:6[v_bg]"
+                )
+            else:
+                graph_parts.append(f"{v_cur}split[v_bg_src][v_fg_src]")
+                graph_parts.append(
+                    f"[v_bg_src]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill[v_bg]"
+                )
+
+            graph_parts.append(f"[v_fg_src]scale={fg_w}:{fg_h}:flags=lanczos[v_fg]")
+            graph_parts.append(
+                f"[v_bg][v_fg]overlay=(W-w)/2:(H-h)/2+({shift_y_px}):shortest=1[v_pos]"
+            )
+            v_cur = "[v_pos]"
+
+        # 4c. CapCut / Custom .cube 3D LUT + Intensity (0..100%)
+        if (
+            spec.filter_cube_path is not None
+            and spec.filter_cube_path.is_file()
+            and spec.filter_intensity > 0.5
+        ):
+            alpha = max(0.0, min(1.0, spec.filter_intensity / 100.0))
+            escaped_lut = escape_ffmpeg_filter_path(spec.filter_cube_path)
+            if alpha >= 0.995:
+                graph_parts.append(f"{v_cur}lut3d=file='{escaped_lut}'[v_lut]")
+            else:
+                graph_parts.append(f"{v_cur}split[v_lut_orig][v_lut_src]")
+                graph_parts.append(
+                    f"[v_lut_src]lut3d=file='{escaped_lut}',format=rgba,"
+                    f"colorchannelmixer=aa={alpha:.3f}[v_lut_fg]"
+                )
+                graph_parts.append("[v_lut_orig]format=rgba[v_lut_bg]")
+                graph_parts.append("[v_lut_bg][v_lut_fg]overlay=shortest=1,format=yuv420p[v_lut]")
+            v_cur = "[v_lut]"
+
+        # 4d. Fast HD Sharpening (hqdn3d + CAS + unsharp)
+        if spec.enhance_mode == "hd_fast":
+            hd_filters = build_hd_fast_ffmpeg_filters(spec.enhance_strength)
+            if hd_filters:
+                graph_parts.append(f"{v_cur}{','.join(hd_filters)}[v_hd]")
+                v_cur = "[v_hd]"
+
+        # 4e. Burn ASS Subtitles
+        if ass_path is not None:
+            escaped_ass = escape_ffmpeg_filter_path(ass_path)
+            graph_parts.append(f"{v_cur}ass=filename='{escaped_ass}'[v_sub]")
+            v_cur = "[v_sub]"
+
+        # 4f. Overlay composite PNG (Text boxes + Icons)
+        if overlay_input_idx is not None:
+            graph_parts.append(f"{v_cur}[{overlay_input_idx}:v]overlay=0:0:format=auto[v_ovl]")
+            v_cur = "[v_ovl]"
+
+        # Final pixel format
+        graph_parts.append(f"{v_cur}format=yuv420p[v_out]")
+
+        # Audio filter chain
+        audio_map: list[str] = []
+        if has_audio:
+            if abs(spd - 1.0) > 0.005:
+                graph_parts.append(f"[0:a]{_build_atempo_chain(spd)}[a_out]")
+                audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                audio_map = ["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]
+
+        filter_complex = ";".join(graph_parts)
+        duration_args = ["-t", f"{spec.max_duration_seconds:.2f}"] if spec.max_duration_seconds else []
+
+        def _run_encode(codec: str) -> subprocess.CompletedProcess[str]:
+            if codec == "h264_nvenc":
+                v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
+            else:
+                v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+            cmd = [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *inputs,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[v_out]",
+                *audio_map,
+                *v_args,
+                *duration_args,
+                "-movflags",
+                "+faststart",
+                str(output_video),
+            ]
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+
+        encoder_used = "libx264"
+        if spec.use_nvenc and is_nvenc_available(ffmpeg_path):
+            res = _run_encode("h264_nvenc")
+            if res.returncode == 0 and output_video.is_file() and output_video.stat().st_size > 1000:
+                encoder_used = "h264_nvenc"
+            else:
+                res = _run_encode("libx264")
+        else:
+            res = _run_encode("libx264")
+
+        if res.returncode != 0 or not output_video.is_file():
+            raise RuntimeError(f"FFmpeg render video thất bại: {res.stderr.strip() or 'lỗi không xác định'}")
+
+    return RenderVideoResult(
+        output_path=output_video.resolve(),
+        subtitle_segments_count=subtitle_count,
+        encoder_used=encoder_used,
+    )

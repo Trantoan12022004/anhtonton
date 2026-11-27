@@ -8,11 +8,21 @@ from app.modules.studio import service
 from app.modules.studio.schemas import (
     CapcutScanResultOut,
     ColorFilterOut,
+    IconAssetOut,
+    PresetTestRenderOut,
+    PresetTestRenderRequest,
+    RealesrganInstallOut,
+    StudioPresetCreate,
+    StudioPresetOut,
+    StudioPresetUpdate,
     StudioSettingsOut,
     StudioSettingsUpdate,
 )
 
-router = APIRouter(prefix="/studio", tags=["Video Studio & Filters"])
+router = APIRouter(prefix="/studio", tags=["Video Studio & Presets"])
+
+
+# --- Settings & Local AI Tools ---
 
 
 @router.get("/settings", response_model=StudioSettingsOut)
@@ -25,6 +35,14 @@ def patch_studio_settings(
     payload: StudioSettingsUpdate, db: Session = Depends(get_db)
 ) -> StudioSettingsOut:
     return service.update_studio_settings(db, payload)
+
+
+@router.post("/tools/install-realesrgan", response_model=RealesrganInstallOut)
+async def post_install_realesrgan(db: Session = Depends(get_db)) -> RealesrganInstallOut:
+    return await service.install_realesrgan_tool(db)
+
+
+# --- Color Filters (CapCut Cache + Custom + Builtin) ---
 
 
 @router.get("/filters", response_model=list[ColorFilterOut])
@@ -102,3 +120,86 @@ def get_filter_preview_frame(
         media_type="image/jpeg",
         headers={"Cache-Control": "private, max-age=300"},
     )
+
+
+# --- Icon Library (PNG + Offline Background Removal) ---
+
+
+@router.get("/icons", response_model=list[IconAssetOut])
+def get_icons(db: Session = Depends(get_db)) -> list[IconAssetOut]:
+    return service.list_icon_assets(db)
+
+
+@router.post("/icons", response_model=IconAssetOut, status_code=status.HTTP_201_CREATED)
+async def post_upload_icon(
+    name: str = Form(...),
+    remove_bg: bool = Form(default=False),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> IconAssetOut:
+    raw = await file.read()
+    return await service.upload_icon_asset(db, name=name, raw_bytes=raw, remove_bg=remove_bg)
+
+
+@router.get("/icons/{icon_id}/image")
+def get_icon_image(
+    icon_id: int,
+    v: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    path = service.get_icon_image_path(db, icon_id)
+    cache_header = "private, max-age=31536000, immutable" if v else "no-cache"
+    return FileResponse(path=str(path), media_type="image/png", headers={"Cache-Control": cache_header})
+
+
+@router.delete("/icons/{icon_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_icon(icon_id: int, db: Session = Depends(get_db)) -> Response:
+    service.delete_icon_asset(db, icon_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Studio Presets & Test Render ---
+
+
+@router.get("/presets", response_model=list[StudioPresetOut])
+def get_presets(db: Session = Depends(get_db)) -> list[StudioPresetOut]:
+    return service.list_presets(db)
+
+
+@router.post("/presets", response_model=StudioPresetOut, status_code=status.HTTP_201_CREATED)
+def post_create_preset(
+    payload: StudioPresetCreate, db: Session = Depends(get_db)
+) -> StudioPresetOut:
+    return service.create_preset(db, payload)
+
+
+@router.get("/presets/{preset_id}", response_model=StudioPresetOut)
+def get_preset(preset_id: int, db: Session = Depends(get_db)) -> StudioPresetOut:
+    return service.get_preset_out(db, preset_id)
+
+
+@router.patch("/presets/{preset_id}", response_model=StudioPresetOut)
+def patch_preset(
+    preset_id: int, payload: StudioPresetUpdate, db: Session = Depends(get_db)
+) -> StudioPresetOut:
+    return service.update_preset(db, preset_id, payload)
+
+
+@router.post("/presets/{preset_id}/duplicate", response_model=StudioPresetOut, status_code=status.HTTP_201_CREATED)
+def post_duplicate_preset(preset_id: int, db: Session = Depends(get_db)) -> StudioPresetOut:
+    return service.duplicate_preset(db, preset_id)
+
+
+@router.delete("/presets/{preset_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_preset(preset_id: int, db: Session = Depends(get_db)) -> Response:
+    service.delete_preset(db, preset_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/presets/{preset_id}/test-render", response_model=PresetTestRenderOut)
+async def post_test_render_preset(
+    preset_id: int,
+    payload: PresetTestRenderRequest,
+    db: Session = Depends(get_db),
+) -> PresetTestRenderOut:
+    return await service.test_render_preset(db, preset_id, payload)

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -14,6 +14,9 @@ class StudioSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     capcut_cache_dir: Mapped[str | None] = mapped_column(Text, nullable=True)
+    realesrgan_bin_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    whisper_model_default: Mapped[str] = mapped_column(String(32), default="small.en", nullable=False)
+    use_nvenc: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
@@ -33,6 +36,52 @@ class StudioColorFilter(Base):
     lut_cube_path: Mapped[str] = mapped_column(Text, nullable=False)
     cover_local_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     lut_size: Mapped[int] = mapped_column(Integer, default=33, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class StudioIconAsset(Base):
+    __tablename__ = "studio_icon_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    width: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    has_removed_bg: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class StudioPreset(Base):
+    __tablename__ = "studio_presets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    filter_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("studio_color_filters.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    filter_intensity: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
+
+    zoom_percent: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
+    offset_y_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    # "blur" | "black"
+    background_mode: Mapped[str] = mapped_column(String(16), default="blur", nullable=False)
+    speed: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+
+    # "none" | "hd_fast" | "ai_realesrgan"
+    enhance_mode: Mapped[str] = mapped_column(String(24), default="none", nullable=False)
+    enhance_strength: Mapped[float] = mapped_column(Float, default=55.0, nullable=False)
+
+    subtitle_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    subtitle_model: Mapped[str] = mapped_column(String(32), default="small.en", nullable=False)
+    subtitle_config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+
+    overlays_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False

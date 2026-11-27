@@ -1,6 +1,13 @@
 export interface StudioSettings {
   capcut_cache_dir: string;
   capcut_cache_exists: boolean;
+  realesrgan_bin_path: string | null;
+  realesrgan_available: boolean;
+  whisper_available: boolean;
+  rembg_available: boolean;
+  nvenc_available: boolean;
+  whisper_model_default: string;
+  use_nvenc: boolean;
   updated_at: string;
 }
 
@@ -28,4 +35,118 @@ export interface CapcutScanResult {
   skipped_non_lut: number;
   message: string;
   filters: ColorFilterItem[];
+}
+
+export interface IconAssetItem {
+  id: number;
+  name: string;
+  file_path: string;
+  width: number;
+  height: number;
+  has_removed_bg: boolean;
+  image_url: string;
+  created_at: string;
+}
+
+export interface SubtitleConfig {
+  pos_y_percent: number;
+  font_size: number;
+  font_name: string;
+  text_color: string;
+  highlight_color: string;
+  outline_color: string;
+  outline_width: number;
+  bg_color: string;
+  bg_opacity: number;
+  highlight_active_word: boolean;
+  max_words_per_line: number;
+}
+
+export interface CanvasOverlayItem {
+  id: string;
+  kind: "text" | "icon";
+  x_percent: number;
+  y_percent: number;
+  opacity: number;
+  z_index: number;
+  text?: string | null;
+  font_size: number;
+  font_name: string;
+  bold: boolean;
+  text_color: string;
+  bg_color?: string | null;
+  bg_opacity: number;
+  border_radius: number;
+  padding_x: number;
+  padding_y: number;
+  stroke_color?: string | null;
+  stroke_width: number;
+  max_width_percent: number;
+  icon_id?: number | null;
+  width_percent: number;
+}
+
+export type EnhanceMode = "none" | "hd_fast" | "ai_realesrgan";
+export type BackgroundMode = "blur" | "black";
+export type WhisperModel = "base.en" | "small.en";
+
+export interface StudioPresetItem {
+  id: number;
+  name: string;
+  description: string | null;
+  filter_id: number | null;
+  filter_name: string | null;
+  filter_intensity: number;
+  zoom_percent: number;
+  offset_y_percent: number;
+  background_mode: BackgroundMode;
+  speed: number;
+  enhance_mode: EnhanceMode;
+  enhance_strength: number;
+  subtitle_enabled: boolean;
+  subtitle_model: WhisperModel;
+  subtitle_config: SubtitleConfig;
+  overlays: CanvasOverlayItem[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudioPresetPayload {
+  name: string;
+  description?: string | null;
+  filter_id?: number | null;
+  clear_filter?: boolean;
+  filter_intensity: number;
+  zoom_percent: number;
+  offset_y_percent: number;
+  background_mode: BackgroundMode;
+  speed: number;
+  enhance_mode: EnhanceMode;
+  enhance_strength: number;
+  subtitle_enabled: boolean;
+  subtitle_model: WhisperModel;
+  subtitle_config: SubtitleConfig;
+  overlays: CanvasOverlayItem[];
+}
+
+export interface PresetTestRenderResult {
+  preset_id: number;
+  preset_name: string;
+  output_path: string;
+  filename: string;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  thumbnail_url: string;
+  stream_url: string;
+  subtitle_segments_count: number;
+  encoder_used: string;
+  message: string;
+}
+
+export interface RealesrganInstallResult {
+  installed: boolean;
+  bin_path: string | null;
+  message: string;
 }

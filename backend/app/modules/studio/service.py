@@ -1,16 +1,22 @@
+import asyncio
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 import shutil
+from urllib.parse import quote
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.modules.media import service as media_service
+from app.modules.media.video_utils import probe_video_metadata
 from app.modules.studio.capcut_scanner import (
     download_cover_image,
     get_default_capcut_cache_dir,
     scan_capcut_cached_filters,
 )
+from app.modules.studio.icon_service import is_rembg_available, process_and_save_icon
 from app.modules.studio.lut_utils import (
     BUILTIN_FILTER_SPECS,
     apply_lut_to_image_ffmpeg,
@@ -21,13 +27,34 @@ from app.modules.studio.lut_utils import (
     validate_and_save_cube_bytes,
     write_parametric_cube,
 )
-from app.modules.studio.models import StudioColorFilter, StudioSettings
+from app.modules.studio.models import (
+    StudioColorFilter,
+    StudioIconAsset,
+    StudioPreset,
+    StudioSettings,
+)
+from app.modules.studio.render_engine import (
+    RenderPresetSpec,
+    is_nvenc_available,
+    render_video_with_preset,
+)
 from app.modules.studio.schemas import (
+    CanvasOverlayItem,
     CapcutScanResultOut,
     ColorFilterOut,
+    IconAssetOut,
+    PresetTestRenderOut,
+    PresetTestRenderRequest,
+    RealesrganInstallOut,
+    StudioPresetCreate,
+    StudioPresetOut,
+    StudioPresetUpdate,
     StudioSettingsOut,
     StudioSettingsUpdate,
+    SubtitleConfigSchema,
 )
+from app.modules.studio.subtitle_engine import WordTiming, is_faster_whisper_available
+from app.modules.studio.upscale_engine import find_realesrgan_binary, install_realesrgan_windows
 
 
 def ensure_studio_settings(db: Session) -> StudioSettings:
@@ -42,10 +69,19 @@ def ensure_studio_settings(db: Session) -> StudioSettings:
 
 def get_studio_settings_out(db: Session) -> StudioSettingsOut:
     row = ensure_studio_settings(db)
+    cfg = get_settings()
     cache_dir = Path(row.capcut_cache_dir) if row.capcut_cache_dir else get_default_capcut_cache_dir()
+    esr_bin = find_realesrgan_binary(row.realesrgan_bin_path)
     return StudioSettingsOut(
         capcut_cache_dir=str(cache_dir),
         capcut_cache_exists=(cache_dir / "effect").is_dir() or cache_dir.is_dir(),
+        realesrgan_bin_path=str(esr_bin) if esr_bin else row.realesrgan_bin_path,
+        realesrgan_available=esr_bin is not None,
+        whisper_available=is_faster_whisper_available(),
+        rembg_available=is_rembg_available(),
+        nvenc_available=is_nvenc_available(cfg.ffmpeg_path),
+        whisper_model_default=row.whisper_model_default or "small.en",
+        use_nvenc=bool(row.use_nvenc),
         updated_at=row.updated_at,
     )
 
@@ -55,9 +91,30 @@ def update_studio_settings(db: Session, payload: StudioSettingsUpdate) -> Studio
     if payload.capcut_cache_dir is not None:
         cleaned = payload.capcut_cache_dir.strip()
         row.capcut_cache_dir = cleaned or str(get_default_capcut_cache_dir())
+    if payload.realesrgan_bin_path is not None:
+        row.realesrgan_bin_path = payload.realesrgan_bin_path.strip() or None
+    if payload.whisper_model_default is not None:
+        row.whisper_model_default = payload.whisper_model_default
+    if payload.use_nvenc is not None:
+        row.use_nvenc = payload.use_nvenc
     db.commit()
     db.refresh(row)
     return get_studio_settings_out(db)
+
+
+async def install_realesrgan_tool(db: Session) -> RealesrganInstallOut:
+    try:
+        bin_path = await asyncio.to_thread(install_realesrgan_windows)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    row = ensure_studio_settings(db)
+    row.realesrgan_bin_path = str(bin_path)
+    db.commit()
+    return RealesrganInstallOut(
+        installed=True,
+        bin_path=str(bin_path),
+        message=f"Đã cài đặt Real-ESRGAN Vulkan GPU tại: {bin_path}",
+    )
 
 
 def _serialize_filter(row: StudioColorFilter) -> ColorFilterOut:
@@ -408,3 +465,354 @@ def render_filter_preview_frame(
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+
+# --- Icon Library ---
+
+
+def _serialize_icon(row: StudioIconAsset) -> IconAssetOut:
+    v = ""
+    p = Path(row.file_path)
+    if p.is_file():
+        st = p.stat()
+        v = f"?v={st.st_mtime_ns}_{st.st_size}"
+    return IconAssetOut(
+        id=row.id,
+        name=row.name,
+        file_path=row.file_path,
+        width=row.width,
+        height=row.height,
+        has_removed_bg=row.has_removed_bg,
+        image_url=f"/api/v1/studio/icons/{row.id}/image{v}",
+        created_at=row.created_at,
+    )
+
+
+def list_icon_assets(db: Session) -> list[IconAssetOut]:
+    rows = db.execute(select(StudioIconAsset).order_by(desc(StudioIconAsset.id))).scalars().all()
+    return [_serialize_icon(r) for r in rows]
+
+
+async def upload_icon_asset(
+    db: Session,
+    *,
+    name: str,
+    raw_bytes: bytes,
+    remove_bg: bool = False,
+) -> IconAssetOut:
+    cleaned = name.strip() or "Icon"
+    if len(raw_bytes) < 32:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File ảnh icon không hợp lệ.")
+    settings = get_settings()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"{slugify_filter(cleaned, 40)}_{stamp}.png"
+    dest_path = (settings.resolved_studio_icons_dir / filename).resolve()
+
+    try:
+        w, h, removed = await asyncio.to_thread(
+            process_and_save_icon, raw_bytes, dest_path, remove_bg=remove_bg
+        )
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Không thể xử lý ảnh icon: {exc}",
+        ) from exc
+
+    row = StudioIconAsset(
+        name=cleaned,
+        file_path=str(dest_path),
+        width=w,
+        height=h,
+        has_removed_bg=removed,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _serialize_icon(row)
+
+
+def get_icon_image_path(db: Session, icon_id: int) -> Path:
+    row = db.execute(select(StudioIconAsset).where(StudioIconAsset.id == icon_id)).scalar_one_or_none()
+    if row is None or not Path(row.file_path).is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy icon.")
+    return Path(row.file_path)
+
+
+def delete_icon_asset(db: Session, icon_id: int) -> None:
+    row = db.execute(select(StudioIconAsset).where(StudioIconAsset.id == icon_id)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy icon.")
+    p = Path(row.file_path)
+    db.delete(row)
+    db.commit()
+    p.unlink(missing_ok=True)
+
+
+# --- Studio Presets ---
+
+
+def _parse_subtitle_cfg(raw_json: str | None) -> SubtitleConfigSchema:
+    try:
+        data = json.loads(raw_json or "{}")
+        if isinstance(data, dict):
+            return SubtitleConfigSchema(**data)
+    except Exception:
+        pass
+    return SubtitleConfigSchema()
+
+
+def _parse_overlays(raw_json: str | None) -> list[CanvasOverlayItem]:
+    try:
+        data = json.loads(raw_json or "[]")
+        if isinstance(data, list):
+            return [CanvasOverlayItem(**item) for item in data if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
+    filter_name: str | None = None
+    if row.filter_id is not None:
+        flt = db.execute(
+            select(StudioColorFilter.name).where(StudioColorFilter.id == row.filter_id)
+        ).scalar_one_or_none()
+        filter_name = flt
+    return StudioPresetOut(
+        id=row.id,
+        name=row.name,
+        description=row.description,
+        filter_id=row.filter_id,
+        filter_name=filter_name,
+        filter_intensity=row.filter_intensity,
+        zoom_percent=row.zoom_percent,
+        offset_y_percent=row.offset_y_percent,
+        background_mode=row.background_mode,
+        speed=row.speed,
+        enhance_mode=row.enhance_mode,
+        enhance_strength=row.enhance_strength,
+        subtitle_enabled=row.subtitle_enabled,
+        subtitle_model=row.subtitle_model,
+        subtitle_config=_parse_subtitle_cfg(row.subtitle_config_json),
+        overlays=_parse_overlays(row.overlays_json),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def list_presets(db: Session) -> list[StudioPresetOut]:
+    rows = db.execute(select(StudioPreset).order_by(desc(StudioPreset.updated_at), desc(StudioPreset.id))).scalars().all()
+    return [_serialize_preset(db, r) for r in rows]
+
+
+def get_preset_or_404(db: Session, preset_id: int) -> StudioPreset:
+    row = db.execute(select(StudioPreset).where(StudioPreset.id == preset_id)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Preset.")
+    return row
+
+
+def get_preset_out(db: Session, preset_id: int) -> StudioPresetOut:
+    return _serialize_preset(db, get_preset_or_404(db, preset_id))
+
+
+def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
+    if payload.filter_id is not None:
+        get_filter_or_404(db, payload.filter_id)
+    row = StudioPreset(
+        name=payload.name.strip(),
+        description=(payload.description or "").strip() or None,
+        filter_id=payload.filter_id,
+        filter_intensity=payload.filter_intensity,
+        zoom_percent=payload.zoom_percent,
+        offset_y_percent=payload.offset_y_percent,
+        background_mode=payload.background_mode,
+        speed=payload.speed,
+        enhance_mode=payload.enhance_mode,
+        enhance_strength=payload.enhance_strength,
+        subtitle_enabled=payload.subtitle_enabled,
+        subtitle_model=payload.subtitle_model,
+        subtitle_config_json=payload.subtitle_config.model_dump_json(),
+        overlays_json=json.dumps([o.model_dump() for o in payload.overlays], ensure_ascii=False),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _serialize_preset(db, row)
+
+
+def update_preset(db: Session, preset_id: int, payload: StudioPresetUpdate) -> StudioPresetOut:
+    row = get_preset_or_404(db, preset_id)
+    if payload.name is not None:
+        row.name = payload.name.strip() or row.name
+    if payload.description is not None:
+        row.description = payload.description.strip() or None
+    if payload.clear_filter:
+        row.filter_id = None
+    elif payload.filter_id is not None:
+        get_filter_or_404(db, payload.filter_id)
+        row.filter_id = payload.filter_id
+    if payload.filter_intensity is not None:
+        row.filter_intensity = payload.filter_intensity
+    if payload.zoom_percent is not None:
+        row.zoom_percent = payload.zoom_percent
+    if payload.offset_y_percent is not None:
+        row.offset_y_percent = payload.offset_y_percent
+    if payload.background_mode is not None:
+        row.background_mode = payload.background_mode
+    if payload.speed is not None:
+        row.speed = payload.speed
+    if payload.enhance_mode is not None:
+        row.enhance_mode = payload.enhance_mode
+    if payload.enhance_strength is not None:
+        row.enhance_strength = payload.enhance_strength
+    if payload.subtitle_enabled is not None:
+        row.subtitle_enabled = payload.subtitle_enabled
+    if payload.subtitle_model is not None:
+        row.subtitle_model = payload.subtitle_model
+    if payload.subtitle_config is not None:
+        row.subtitle_config_json = payload.subtitle_config.model_dump_json()
+    if payload.overlays is not None:
+        row.overlays_json = json.dumps([o.model_dump() for o in payload.overlays], ensure_ascii=False)
+    db.commit()
+    db.refresh(row)
+    return _serialize_preset(db, row)
+
+
+def duplicate_preset(db: Session, preset_id: int) -> StudioPresetOut:
+    src = get_preset_or_404(db, preset_id)
+    copy = StudioPreset(
+        name=f"{src.name} (Copy)",
+        description=src.description,
+        filter_id=src.filter_id,
+        filter_intensity=src.filter_intensity,
+        zoom_percent=src.zoom_percent,
+        offset_y_percent=src.offset_y_percent,
+        background_mode=src.background_mode,
+        speed=src.speed,
+        enhance_mode=src.enhance_mode,
+        enhance_strength=src.enhance_strength,
+        subtitle_enabled=src.subtitle_enabled,
+        subtitle_model=src.subtitle_model,
+        subtitle_config_json=src.subtitle_config_json,
+        overlays_json=src.overlays_json,
+    )
+    db.add(copy)
+    db.commit()
+    db.refresh(copy)
+    return _serialize_preset(db, copy)
+
+
+def delete_preset(db: Session, preset_id: int) -> None:
+    row = get_preset_or_404(db, preset_id)
+    db.delete(row)
+    db.commit()
+
+
+def build_render_spec_from_preset(
+    db: Session,
+    preset: StudioPreset,
+    *,
+    max_duration_seconds: float | None = None,
+) -> RenderPresetSpec:
+    st = ensure_studio_settings(db)
+    lut_path: Path | None = None
+    if preset.filter_id is not None:
+        flt = db.execute(
+            select(StudioColorFilter).where(StudioColorFilter.id == preset.filter_id)
+        ).scalar_one_or_none()
+        if flt and Path(flt.lut_cube_path).is_file():
+            lut_path = Path(flt.lut_cube_path)
+
+    overlays = _parse_overlays(preset.overlays_json)
+    icon_ids = {o.icon_id for o in overlays if o.kind == "icon" and o.icon_id is not None}
+    icon_map: dict[int, Path] = {}
+    if icon_ids:
+        icons = db.execute(select(StudioIconAsset).where(StudioIconAsset.id.in_(icon_ids))).scalars().all()
+        for ico in icons:
+            if Path(ico.file_path).is_file():
+                icon_map[ico.id] = Path(ico.file_path)
+
+    return RenderPresetSpec(
+        filter_cube_path=lut_path,
+        filter_intensity=preset.filter_intensity,
+        zoom_percent=preset.zoom_percent,
+        offset_y_percent=preset.offset_y_percent,
+        background_mode=preset.background_mode,
+        speed=preset.speed,
+        enhance_mode=preset.enhance_mode,
+        enhance_strength=preset.enhance_strength,
+        subtitle_enabled=preset.subtitle_enabled,
+        subtitle_model=preset.subtitle_model,
+        subtitle_config=_parse_subtitle_cfg(preset.subtitle_config_json),
+        overlays=overlays,
+        icon_paths_by_id=icon_map,
+        realesrgan_bin_path=st.realesrgan_bin_path,
+        use_nvenc=bool(st.use_nvenc),
+        max_duration_seconds=max_duration_seconds,
+    )
+
+
+async def test_render_preset(
+    db: Session,
+    preset_id: int,
+    payload: PresetTestRenderRequest,
+    *,
+    precomputed_words: list[WordTiming] | None = None,
+) -> PresetTestRenderOut:
+    preset = get_preset_or_404(db, preset_id)
+    src_path = Path(payload.video_path.strip())
+    if not src_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Không tìm thấy video mẫu tại '{src_path}'.",
+        )
+
+    cfg = get_settings()
+    spec = build_render_spec_from_preset(
+        db, preset, max_duration_seconds=payload.max_duration_seconds
+    )
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    out_dir = cfg.resolved_studio_outputs_dir / "test_renders"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_filename = f"{slugify_filter(src_path.stem, 32)}__{slugify_filter(preset.name, 32)}_{stamp}.mp4"
+    out_path = (out_dir / out_filename).resolve()
+
+    try:
+        render_res = await asyncio.to_thread(
+            render_video_with_preset,
+            ffmpeg_path=cfg.ffmpeg_path,
+            ffprobe_path=cfg.ffprobe_path,
+            input_video=src_path,
+            output_video=out_path,
+            spec=spec,
+            precomputed_words=precomputed_words,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    meta = probe_video_metadata(render_res.output_path, cfg.ffprobe_path)
+    st_file = render_res.output_path.stat()
+    encoded_p = quote(str(render_res.output_path), safe="")
+    ver = f"{st_file.st_mtime_ns}_{st_file.st_size}"
+
+    return PresetTestRenderOut(
+        preset_id=preset.id,
+        preset_name=preset.name,
+        output_path=str(render_res.output_path),
+        filename=render_res.output_path.name,
+        duration_seconds=meta.duration_seconds,
+        width=meta.width,
+        height=meta.height,
+        size_bytes=st_file.st_size,
+        thumbnail_url=f"/api/v1/media/videos/thumbnail?path={encoded_p}&v={ver}",
+        stream_url=f"/api/v1/media/videos/stream?path={encoded_p}&v={ver}",
+        subtitle_segments_count=render_res.subtitle_segments_count,
+        encoder_used=render_res.encoder_used,
+        message=(
+            f"Render thử Preset '{preset.name}' thành công ({render_res.encoder_used}, "
+            f"{render_res.subtitle_segments_count} dòng phụ đề)."
+        ),
+    )

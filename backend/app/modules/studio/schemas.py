@@ -4,16 +4,29 @@ from pydantic import BaseModel, Field
 
 
 FilterSourceLiteral = Literal["capcut_cache", "custom", "builtin"]
+BackgroundModeLiteral = Literal["blur", "black"]
+EnhanceModeLiteral = Literal["none", "hd_fast", "ai_realesrgan"]
+WhisperModelLiteral = Literal["base.en", "small.en"]
 
 
 class StudioSettingsOut(BaseModel):
     capcut_cache_dir: str
     capcut_cache_exists: bool
+    realesrgan_bin_path: str | None = None
+    realesrgan_available: bool = False
+    whisper_available: bool = False
+    rembg_available: bool = False
+    nvenc_available: bool = False
+    whisper_model_default: str = "small.en"
+    use_nvenc: bool = True
     updated_at: datetime
 
 
 class StudioSettingsUpdate(BaseModel):
     capcut_cache_dir: str | None = None
+    realesrgan_bin_path: str | None = None
+    whisper_model_default: WhisperModelLiteral | None = None
+    use_nvenc: bool | None = None
 
 
 class ColorFilterOut(BaseModel):
@@ -45,3 +58,148 @@ class CapcutScanResultOut(BaseModel):
 class FilterPreviewRequest(BaseModel):
     video_path: str | None = None
     intensity: float = Field(default=100.0, ge=0.0, le=100.0)
+
+
+# --- Icon Library ---
+
+
+class IconAssetOut(BaseModel):
+    id: int
+    name: str
+    file_path: str
+    width: int
+    height: int
+    has_removed_bg: bool
+    image_url: str
+    created_at: datetime
+
+
+# --- Subtitle & Canvas Overlays ---
+
+
+class SubtitleConfigSchema(BaseModel):
+    pos_y_percent: float = Field(default=76.0, ge=5.0, le=95.0)
+    font_size: int = Field(default=54, ge=18, le=140)
+    font_name: str = Field(default="Arial", max_length=80)
+    text_color: str = Field(default="#FFFFFF", max_length=16)
+    highlight_color: str = Field(default="#FACC15", max_length=16)
+    outline_color: str = Field(default="#000000", max_length=16)
+    outline_width: int = Field(default=3, ge=0, le=10)
+    bg_color: str = Field(default="#000000", max_length=16)
+    bg_opacity: float = Field(default=0.45, ge=0.0, le=1.0)
+    highlight_active_word: bool = True
+    max_words_per_line: int = Field(default=4, ge=2, le=10)
+
+
+class CanvasOverlayItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    kind: Literal["text", "icon"]
+    x_percent: float = Field(default=50.0, ge=0.0, le=100.0)
+    y_percent: float = Field(default=20.0, ge=0.0, le=100.0)
+    opacity: float = Field(default=1.0, ge=0.05, le=1.0)
+    z_index: int = Field(default=1)
+
+    # Text overlay properties
+    text: str | None = None
+    font_size: int = Field(default=48, ge=14, le=180)
+    font_name: str = Field(default="Arial", max_length=80)
+    bold: bool = True
+    text_color: str = Field(default="#FFFFFF", max_length=16)
+    bg_color: str | None = Field(default="#000000", max_length=16)
+    bg_opacity: float = Field(default=0.65, ge=0.0, le=1.0)
+    border_radius: int = Field(default=14, ge=0, le=60)
+    padding_x: int = Field(default=24, ge=0, le=80)
+    padding_y: int = Field(default=12, ge=0, le=60)
+    stroke_color: str | None = Field(default="#000000", max_length=16)
+    stroke_width: int = Field(default=2, ge=0, le=10)
+    max_width_percent: float = Field(default=86.0, ge=20.0, le=98.0)
+
+    # Icon overlay properties
+    icon_id: int | None = None
+    width_percent: float = Field(default=22.0, ge=4.0, le=90.0)
+
+
+# --- Studio Presets ---
+
+
+class StudioPresetCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    description: str | None = None
+    filter_id: int | None = None
+    filter_intensity: float = Field(default=100.0, ge=0.0, le=100.0)
+    zoom_percent: float = Field(default=100.0, ge=100.0, le=250.0)
+    offset_y_percent: float = Field(default=0.0, ge=-50.0, le=50.0)
+    background_mode: BackgroundModeLiteral = "blur"
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    enhance_mode: EnhanceModeLiteral = "none"
+    enhance_strength: float = Field(default=55.0, ge=0.0, le=100.0)
+    subtitle_enabled: bool = False
+    subtitle_model: WhisperModelLiteral = "small.en"
+    subtitle_config: SubtitleConfigSchema = Field(default_factory=SubtitleConfigSchema)
+    overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+
+
+class StudioPresetUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = None
+    filter_id: int | None = None
+    clear_filter: bool = False
+    filter_intensity: float | None = Field(default=None, ge=0.0, le=100.0)
+    zoom_percent: float | None = Field(default=None, ge=100.0, le=250.0)
+    offset_y_percent: float | None = Field(default=None, ge=-50.0, le=50.0)
+    background_mode: BackgroundModeLiteral | None = None
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    enhance_mode: EnhanceModeLiteral | None = None
+    enhance_strength: float | None = Field(default=None, ge=0.0, le=100.0)
+    subtitle_enabled: bool | None = None
+    subtitle_model: WhisperModelLiteral | None = None
+    subtitle_config: SubtitleConfigSchema | None = None
+    overlays: list[CanvasOverlayItem] | None = None
+
+
+class StudioPresetOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    filter_id: int | None = None
+    filter_name: str | None = None
+    filter_intensity: float
+    zoom_percent: float
+    offset_y_percent: float
+    background_mode: str
+    speed: float
+    enhance_mode: str
+    enhance_strength: float
+    subtitle_enabled: bool
+    subtitle_model: str
+    subtitle_config: SubtitleConfigSchema
+    overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class PresetTestRenderRequest(BaseModel):
+    video_path: str = Field(..., min_length=1)
+    max_duration_seconds: float | None = Field(default=None, ge=1.0, le=600.0)
+
+
+class PresetTestRenderOut(BaseModel):
+    preset_id: int
+    preset_name: str
+    output_path: str
+    filename: str
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str
+    stream_url: str
+    subtitle_segments_count: int = 0
+    encoder_used: str = "libx264"
+    message: str
+
+
+class RealesrganInstallOut(BaseModel):
+    installed: bool
+    bin_path: str | None = None
+    message: str

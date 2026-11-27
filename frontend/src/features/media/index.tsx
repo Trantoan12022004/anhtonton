@@ -9,6 +9,7 @@ import {
   FolderCog,
   FolderPlus,
   Palette,
+  Sliders,
   Trash2,
 } from "lucide-react";
 import {
@@ -24,6 +25,7 @@ import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
 import { CapcutFilterGallery } from "./components/studio/CapcutFilterGallery";
+import { VideoStudioEditorView } from "./components/studio/VideoStudioEditorView";
 
 type StudioSection =
   | { kind: "folder"; folderId: number }
@@ -31,6 +33,7 @@ type StudioSection =
   | { kind: "reels_downloader" }
   | { kind: "story_scraper" }
   | { kind: "capcut_filters" }
+  | { kind: "studio_editor" }
   | { kind: "api_docs" };
 
 export function MediaStudioModule() {
@@ -155,6 +158,14 @@ export function MediaStudioModule() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSection({ kind: "studio_editor" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-fuchsia-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-fuchsia-500"
+          >
+            <Sliders className="h-4 w-4" />
+            Canvas &amp; Preset
+          </button>
           <button
             type="button"
             onClick={() => setSection({ kind: "capcut_filters" })}
@@ -324,6 +335,20 @@ export function MediaStudioModule() {
               </button>
               <button
                 type="button"
+                onClick={() => setSection({ kind: "studio_editor" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "studio_editor"
+                    ? "bg-fuchsia-600/20 text-fuchsia-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Sliders className="h-4 w-4 text-fuchsia-400" />
+                  <span>Canvas &amp; Preset Editor</span>
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSection({ kind: "capcut_filters" })}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                   section?.kind === "capcut_filters"
@@ -356,7 +381,9 @@ export function MediaStudioModule() {
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "capcut_filters" ? (
+          {section?.kind === "studio_editor" ? (
+            <VideoStudioEditorView />
+          ) : section?.kind === "capcut_filters" ? (
             <CapcutFilterGallery />
           ) : section?.kind === "api_docs" ? (
             <MediaApiDocsView />
