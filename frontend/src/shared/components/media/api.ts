@@ -1,5 +1,7 @@
 import { apiDelete, apiGet, apiPatch, apiPost } from "../../api/client";
 import type {
+  DownloadCreatePayload,
+  DownloadJob,
   MediaFolder,
   MediaSettings,
   MediaSettingsUpdate,
@@ -55,6 +57,18 @@ export function renameVideo(path: string, newName: string): Promise<VideoFileIte
 
 export function deleteVideos(paths: string[]): Promise<VideoDeleteResponse> {
   return apiPost<VideoDeleteResponse>("/media/videos/delete", { paths });
+}
+
+export function startVideoDownload(payload: DownloadCreatePayload): Promise<DownloadJob> {
+  return apiPost<DownloadJob>("/media/downloads", payload);
+}
+
+export function fetchDownloadJobs(limit = 20): Promise<DownloadJob[]> {
+  return apiGet<DownloadJob[]>(`/media/downloads?limit=${limit}`);
+}
+
+export function fetchDownloadJob(jobId: number): Promise<DownloadJob> {
+  return apiGet<DownloadJob>(`/media/downloads/${jobId}`);
 }
 
 export function formatFileSize(bytes: number): string {

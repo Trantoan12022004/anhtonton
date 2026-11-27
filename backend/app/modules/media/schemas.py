@@ -76,3 +76,50 @@ class VideoDeleteResponse(BaseModel):
     deleted_count: int
     failed_paths: list[str] = Field(default_factory=list)
     message: str
+
+
+# --- Shared Video Download API ---
+
+
+class DownloadCreateRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1)
+    output_dir: str | None = None
+    naming_mode: NamingModeLiteral | None = None
+    start_index: int | None = Field(default=None, ge=1)
+
+
+class DownloadItemOut(BaseModel):
+    id: int
+    job_id: int
+    index_number: int
+    source_url: str
+    status: str
+    progress_percent: float = 0.0
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    saved_filename: str | None = None
+    saved_path: str | None = None
+    title: str | None = None
+    error_message: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DownloadJobOut(BaseModel):
+    id: int
+    status: str
+    output_dir: str
+    naming_mode: NamingModeLiteral
+    total_items: int
+    completed_items: int
+    failed_items: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    items: list[DownloadItemOut] = Field(default_factory=list)

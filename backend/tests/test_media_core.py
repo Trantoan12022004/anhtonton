@@ -148,5 +148,17 @@ def test_media_library_probe_thumbnail_stream_rename_and_delete(tmp_path: Path) 
             assert deleted.json()["deleted_count"] == 2
             assert not (reels_dir / "reel_01.mp4").exists()
             assert (reels_dir / "10.mp4").exists()
+
+            # 8. Replacing a deleted filename with a new video produces a brand-new cache-busted thumbnail_url
+            old_thumb_url = first_v["thumbnail_url"]
+            assert "&v=" in old_thumb_url
+            new_vid1 = reels_dir / "1.mp4"
+            _generate_sample_mp4(new_vid1, width=640, height=360, duration=1.5)
+            after_replace = client.get(
+                f"/api/v1/media/videos?folder_id={reels_folder['id']}&sort_by=name"
+            ).json()
+            replaced_v1 = next(v for v in after_replace["videos"] if v["name"] == "1.mp4")
+            assert replaced_v1["thumbnail_url"] != old_thumb_url
+            assert client.get(replaced_v1["thumbnail_url"]).status_code == 200
     finally:
         app.dependency_overrides.clear()
