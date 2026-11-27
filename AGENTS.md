@@ -22,17 +22,17 @@ Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo m
 ## 2. Quy trình Git bắt buộc (Feature Branch Workflow)
 
 1. **Không bao giờ sửa code hoặc commit trực tiếp lên `main`**.
-2. Trước khi bắt đầu tính năng mới:
-   - Đồng bộ `main` mới nhất (`git checkout main && git pull origin main`).
-   - Tạo nhánh mới theo quy ước:
+2. **Không bao giờ tự ý tạo nhánh mới**: trước khi bắt đầu sửa code, Agent phải **đề xuất tạo nhánh mới** (nêu rõ tên nhánh gợi ý) hoặc **đề xuất code tiếp vào nhánh đã có** và **chờ người dùng xác nhận** rồi mới thực hiện `git checkout` / `git checkout -b`.
+3. Sau khi người dùng xác nhận nhánh làm việc:
+   - Nếu tạo nhánh mới từ `main`: đồng bộ `main` mới nhất (`git checkout main && git pull origin main`) rồi tạo theo quy ước:
      - `feat/<ten-tinh-nang>` — tính năng mới (VD: `feat/fb-pages-auth`, `feat/fanpage-analytics`, `feat/auto-post`, `feat/media-studio`).
      - `fix/<mo-ta-ngan>` — sửa lỗi.
      - `chore/<mo-ta-ngan>` — cấu hình, nâng cấp thư viện, tài liệu.
-3. **Commit message** dùng **Conventional Commits**:
+4. **Commit message** dùng **Conventional Commits**:
    - `feat(facebook): add encrypted system user token storage`
    - `fix(media): clamp ffmpeg concurrency limit on windows`
    - `chore(init): scaffold electron frontend and fastapi backend`
-4. **Push & Merge**:
+5. **Push & Merge**:
    - Chỉ push nhánh lên `origin` khi tất cả kiểm chứng (build, typecheck, test) đã đạt.
    - Chỉ merge vào `main` sau khi người dùng review và xác nhận.
 
@@ -54,6 +54,11 @@ Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo m
 - `src/app/`: Shell layout, sidebar, navigation, providers.
 - `src/shared/`: API client, common UI components, types dùng chung.
 - `src/features/<feature>/`: Mỗi tính năng là 1 thư mục độc lập (`api.ts`, `types.ts`, `components/`, `index.tsx`) khớp với module tương ứng ở Backend.
+
+### Quy tắc mở đường dẫn (In-App Chromium Window)
+- **Bắt buộc**: Mọi tính năng cần mở link web (`http://` / `https://`) phải mở trực tiếp **trong ứng dụng bằng cửa sổ Chromium nhỏ của Electron** thông qua `window.desktopApi.openInAppBrowser(url, { title, width, height })` — **không mở bằng trình duyệt ngoài của hệ điều hành** (`shell.openExternal`).
+- Các link `<a target="_blank">` trong UI cũng được `mainWindow.webContents.setWindowOpenHandler` chặn và chuyển hướng mở bằng cửa sổ Chromium nhỏ trong app.
+- Cửa sổ popup nội bộ phải giữ nguyên thiết lập an toàn (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, dùng `partition: "persist:in-app-browser"`).
 
 ### Quy tắc đồng bộ Contract
 - Mọi endpoint mới phải dùng prefix `/api/v1/...` và có Pydantic schema rõ ràng ở Backend + TypeScript interface tương ứng ở Frontend.

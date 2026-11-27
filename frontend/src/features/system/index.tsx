@@ -28,7 +28,11 @@ export function SystemOverview() {
     const baseUrl = await getBackendBaseUrl();
     const docsUrl = `${baseUrl}/docs`;
     if (window.desktopApi) {
-      await window.desktopApi.openExternal(docsUrl);
+      await window.desktopApi.openInAppBrowser(docsUrl, {
+        title: "Anhtonton Studio — Swagger API",
+        width: 1080,
+        height: 760,
+      });
     } else {
       window.open(docsUrl, "_blank", "noopener,noreferrer");
     }
