@@ -4,6 +4,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.core.database import init_db
+from app.modules.facebook import models as _facebook_models  # noqa: F401
+from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router
 
 
@@ -37,6 +39,7 @@ def create_app() -> FastAPI:
     )
 
     application.include_router(health_router, prefix="/api/v1")
+    application.include_router(facebook_router, prefix="/api/v1")
     return application
 
 

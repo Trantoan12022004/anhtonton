@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     media_dir: str = "./data/media"
     ffmpeg_path: str = "ffmpeg"
     max_concurrent_video_jobs: int = 2
+    meta_graph_api_version: str = "v21.0"
+    meta_graph_timeout_seconds: float = 20.0
+    default_expected_tokens_per_page: int = 3
     encryption_key: str | None = None
 
     @property

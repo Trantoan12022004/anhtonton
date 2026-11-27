@@ -8,16 +8,62 @@ export async function getBackendBaseUrl(): Promise<string> {
   return DEFAULT_BACKEND_URL;
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
+async function request<T>(
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<T> {
   const baseUrl = await getBackendBaseUrl();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
   const response = await fetch(`${baseUrl}/api/v1${path}`, {
-    headers: { Accept: "application/json" },
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
   if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`API ${response.status}: ${detail || response.statusText}`);
+    let message = response.statusText;
+    const raw = await response.text().catch(() => "");
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { detail?: string | Array<{ msg?: string }> };
+        if (typeof parsed.detail === "string") {
+          message = parsed.detail;
+        } else if (Array.isArray(parsed.detail) && parsed.detail[0]?.msg) {
+          message = parsed.detail.map((item) => item.msg).filter(Boolean).join("; ");
+        } else {
+          message = raw;
+        }
+      } catch {
+        message = raw;
+      }
+    }
+    throw new Error(message || `API ${response.status}`);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
   }
 
   return (await response.json()) as T;
+}
+
+export function apiGet<T>(path: string): Promise<T> {
+  return request<T>("GET", path);
+}
+
+export function apiPost<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>("POST", path, body);
+}
+
+export function apiPatch<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>("PATCH", path, body);
+}
+
+export function apiDelete(path: string): Promise<void> {
+  return request<void>("DELETE", path);
 }

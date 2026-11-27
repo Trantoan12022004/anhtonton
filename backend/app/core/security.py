@@ -1,4 +1,5 @@
 from functools import lru_cache
+import hashlib
 import keyring
 from keyring.errors import KeyringError
 from cryptography.fernet import Fernet
@@ -45,3 +46,7 @@ def mask_secret(value: str, visible_prefix: int = 4, visible_suffix: int = 4) ->
     if len(value) <= visible_prefix + visible_suffix:
         return "*" * len(value)
     return f"{value[:visible_prefix]}...{value[-visible_suffix:]}"
+
+
+def hash_secret(value: str) -> str:
+    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()

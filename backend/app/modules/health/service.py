@@ -22,8 +22,8 @@ REGISTERED_MODULES: list[ModuleSummary] = [
     ModuleSummary(
         id="facebook",
         name="Facebook Pages & Token",
-        status="planned",
-        description="Quản lý System User Token (mã hóa local) & đồng bộ danh sách Fanpage.",
+        status="active",
+        description="Quản lý Nhóm Ca, System User Token (mã hóa local), quét Fanpage & kiểm tra đăng bài/thống kê thật.",
     ),
     ModuleSummary(
         id="analytics",
