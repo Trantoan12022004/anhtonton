@@ -4,10 +4,11 @@ import {
   BarChart3,
   CalendarClock,
   Film,
+  KeyRound,
   Layers,
-  Share2,
 } from "lucide-react";
 import { SystemOverview } from "../features/system";
+import { FacebookPagesModule } from "../features/facebook";
 
 type NavItemId = "system" | "facebook" | "analytics" | "autopost" | "media";
 
@@ -29,10 +30,10 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: "facebook",
-    label: "Facebook Pages",
+    label: "Token",
     branch: "feat/fb-pages-auth",
-    icon: <Share2 className="h-4 w-4" />,
-    ready: false,
+    icon: <KeyRound className="h-4 w-4" />,
+    ready: true,
   },
   {
     id: "analytics",
@@ -113,6 +114,8 @@ export function App() {
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
         {activeNav === "system" ? (
           <SystemOverview />
+        ) : activeNav === "facebook" ? (
+          <FacebookPagesModule />
         ) : (
           <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center">
             <div className="rounded-xl bg-zinc-900 p-3 text-indigo-400">

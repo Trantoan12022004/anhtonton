@@ -1,0 +1,266 @@
+from datetime import datetime
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+
+# --- Token Groups ---
+
+
+class TokenGroupCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    color: str = Field(default="#6366f1", max_length=32)
+    sort_order: int = 0
+
+
+class TokenGroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    color: str | None = Field(default=None, max_length=32)
+    sort_order: int | None = None
+
+
+class TokenGroupOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    color: str
+    sort_order: int
+    token_count: int = 0
+    locked_token_count: int = 0
+    total_page_links: int = 0
+    unique_page_count: int = 0
+    duplicate_page_ids_in_group: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+# --- Insights Sample & Verification ---
+
+
+class InsightMetricSample(BaseModel):
+    name: str
+    period: str
+    value: Any = None
+    end_time: str | None = None
+
+
+class PostCheckResult(BaseModel):
+    status: Literal["passed", "failed", "skipped"]
+    fb_page_id: str | None = None
+    page_name: str | None = None
+    post_id: str | None = None
+    published: bool = False
+    deleted: bool = False
+    message: str
+    error_code: int | None = None
+    checked_at: datetime
+
+
+class InsightsCheckResult(BaseModel):
+    status: Literal["passed", "failed", "skipped"]
+    fb_page_id: str | None = None
+    page_name: str | None = None
+    metrics_tested: list[str] = Field(default_factory=list)
+    sample_metrics: list[InsightMetricSample] = Field(default_factory=list)
+    message: str
+    error_code: int | None = None
+    checked_at: datetime
+
+
+# --- System User Tokens ---
+
+
+class TokenCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=150)
+    access_token: str = Field(..., min_length=10)
+    group_id: int | None = None
+    app_label: str | None = Field(default=None, max_length=150)
+
+
+class TokenUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    group_id: int | None = None
+    clear_group: bool = False
+    app_label: str | None = Field(default=None, max_length=150)
+
+
+class TokenOut(BaseModel):
+    id: int
+    group_id: int | None = None
+    group_name: str | None = None
+    group_color: str | None = None
+    name: str
+    app_label: str | None = None
+    masked_token: str
+    fb_user_id: str | None = None
+    fb_user_name: str | None = None
+    granted_scopes: list[str] = Field(default_factory=list)
+    missing_recommended_scopes: list[str] = Field(default_factory=list)
+    status: str
+    is_locked: bool
+    locked_at: datetime | None = None
+    lock_reason: str | None = None
+    last_error: str | None = None
+    last_synced_at: datetime | None = None
+    page_count: int = 0
+    enabled_page_count: int = 0
+    post_check_status: str = "untested"
+    post_check_page_id: str | None = None
+    post_check_message: str | None = None
+    post_checked_at: datetime | None = None
+    insights_check_status: str = "untested"
+    insights_check_page_id: str | None = None
+    insights_check_message: str | None = None
+    insights_sample: list[InsightMetricSample] = Field(default_factory=list)
+    insights_checked_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TokenSyncResponse(BaseModel):
+    success: bool
+    token: TokenOut
+    synced_page_count: int = 0
+    added_page_count: int = 0
+    removed_page_count: int = 0
+    locked_now: bool = False
+    error: str | None = None
+    warning: str | None = None
+
+
+class GroupSyncResponse(BaseModel):
+    group_id: int
+    group_name: str
+    total_tokens: int
+    synced_count: int
+    failed_count: int
+    skipped_locked_count: int
+    results: list[TokenSyncResponse] = Field(default_factory=list)
+
+
+class TokenVerifyRequest(BaseModel):
+    fb_page_id: str | None = None
+    test_post: bool = True
+    post_mode: Literal["unpublished", "public"] = "unpublished"
+    auto_delete_post: bool = True
+    test_insights: bool = True
+    auto_lock_on_error: bool = True
+
+
+class TokenVerifyResponse(BaseModel):
+    token_id: int
+    token_name: str
+    success: bool
+    skipped: bool = False
+    skip_reason: str | None = None
+    locked_now: bool = False
+    post_check: PostCheckResult | None = None
+    insights_check: InsightsCheckResult | None = None
+    token: TokenOut
+
+
+class TokenBatchVerifyRequest(BaseModel):
+    token_ids: list[int] | None = None
+    group_id: int | None = None
+    include_locked: bool = False
+    test_post: bool = True
+    post_mode: Literal["unpublished", "public"] = "unpublished"
+    auto_delete_post: bool = True
+    test_insights: bool = True
+    auto_lock_on_error: bool = True
+
+
+class TokenBatchVerifyResponse(BaseModel):
+    total_requested: int
+    checked_count: int
+    passed_count: int
+    failed_count: int
+    locked_count: int
+    skipped_locked_count: int
+    results: list[TokenVerifyResponse] = Field(default_factory=list)
+
+
+class TokenLockRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class TokenUnlockRequest(BaseModel):
+    verify_after_unlock: bool = False
+    fb_page_id: str | None = None
+    test_post: bool = True
+    post_mode: Literal["unpublished", "public"] = "unpublished"
+    auto_delete_post: bool = True
+    test_insights: bool = True
+    auto_lock_on_error: bool = True
+
+
+class TokenUnlockResponse(BaseModel):
+    token: TokenOut
+    verify_result: TokenVerifyResponse | None = None
+
+
+# --- Pages & Coverage ---
+
+
+class TokenPageLinkOut(BaseModel):
+    link_id: int
+    page_id: int
+    fb_page_id: str
+    name: str
+    category: str | None = None
+    avatar_url: str | None = None
+    followers_count: int = 0
+    fan_count: int = 0
+    tasks: list[str] = Field(default_factory=list)
+    is_enabled: bool = True
+    duplicate_in_group: bool = False
+    last_synced_at: datetime | None = None
+
+
+class TokenPageToggleRequest(BaseModel):
+    is_enabled: bool
+
+
+class PageTokenAssignmentOut(BaseModel):
+    token_id: int
+    token_name: str
+    group_id: int | None = None
+    group_name: str | None = None
+    group_color: str | None = None
+    app_label: str | None = None
+    is_enabled: bool
+    is_locked: bool
+    locked_at: datetime | None = None
+    post_check_status: str
+    insights_check_status: str
+    tasks: list[str] = Field(default_factory=list)
+
+
+class PageMasterOut(BaseModel):
+    id: int
+    fb_page_id: str
+    name: str
+    category: str | None = None
+    avatar_url: str | None = None
+    followers_count: int = 0
+    fan_count: int = 0
+    token_count: int
+    enabled_token_count: int
+    active_token_count: int
+    locked_token_count: int
+    expected_token_count: int
+    coverage_status: Literal["complete", "missing", "excess_or_duplicate"]
+    duplicate_group_names: list[str] = Field(default_factory=list)
+    missing_group_names: list[str] = Field(default_factory=list)
+    assignments: list[PageTokenAssignmentOut] = Field(default_factory=list)
+
+
+class PagesOverviewResponse(BaseModel):
+    expected_token_count: int
+    total_pages: int
+    complete_count: int
+    missing_count: int
+    excess_or_duplicate_count: int
+    pages_with_locked_tokens: int
+    pages: list[PageMasterOut] = Field(default_factory=list)

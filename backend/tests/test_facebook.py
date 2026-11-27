@@ -1,0 +1,372 @@
+import sys
+from pathlib import Path
+from typing import Any
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core.database import Base, get_db
+from app.main import app
+from app.modules.facebook.graph_client import (
+    MetaGraphError,
+    MetaInsightsProbe,
+    MetaManagedPage,
+    MetaSystemUser,
+    get_graph_client,
+)
+from app.modules.facebook.models import FbToken, FbTokenPage
+
+
+class FakeMetaGraphClient:
+    def __init__(self) -> None:
+        self.users: dict[str, MetaSystemUser] = {}
+        self.permissions: dict[str, list[str]] = {}
+        self.pages_by_token: dict[str, list[MetaManagedPage]] = {}
+        self.sync_errors: dict[str, MetaGraphError] = {}
+        self.post_errors: dict[str, MetaGraphError] = {}
+        self.insights_errors: dict[str, MetaGraphError] = {}
+        self.published_calls: list[dict[str, Any]] = []
+        self.deleted_posts: list[str] = []
+
+    async def fetch_system_user(self, token: str) -> MetaSystemUser:
+        if token in self.sync_errors:
+            raise self.sync_errors[token]
+        if token not in self.users:
+            raise MetaGraphError("Invalid OAuth access token.", code=190)
+        return self.users[token]
+
+    async def fetch_permissions(self, token: str) -> list[str]:
+        return self.permissions.get(
+            token,
+            ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "read_insights"],
+        )
+
+    async def fetch_managed_pages(self, token: str) -> list[MetaManagedPage]:
+        if token in self.sync_errors:
+            raise self.sync_errors[token]
+        return list(self.pages_by_token.get(token, []))
+
+    async def publish_test_post(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        message: str,
+        *,
+        published: bool = False,
+    ) -> str:
+        if page_access_token in self.post_errors:
+            raise self.post_errors[page_access_token]
+        post_id = f"{fb_page_id}_post_{len(self.published_calls) + 1}"
+        self.published_calls.append(
+            {
+                "page_access_token": page_access_token,
+                "fb_page_id": fb_page_id,
+                "message": message,
+                "published": published,
+                "post_id": post_id,
+            }
+        )
+        return post_id
+
+    async def delete_post(self, page_access_token: str, post_id: str) -> bool:
+        self.deleted_posts.append(post_id)
+        return True
+
+    async def probe_page_insights(
+        self, page_access_token: str, fb_page_id: str
+    ) -> MetaInsightsProbe:
+        if page_access_token in self.insights_errors:
+            raise self.insights_errors[page_access_token]
+        return MetaInsightsProbe(
+            metrics_tested=["page_post_engagements"],
+            sample_metrics=[
+                {
+                    "name": "page_post_engagements",
+                    "period": "day",
+                    "value": 128,
+                    "end_time": "2026-11-27T08:00:00+0000",
+                }
+            ],
+        )
+
+
+def _make_test_client(fake_graph: FakeMetaGraphClient):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_graph_client] = lambda: fake_graph
+    return TestClient(app), TestingSessionLocal
+
+
+def _clear_overrides() -> None:
+    app.dependency_overrides.clear()
+
+
+def _make_pages(prefix_token: str, page_numbers: list[int]) -> list[MetaManagedPage]:
+    return [
+        MetaManagedPage(
+            fb_page_id=f"pg_{n}",
+            name=f"Fanpage {n}",
+            access_token=f"{prefix_token}_page_{n}",
+            category="Entertainment",
+            followers_count=1000 * n,
+            fan_count=900 * n,
+            tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+        )
+        for n in page_numbers
+    ]
+
+
+def test_groups_tokens_flexible_pages_and_coverage() -> None:
+    fake = FakeMetaGraphClient()
+    tok_s = "EAAS_SANG_TOKEN_SECRET_0001"
+    tok_c = "EAAC_CHIEU_TOKEN_SECRET_0002"
+    tok_d = "EAAD_DEM_TOKEN_SECRET_0003"
+    tok_s_dup = "EAAS_SANG_DUP_SECRET_0004"
+
+    for raw, uid, uname in [
+        (tok_s, "su_1", "SU Sang"),
+        (tok_c, "su_2", "SU Chieu"),
+        (tok_d, "su_3", "SU Dem"),
+        (tok_s_dup, "su_4", "SU Sang Extra"),
+    ]:
+        fake.users[raw] = MetaSystemUser(id=uid, name=uname)
+
+    # Arbitrary counts: 4 pages on Sang & Chieu, 3 pages on Dem -> Page 4 missing Dem
+    fake.pages_by_token[tok_s] = _make_pages("s", [1, 2, 3, 4])
+    fake.pages_by_token[tok_c] = _make_pages("c", [1, 2, 3, 4])
+    fake.pages_by_token[tok_d] = _make_pages("d", [1, 2, 3])
+    # Extra token in Sang also manages Page 1 (duplicate within same group)
+    fake.pages_by_token[tok_s_dup] = _make_pages("sdup", [1, 5])
+
+    client, SessionLocal = _make_test_client(fake)
+    try:
+        with client:
+            g_s = client.post("/api/v1/facebook/groups", json={"name": "Sáng", "color": "#f59e0b"}).json()
+            g_c = client.post("/api/v1/facebook/groups", json={"name": "Chiều", "color": "#6366f1"}).json()
+            g_d = client.post("/api/v1/facebook/groups", json={"name": "Đêm", "color": "#8b5cf6"}).json()
+
+            # Invalid token rejected cleanly
+            bad_res = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Bad", "access_token": "INVALID_TOKEN_VALUE_123", "group_id": g_s["id"]},
+            )
+            assert bad_res.status_code == 400
+
+            # Add valid tokens
+            r1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Sáng 1", "app_label": "App Sáng", "access_token": tok_s, "group_id": g_s["id"]},
+            )
+            assert r1.status_code == 201
+            assert r1.json()["synced_page_count"] == 4
+            assert tok_s not in r1.text  # Never expose raw token
+
+            # Duplicate token rejected with 409
+            dup_res = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Trùng", "access_token": tok_s, "group_id": g_s["id"]},
+            )
+            assert dup_res.status_code == 409
+
+            assert client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Chiều 1", "app_label": "App Chiều", "access_token": tok_c, "group_id": g_c["id"]},
+            ).status_code == 201
+            assert client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Đêm 1", "app_label": "App Đêm", "access_token": tok_d, "group_id": g_d["id"]},
+            ).status_code == 201
+            assert client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Sáng 2", "app_label": "App Sáng", "access_token": tok_s_dup, "group_id": g_s["id"]},
+            ).status_code == 201
+
+            # Verify encrypted at rest in SQLite
+            with SessionLocal() as db:
+                stored = db.execute(select(FbToken).where(FbToken.name == "Sáng 1")).scalar_one()
+                assert stored.encrypted_token != tok_s
+                links = db.execute(select(FbTokenPage).where(FbTokenPage.token_id == stored.id)).scalars().all()
+                assert len(links) == 4
+                assert all(link.encrypted_page_access_token != "s_page_1" for link in links)
+
+            # Master pages overview (5 unique pages total)
+            overview = client.get("/api/v1/facebook/pages?expected_tokens=3").json()
+            assert overview["total_pages"] == 5
+            by_id = {p["fb_page_id"]: p for p in overview["pages"]}
+
+            # Page 2 & 3 have 3 tokens across 3 groups -> complete
+            assert by_id["pg_2"]["coverage_status"] == "complete"
+            assert by_id["pg_2"]["token_count"] == 3
+            assert by_id["pg_2"]["missing_group_names"] == []
+
+            # Page 4 has 2 tokens (Sáng, Chiều) -> missing Đêm
+            assert by_id["pg_4"]["coverage_status"] == "missing"
+            assert by_id["pg_4"]["missing_group_names"] == ["Đêm"]
+
+            # Page 1 has 4 tokens including duplicate in Sáng -> excess_or_duplicate
+            assert by_id["pg_1"]["coverage_status"] == "excess_or_duplicate"
+            assert by_id["pg_1"]["duplicate_group_names"] == ["Sáng"]
+
+            # Deleting group keeps tokens (moves them to ungrouped)
+            del_g = client.delete(f"/api/v1/facebook/groups/{g_d['id']}")
+            assert del_g.status_code == 204
+            ungrouped = client.get("/api/v1/facebook/tokens?ungrouped_only=true").json()
+            assert len(ungrouped) == 1
+            assert ungrouped[0]["name"] == "Đêm 1"
+    finally:
+        _clear_overrides()
+
+
+def test_verify_auto_lock_unlock_and_batch_verify() -> None:
+    fake = FakeMetaGraphClient()
+    tok_ok = "EAA_OK_TOKEN_1111111111"
+    tok_post_fail = "EAA_POST_FAIL_2222222222"
+    tok_insights_fail = "EAA_INSIGHTS_FAIL_3333333333"
+
+    fake.users[tok_ok] = MetaSystemUser(id="u1", name="SU OK")
+    fake.users[tok_post_fail] = MetaSystemUser(id="u2", name="SU PostFail")
+    fake.users[tok_insights_fail] = MetaSystemUser(id="u3", name="SU InsightsFail")
+
+    fake.pages_by_token[tok_ok] = _make_pages("ok", [1, 2])
+    fake.pages_by_token[tok_post_fail] = _make_pages("pfail", [1])
+    fake.pages_by_token[tok_insights_fail] = _make_pages("ifail", [1])
+
+    fake.post_errors["pfail_page_1"] = MetaGraphError("Missing pages_manage_posts", code=200)
+    fake.insights_errors["ifail_page_1"] = MetaGraphError("Missing read_insights", code=190)
+
+    client, _ = _make_test_client(fake)
+    try:
+        with client:
+            grp = client.post("/api/v1/facebook/groups", json={"name": "Chiều"}).json()
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token OK", "access_token": tok_ok, "group_id": grp["id"]},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Post Fail", "access_token": tok_post_fail, "group_id": grp["id"]},
+            ).json()["token"]
+            t3 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Insights Fail", "access_token": tok_insights_fail, "group_id": grp["id"]},
+            ).json()["token"]
+
+            # 1. Single verify: OK token posts unpublished + deletes + reads insights
+            v1 = client.post(
+                f"/api/v1/facebook/tokens/{t1['id']}/verify",
+                json={
+                    "test_post": True,
+                    "post_mode": "unpublished",
+                    "auto_delete_post": True,
+                    "test_insights": True,
+                },
+            )
+            assert v1.status_code == 200
+            v1_data = v1.json()
+            assert v1_data["success"] is True
+            assert v1_data["locked_now"] is False
+            assert v1_data["post_check"]["status"] == "passed"
+            assert v1_data["post_check"]["published"] is False
+            assert v1_data["post_check"]["deleted"] is True
+            assert v1_data["insights_check"]["status"] == "passed"
+            assert v1_data["insights_check"]["sample_metrics"][0]["value"] == 128
+
+            # 2. Method A check: Token with broken insights passes when only testing post (does NOT lock)
+            v3_post_only = client.post(
+                f"/api/v1/facebook/tokens/{t3['id']}/verify",
+                json={"test_post": True, "test_insights": False},
+            )
+            assert v3_post_only.status_code == 200
+            assert v3_post_only.json()["success"] is True
+            assert v3_post_only.json()["token"]["is_locked"] is False
+
+            # 3. Failing post test auto-locks token with locked_at + lock_reason
+            v2 = client.post(
+                f"/api/v1/facebook/tokens/{t2['id']}/verify",
+                json={"test_post": True, "test_insights": True, "auto_lock_on_error": True},
+            )
+            assert v2.status_code == 200
+            v2_data = v2.json()
+            assert v2_data["success"] is False
+            assert v2_data["locked_now"] is True
+            assert v2_data["token"]["is_locked"] is True
+            assert v2_data["token"]["locked_at"] is not None
+            assert "pages_manage_posts" in v2_data["token"]["lock_reason"]
+
+            # Direct verify on locked token returns 409 until unlocked
+            locked_attempt = client.post(
+                f"/api/v1/facebook/tokens/{t2['id']}/verify",
+                json={"test_post": True, "test_insights": False},
+            )
+            assert locked_attempt.status_code == 409
+
+            # 4. Batch verify skips locked token by default, locks t3 when testing insights
+            batch = client.post(
+                "/api/v1/facebook/tokens/verify-batch",
+                json={
+                    "group_id": grp["id"],
+                    "include_locked": False,
+                    "test_post": True,
+                    "test_insights": True,
+                },
+            )
+            assert batch.status_code == 200
+            b_data = batch.json()
+            assert b_data["total_requested"] == 3
+            assert b_data["skipped_locked_count"] == 1
+            assert b_data["checked_count"] == 2
+            assert b_data["passed_count"] == 1
+            assert b_data["failed_count"] == 1
+            assert b_data["locked_count"] == 1  # t3 locked now because insights failed
+
+            # 5. Unlock & re-verify: fix t2 error first, unlock with verify_after_unlock=True
+            fake.post_errors.pop("pfail_page_1")
+            unlock_ok = client.post(
+                f"/api/v1/facebook/tokens/{t2['id']}/unlock",
+                json={
+                    "verify_after_unlock": True,
+                    "test_post": True,
+                    "test_insights": True,
+                },
+            )
+            assert unlock_ok.status_code == 200
+            u_data = unlock_ok.json()
+            assert u_data["token"]["is_locked"] is False
+            assert u_data["token"]["locked_at"] is None
+            assert u_data["verify_result"]["success"] is True
+
+            # 6. Batch verify with include_locked=True re-checks t3 (still failing -> stays locked)
+            batch_inc = client.post(
+                "/api/v1/facebook/tokens/verify-batch",
+                json={
+                    "token_ids": [t3["id"]],
+                    "include_locked": True,
+                    "test_post": False,
+                    "test_insights": True,
+                },
+            )
+            assert batch_inc.status_code == 200
+            assert batch_inc.json()["skipped_locked_count"] == 0
+            assert batch_inc.json()["checked_count"] == 1
+            assert batch_inc.json()["locked_count"] == 1
+    finally:
+        _clear_overrides()
