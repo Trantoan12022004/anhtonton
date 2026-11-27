@@ -168,3 +168,35 @@ export interface StoryUnpublishResult {
   deleted_posts_count: number;
   message: string;
 }
+
+export interface StoryScrapeAndPublishPayload {
+  url: string;
+  title?: string | null;
+  category_id?: number | null;
+  tag_ids?: number[] | null;
+  author?: string | null;
+  download_images?: boolean;
+  translate_to_en?: boolean;
+  use_ai?: boolean;
+  force_relearn?: boolean;
+  apply_image_to_all?: boolean;
+  upload_images_to_cdn?: boolean;
+  delay_seconds?: number;
+}
+
+export interface StoryScrapeAndPublishResult {
+  story_id: number;
+  status: StorySummary["status"];
+  source_url: string;
+  title: string;
+  first_chapter_url: string | null;
+  total_chapters: number;
+  cover_image_url: string | null;
+  cover_local_path: string | null;
+  series_id: number | null;
+  series_name: string | null;
+  series_slug: string | null;
+  verified: boolean;
+  progress_message: string | null;
+  error_message: string | null;
+}

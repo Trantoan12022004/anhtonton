@@ -413,3 +413,110 @@ def test_strip_may_you_like_share_related_and_dedupe_chapter_title() -> None:
     )
     assert "<h2>CHAPTER 3 - The Ghost in the Ledger</h2>" in batch_html
     assert "CHAPTER 3 - Chapter 3" not in batch_html
+
+
+def test_scrape_and_publish_all_in_one_api_returns_ch1_total_and_cover(tmp_path: Path) -> None:
+    base = "https://corenews.treeiq.biz/blog/my-birthday-cake-story"
+    pages = {
+        f"{base}/chapter-1": f"""
+            <html><head><meta property="og:title" content="My Birthday Cake Story" />
+            <meta property="og:image" content="https://img.treeiq.biz/cover.jpg" /></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">My Birthday Cake Story</a></nav>
+            <article class="story-article">
+              <h1>Chapter 1 - The Cake</h1>
+              <img src="https://img.treeiq.biz/ch1.jpg" />
+              <p>I was about to cut my birthday cake in front of three hundred guests when the door opened.</p>
+              <p>Everyone stopped talking and stared at the waitress standing beside the table.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            <a href="{base}/chapter-3">Chapter 3</a>
+            </body></html>
+        """,
+        f"{base}/chapter-2": f"""
+            <html><head><title>My Birthday Cake Story | corenews</title>
+            <meta property="og:image" content="https://img.treeiq.biz/cover.jpg" /></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">My Birthday Cake Story</a></nav>
+            <article class="story-article">
+              <h1>Chapter 2 - The Truth</h1>
+              <p>She whispered that the frosting had been poisoned before anyone could take a single bite.</p>
+              <p>My hands froze over the silver knife while the room went completely silent.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            <a href="{base}/chapter-3">Chapter 3</a>
+            </body></html>
+        """,
+        f"{base}/chapter-3": f"""
+            <html><head><title>My Birthday Cake Story | corenews</title></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">My Birthday Cake Story</a></nav>
+            <article class="story-article">
+              <h1>Chapter 3 - The Ending</h1>
+              <p>Security arrived minutes later and escorted my cousin out through the side entrance.</p>
+              <p>I thanked the young waitress and offered her a permanent scholarship that night.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            <a href="{base}/chapter-3">Chapter 3</a>
+            </body></html>
+        """,
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            # Calling before CMS token is configured fails fast with 400
+            fail_res = client.post(
+                "/api/v1/stories/scrape-and-publish",
+                json={"url": f"{base}/chapter-2", "delay_seconds": 0.0},
+            )
+            assert fail_res.status_code == 400
+
+            # Configure CMS + CDN tokens once
+            cfg_res = client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "api_base_url": "https://vmteasyaz.feji.io/api",
+                    "website_domain": "vmteasyaz.feji.io",
+                    "api_token": "secret_api_token_1234",
+                    "upload_token": "bsu_upload_token_5678",
+                    "default_category_id": 1,
+                    "default_tag_ids": [5],
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_download_images": True,
+                    "auto_translate_en": True,
+                },
+            )
+            assert cfg_res.status_code == 200
+
+            # One-call API: send ONLY source story URL -> returns first_chapter_url, total_chapters, cover_image_url
+            res = client.post(
+                "/api/v1/stories/scrape-and-publish",
+                json={"url": f"{base}/chapter-2", "delay_seconds": 0.0},
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["status"] == "published"
+            assert data["verified"] is True
+            assert data["first_chapter_url"] == "https://vmteasyaz.feji.io/my-birthday-cake-story-2-ch-1"
+            assert data["total_chapters"] == 3
+            assert data["cover_image_url"] is not None
+            assert "cdn.igallery.blog" in data["cover_image_url"]
+            assert data["cover_local_path"] is not None
+            assert Path(data["cover_local_path"]).is_file()
+
+            # Compact result lookup endpoint returns identical fields
+            poll = client.get(f"/api/v1/stories/{data['story_id']}/result")
+            assert poll.status_code == 200
+            assert poll.json()["first_chapter_url"] == data["first_chapter_url"]
+            assert poll.json()["total_chapters"] == 3
+            assert poll.json()["cover_image_url"] == data["cover_image_url"]
+    finally:
+        app.dependency_overrides.clear()

@@ -164,3 +164,35 @@ class StoryUnpublishOut(BaseModel):
     story_id: int
     deleted_posts_count: int
     message: str
+
+
+class StoryScrapeAndPublishRequest(BaseModel):
+    url: str = Field(..., min_length=8)
+    title: str | None = None
+    category_id: int | None = None
+    tag_ids: list[int] | None = None
+    author: str | None = None
+    download_images: bool | None = None
+    translate_to_en: bool | None = None
+    use_ai: bool | None = None
+    force_relearn: bool = False
+    apply_image_to_all: bool = True
+    upload_images_to_cdn: bool = True
+    delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
+
+
+class StoryScrapeAndPublishOut(BaseModel):
+    story_id: int
+    status: str
+    source_url: str
+    title: str
+    first_chapter_url: str | None = None
+    total_chapters: int = 0
+    cover_image_url: str | None = None
+    cover_local_path: str | None = None
+    series_id: int | None = None
+    series_name: str | None = None
+    series_slug: str | None = None
+    verified: bool = False
+    progress_message: str | None = None
+    error_message: str | None = None

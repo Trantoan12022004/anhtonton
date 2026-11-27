@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
@@ -40,6 +40,8 @@ from app.modules.stories.schemas import (
     StoryElementOut,
     StoryPublishRequest,
     StoryPublishResultOut,
+    StoryScrapeAndPublishOut,
+    StoryScrapeAndPublishRequest,
     StoryScrapeRequest,
     StorySummaryOut,
     StoryUnpublishOut,
@@ -719,6 +721,7 @@ async def publish_story(
         "series_name": series_name,
         "series_slug": series_slug,
         "first_chapter_url": first_url,
+        "cover_image_url": feature_image_url,
         "uploaded_images_count": uploaded_count,
         "posts": created_posts,
         "verified": False,
@@ -866,3 +869,97 @@ async def unpublish_story(
         deleted_posts_count=deleted,
         message=f"Đã xóa {deleted} bài viết trên CMS. Truyện đã về trạng thái Sẵn sàng đăng lại.",
     )
+
+
+def _serialize_story_compact_result(story: ScrapedStory) -> StoryScrapeAndPublishOut:
+    pub = _loads_json(story.publication_json, None)
+    verified = bool(isinstance(pub, dict) and pub.get("verified"))
+    pub_cover = pub.get("cover_image_url") if isinstance(pub, dict) else None
+    return StoryScrapeAndPublishOut(
+        story_id=story.id,
+        status=story.status,
+        source_url=story.source_url,
+        title=story.title,
+        first_chapter_url=story.first_chapter_url,
+        total_chapters=story.total_chapters,
+        cover_image_url=pub_cover or story.cover_image_url,
+        cover_local_path=story.cover_local_path,
+        series_id=story.cms_series_id,
+        series_name=story.cms_series_name,
+        series_slug=story.cms_series_slug,
+        verified=verified,
+        progress_message=story.progress_message,
+        error_message=story.error_message,
+    )
+
+
+def get_story_compact_result(db: Session, story_id: int) -> StoryScrapeAndPublishOut:
+    story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
+    if story is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy truyện.")
+    return _serialize_story_compact_result(story)
+
+
+def require_cms_token_configured(db: Session) -> None:
+    cfg = ensure_story_config(db)
+    if not cfg.encrypted_api_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chưa cấu hình CMS API Token. Hãy mở Cài đặt CMS để nhập Token trước.",
+        )
+
+
+async def run_scrape_and_publish_job_by_id(
+    story_id: int,
+    payload: StoryScrapeAndPublishRequest,
+    fetcher: StoryHttpFetcher,
+    agy_helper: AgyCliHelper,
+    cms_client: CmsApiClient,
+    *,
+    session_factory: sessionmaker | None = None,
+    raise_on_error: bool = False,
+) -> StoryScrapeAndPublishOut:
+    factory = session_factory or SessionLocal
+    scrape_req = StoryScrapeRequest(
+        url=payload.url,
+        download_images=payload.download_images,
+        translate_to_en=payload.translate_to_en,
+        use_ai=payload.use_ai,
+        force_relearn=payload.force_relearn,
+        delay_seconds=payload.delay_seconds,
+    )
+    await run_scrape_job_by_id(
+        story_id, scrape_req, fetcher, agy_helper, session_factory=factory
+    )
+
+    with factory() as db:
+        story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
+        if story is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy truyện sau khi cào.")
+        if story.status != "ready":
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=story.error_message or f"Cào truyện không thành công (status={story.status}).",
+                )
+            return _serialize_story_compact_result(story)
+
+        publish_req = StoryPublishRequest(
+            title=payload.title,
+            category_id=payload.category_id,
+            tag_ids=payload.tag_ids,
+            author=payload.author,
+            apply_image_to_all=payload.apply_image_to_all,
+            upload_images_to_cdn=payload.upload_images_to_cdn,
+        )
+        try:
+            await publish_story(db, story_id, publish_req, cms_client)
+        except HTTPException as exc:
+            if raise_on_error:
+                raise
+            story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
+            if story is not None and not story.error_message:
+                story.error_message = str(exc.detail)
+                db.commit()
+        db.expire_all()
+        return get_story_compact_result(db, story_id)

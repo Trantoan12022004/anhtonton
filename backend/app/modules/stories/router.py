@@ -14,6 +14,8 @@ from app.modules.stories.schemas import (
     StoryDetailOut,
     StoryPublishRequest,
     StoryPublishResultOut,
+    StoryScrapeAndPublishOut,
+    StoryScrapeAndPublishRequest,
     StoryScrapeRequest,
     StorySummaryOut,
     StoryUnpublishOut,
@@ -86,6 +88,61 @@ async def post_scrape_story(
     _scrape_tasks.add(task)
     task.add_done_callback(_scrape_tasks.discard)
     return service.get_story_detail(db, story_id)
+
+
+@router.post("/scrape-and-publish", response_model=StoryScrapeAndPublishOut)
+async def post_scrape_and_publish_story(
+    payload: StoryScrapeAndPublishRequest,
+    background: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
+    agy_helper: AgyCliHelper = Depends(get_agy_helper),
+    cms_client: CmsApiClient = Depends(get_cms_client),
+) -> StoryScrapeAndPublishOut:
+    service.require_cms_token_configured(db)
+    scrape_req = StoryScrapeRequest(
+        url=payload.url,
+        download_images=payload.download_images,
+        translate_to_en=payload.translate_to_en,
+        use_ai=payload.use_ai,
+        force_relearn=payload.force_relearn,
+        delay_seconds=payload.delay_seconds,
+    )
+    story = service.create_scrape_record(db, scrape_req)
+    story_id = story.id
+
+    if background:
+        task = asyncio.create_task(
+            service.run_scrape_and_publish_job_by_id(
+                story_id,
+                payload,
+                fetcher,
+                agy_helper,
+                cms_client,
+                raise_on_error=False,
+            )
+        )
+        _scrape_tasks.add(task)
+        task.add_done_callback(_scrape_tasks.discard)
+        return service.get_story_compact_result(db, story_id)
+
+    inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    result = await service.run_scrape_and_publish_job_by_id(
+        story_id,
+        payload,
+        fetcher,
+        agy_helper,
+        cms_client,
+        session_factory=inline_factory,
+        raise_on_error=True,
+    )
+    db.expire_all()
+    return result
+
+
+@router.get("/{story_id}/result", response_model=StoryScrapeAndPublishOut)
+def get_story_result(story_id: int, db: Session = Depends(get_db)) -> StoryScrapeAndPublishOut:
+    return service.get_story_compact_result(db, story_id)
 
 
 @router.post("/{story_id}/cancel")

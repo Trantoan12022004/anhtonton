@@ -7,6 +7,8 @@ import type {
   StoryDetail,
   StoryPublishPayload,
   StoryPublishResult,
+  StoryScrapeAndPublishPayload,
+  StoryScrapeAndPublishResult,
   StoryScrapePayload,
   StorySummary,
   StoryUnpublishResult,
@@ -65,4 +67,16 @@ export function verifyStoryPublication(storyId: number): Promise<StoryPublishRes
 
 export function unpublishStory(storyId: number): Promise<StoryUnpublishResult> {
   return apiPost<StoryUnpublishResult>(`/stories/${storyId}/unpublish`);
+}
+
+export function scrapeAndPublishStory(
+  payload: StoryScrapeAndPublishPayload,
+  options?: { background?: boolean },
+): Promise<StoryScrapeAndPublishResult> {
+  const query = options?.background ? "?background=true" : "";
+  return apiPost<StoryScrapeAndPublishResult>(`/stories/scrape-and-publish${query}`, payload);
+}
+
+export function fetchStoryCompactResult(storyId: number): Promise<StoryScrapeAndPublishResult> {
+  return apiGet<StoryScrapeAndPublishResult>(`/stories/${storyId}/result`);
 }
