@@ -4,8 +4,8 @@ import {
   BarChart3,
   CalendarClock,
   Film,
+  KeyRound,
   Layers,
-  Share2,
 } from "lucide-react";
 import { SystemOverview } from "../features/system";
 import { FacebookPagesModule } from "../features/facebook";
@@ -30,9 +30,9 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: "facebook",
-    label: "Facebook Pages",
+    label: "Token",
     branch: "feat/fb-pages-auth",
-    icon: <Share2 className="h-4 w-4" />,
+    icon: <KeyRound className="h-4 w-4" />,
     ready: true,
   },
   {
