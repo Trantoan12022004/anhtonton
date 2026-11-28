@@ -514,6 +514,7 @@ def _serialize_download_item(item: MediaDownloadItem) -> DownloadItemOut:
         saved_filename=item.saved_filename,
         saved_path=item.saved_path,
         title=item.title,
+        caption=item.caption,
         error_message=item.error_message,
         duration_seconds=item.duration_seconds,
         width=item.width,
@@ -698,6 +699,7 @@ async def run_download_job_by_id(
                         it_done.saved_filename = result.saved_path.name
                         it_done.saved_path = str(result.saved_path)
                         it_done.title = result.title
+                        it_done.caption = result.caption or result.title
                         it_done.duration_seconds = meta.duration_seconds
                         it_done.width = meta.width
                         it_done.height = meta.height

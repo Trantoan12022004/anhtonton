@@ -226,3 +226,87 @@ export interface BatchRenderJob {
   updated_at: string;
   items: BatchRenderItem[];
 }
+
+export type AutoItemStatus =
+  | "pending"
+  | "downloading"
+  | "download_failed"
+  | "waiting_story_url"
+  | "scraping_story"
+  | "waiting_chapter_url"
+  | "rendering"
+  | "completed"
+  | "failed";
+
+export type AutoJobStatus =
+  | "queued"
+  | "running"
+  | "waiting_input"
+  | "completed"
+  | "partial"
+  | "failed";
+
+export interface AutoRenderedOutput {
+  preset_id: number | null;
+  preset_name: string;
+  status: "completed" | "failed";
+  output_video_path: string | null;
+  output_filename: string | null;
+  content_item_id: number | null;
+  encoder_used: string | null;
+  error_message: string | null;
+  thumbnail_url: string | null;
+  stream_url: string | null;
+}
+
+export interface AutoPipelineItem {
+  id: number;
+  job_id: number;
+  index_number: number;
+  reels_url: string;
+  status: AutoItemStatus;
+  progress_percent: number;
+  progress_message: string;
+  error_message: string | null;
+
+  downloaded_video_path: string | null;
+  downloaded_filename: string | null;
+  downloaded_thumbnail_url: string | null;
+  downloaded_stream_url: string | null;
+  reels_title: string | null;
+  reels_caption: string | null;
+
+  extracted_story_url: string | null;
+  story_url: string | null;
+
+  scraped_story_id: number | null;
+  story_title: string | null;
+  first_chapter_url: string | null;
+  total_chapters: number | null;
+  cover_image_url: string | null;
+
+  final_caption: string | null;
+  rendered_outputs: AutoRenderedOutput[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutoPipelineJob {
+  id: number;
+  batch_slug: string;
+  status: AutoJobStatus;
+  preset_ids: number[];
+  preset_names: string[];
+  pause_before_scrape: boolean;
+  total_items: number;
+  completed_items: number;
+  waiting_items: number;
+  failed_items: number;
+  overall_progress_percent: number;
+  output_dir: string;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items: AutoPipelineItem[];
+}

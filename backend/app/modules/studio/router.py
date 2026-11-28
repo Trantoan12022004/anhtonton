@@ -4,8 +4,16 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.studio import pipeline, service
+from app.modules.media.downloader import VideoDownloader, get_video_downloader
+from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
+from app.modules.stories.cms_client import CmsApiClient, get_cms_client
+from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
+from app.modules.studio import auto_pipeline, pipeline, service
 from app.modules.studio.schemas import (
+    AutoPipelineCreateRequest,
+    AutoPipelineItemOut,
+    AutoPipelineJobOut,
+    AutoPipelineResumeRequest,
     BatchRenderCreateRequest,
     BatchRenderJobOut,
     CapcutScanResultOut,
@@ -295,4 +303,83 @@ def remove_batch_job(
     db: Session = Depends(get_db),
 ) -> Response:
     pipeline.delete_batch_job(db, job_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Option 2: Full Automation Pipeline (Reels -> Story -> Presets -> Content) ---
+
+
+@router.get("/jobs/auto-pipeline", response_model=list[AutoPipelineJobOut])
+def get_auto_pipeline_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[AutoPipelineJobOut]:
+    return auto_pipeline.list_auto_jobs(db, limit=limit)
+
+
+@router.post(
+    "/jobs/auto-pipeline",
+    response_model=AutoPipelineJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_start_auto_pipeline_job(
+    payload: AutoPipelineCreateRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+    fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
+    agy_helper: AgyCliHelper = Depends(get_agy_helper),
+    cms_client: CmsApiClient = Depends(get_cms_client),
+) -> AutoPipelineJobOut:
+    return await auto_pipeline.start_auto_pipeline_job(
+        db,
+        payload,
+        inline=inline,
+        downloader=downloader,
+        fetcher=fetcher,
+        agy_helper=agy_helper,
+        cms_client=cms_client,
+    )
+
+
+@router.get("/jobs/auto-pipeline/{job_id}", response_model=AutoPipelineJobOut)
+def get_auto_pipeline_job_detail(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> AutoPipelineJobOut:
+    return auto_pipeline.get_auto_job(db, job_id)
+
+
+@router.post(
+    "/jobs/auto-pipeline/items/{item_id}/resume",
+    response_model=AutoPipelineItemOut,
+)
+async def post_resume_auto_pipeline_item(
+    item_id: int,
+    payload: AutoPipelineResumeRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+    fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
+    agy_helper: AgyCliHelper = Depends(get_agy_helper),
+    cms_client: CmsApiClient = Depends(get_cms_client),
+) -> AutoPipelineItemOut:
+    return await auto_pipeline.resume_auto_pipeline_item(
+        db,
+        item_id,
+        payload,
+        inline=inline,
+        downloader=downloader,
+        fetcher=fetcher,
+        agy_helper=agy_helper,
+        cms_client=cms_client,
+    )
+
+
+@router.delete("/jobs/auto-pipeline/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_auto_pipeline_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> Response:
+    auto_pipeline.delete_auto_job(db, job_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

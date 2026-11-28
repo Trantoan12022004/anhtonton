@@ -17,6 +17,7 @@ class VideoDownloadError(Exception):
 class DownloadResult:
     saved_path: Path
     title: str | None = None
+    caption: str | None = None
     source_id: str | None = None
 
 
@@ -114,11 +115,15 @@ class VideoDownloader:
                 if saved_path is None or not saved_path.is_file():
                     raise VideoDownloadError("Tải xong nhưng không tìm thấy file video đầu ra.")
 
-                title = info.get("title") or info.get("description")
+                raw_title = info.get("title")
+                raw_desc = info.get("description")
+                title = raw_title or raw_desc
+                full_caption = raw_desc or raw_title
                 source_id = info.get("id")
                 return DownloadResult(
                     saved_path=saved_path.resolve(),
                     title=str(title).strip()[:300] if title else None,
+                    caption=str(full_caption).strip() if full_caption else None,
                     source_id=str(source_id) if source_id else None,
                 )
         except VideoDownloadError:

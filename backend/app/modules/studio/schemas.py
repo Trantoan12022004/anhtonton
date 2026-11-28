@@ -289,3 +289,107 @@ class BatchRenderJobOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     items: list[BatchRenderItemOut] = Field(default_factory=list)
+
+
+# --- Option 2: Full Automation Pipeline (Reels -> Story -> Presets -> Content) ---
+
+
+AutoItemStatusLiteral = Literal[
+    "pending",
+    "downloading",
+    "download_failed",
+    "waiting_story_url",
+    "scraping_story",
+    "waiting_chapter_url",
+    "rendering",
+    "completed",
+    "failed",
+]
+
+AutoJobStatusLiteral = Literal[
+    "queued",
+    "running",
+    "waiting_input",
+    "completed",
+    "partial",
+    "failed",
+]
+
+
+class AutoPipelineCreateRequest(BaseModel):
+    reels_urls: list[str] = Field(..., min_length=1)
+    preset_ids: list[int] = Field(..., min_length=1)
+    pause_before_scrape: bool = False
+
+
+class AutoPipelineResumeRequest(BaseModel):
+    story_url: str | None = None
+    first_chapter_url: str | None = None
+    total_chapters: int | None = Field(default=None, ge=0)
+    story_title: str | None = None
+    skip_scrape: bool = False
+
+
+class AutoRenderedOutputOut(BaseModel):
+    preset_id: int | None = None
+    preset_name: str
+    status: Literal["completed", "failed"] = "completed"
+    output_video_path: str | None = None
+    output_filename: str | None = None
+    content_item_id: int | None = None
+    encoder_used: str | None = None
+    error_message: str | None = None
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+
+
+class AutoPipelineItemOut(BaseModel):
+    id: int
+    job_id: int
+    index_number: int
+    reels_url: str
+    status: AutoItemStatusLiteral
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    error_message: str | None = None
+
+    downloaded_video_path: str | None = None
+    downloaded_filename: str | None = None
+    downloaded_thumbnail_url: str | None = None
+    downloaded_stream_url: str | None = None
+    reels_title: str | None = None
+    reels_caption: str | None = None
+
+    extracted_story_url: str | None = None
+    story_url: str | None = None
+
+    scraped_story_id: int | None = None
+    story_title: str | None = None
+    first_chapter_url: str | None = None
+    total_chapters: int | None = None
+    cover_image_url: str | None = None
+
+    final_caption: str | None = None
+    rendered_outputs: list[AutoRenderedOutputOut] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class AutoPipelineJobOut(BaseModel):
+    id: int
+    batch_slug: str
+    status: AutoJobStatusLiteral
+    preset_ids: list[int] = Field(default_factory=list)
+    preset_names: list[str] = Field(default_factory=list)
+    pause_before_scrape: bool = False
+    total_items: int
+    completed_items: int
+    waiting_items: int
+    failed_items: int
+    overall_progress_percent: float = 0.0
+    output_dir: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[AutoPipelineItemOut] = Field(default_factory=list)

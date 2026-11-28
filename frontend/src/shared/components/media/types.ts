@@ -77,6 +77,7 @@ export interface DownloadItem {
   saved_filename: string | null;
   saved_path: string | null;
   title: string | null;
+  caption?: string | null;
   error_message: string | null;
   duration_seconds: number | null;
   width: number | null;
