@@ -197,6 +197,7 @@ async def post_sync(
     task = asyncio.create_task(
         service.run_sync_job_by_id(job_id, target_ids, analytics_client)
     )
+    service.register_sync_task(job_id, task)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     return service.get_sync_job(db, job_id)
@@ -210,3 +211,8 @@ def get_latest_sync_job(db: Session = Depends(get_db)) -> SyncJobOut | None:
 @router.get("/sync/jobs/{job_id}", response_model=SyncJobOut)
 def get_sync_job(job_id: int, db: Session = Depends(get_db)) -> SyncJobOut:
     return service.get_sync_job(db, job_id)
+
+
+@router.post("/sync/jobs/{job_id}/cancel", response_model=SyncJobOut)
+def post_cancel_sync_job(job_id: int, db: Session = Depends(get_db)) -> SyncJobOut:
+    return service.cancel_sync_job(db, job_id)
