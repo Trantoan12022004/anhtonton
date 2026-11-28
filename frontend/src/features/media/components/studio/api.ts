@@ -1,5 +1,6 @@
 import { apiDelete, apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../../../shared/api/client";
 import type {
+  BatchRenderJob,
   CapcutScanResult,
   ColorFilterItem,
   IconAssetItem,
@@ -199,4 +200,26 @@ export function startPresetTestRenderJob(
 
 export function fetchTestRenderJobStatus(jobId: string): Promise<TestRenderJobStatus> {
   return apiGet<TestRenderJobStatus>(`/studio/test-render-jobs/${jobId}`);
+}
+
+// --- Option 1: Batch Preset Production ---
+
+export function fetchBatchRenderJobs(limit = 20): Promise<BatchRenderJob[]> {
+  return apiGet<BatchRenderJob[]>(`/studio/jobs/batch?limit=${limit}`);
+}
+
+export function fetchBatchRenderJobDetail(jobId: number): Promise<BatchRenderJob> {
+  return apiGet<BatchRenderJob>(`/studio/jobs/batch/${jobId}`);
+}
+
+export function startBatchRenderJob(payload: {
+  video_paths: string[];
+  preset_ids: number[];
+  max_concurrency?: number;
+}): Promise<BatchRenderJob> {
+  return apiPost<BatchRenderJob>("/studio/jobs/batch", payload);
+}
+
+export function deleteBatchRenderJob(jobId: number): Promise<void> {
+  return apiDelete(`/studio/jobs/batch/${jobId}`);
 }

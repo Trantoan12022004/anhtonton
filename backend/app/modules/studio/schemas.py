@@ -238,3 +238,54 @@ class TestRenderJobOut(BaseModel):
     progress_message: str = ""
     error_message: str | None = None
     result: PresetTestRenderOut | None = None
+
+
+# --- Option 1: Batch Preset Production Jobs ---
+
+
+class BatchRenderCreateRequest(BaseModel):
+    video_paths: list[str] = Field(..., min_length=1)
+    preset_ids: list[int] = Field(..., min_length=1)
+    max_concurrency: int = Field(default=2, ge=1, le=2)
+
+
+class BatchRenderItemOut(BaseModel):
+    id: int
+    job_id: int
+    source_video_path: str
+    source_video_name: str
+    preset_id: int | None = None
+    preset_name: str
+    status: Literal["pending", "running", "completed", "failed"]
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    output_video_path: str | None = None
+    output_filename: str | None = None
+    content_item_id: int | None = None
+    encoder_used: str | None = None
+    error_message: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class BatchRenderJobOut(BaseModel):
+    id: int
+    batch_slug: str
+    status: Literal["queued", "running", "completed", "partial", "failed"]
+    total_items: int
+    completed_items: int
+    failed_items: int
+    overall_progress_percent: float = 0.0
+    output_dir: str
+    max_concurrency: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[BatchRenderItemOut] = Field(default_factory=list)

@@ -184,3 +184,45 @@ export interface TestRenderJobStatus {
   error_message: string | null;
   result: PresetTestRenderResult | null;
 }
+
+export interface BatchRenderItem {
+  id: number;
+  job_id: number;
+  source_video_path: string;
+  source_video_name: string;
+  preset_id: number | null;
+  preset_name: string;
+  status: "pending" | "running" | "completed" | "failed";
+  progress_percent: number;
+  progress_message: string;
+  output_video_path: string | null;
+  output_filename: string | null;
+  content_item_id: number | null;
+  encoder_used: string | null;
+  error_message: string | null;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  thumbnail_url: string | null;
+  stream_url: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BatchRenderJob {
+  id: number;
+  batch_slug: string;
+  status: "queued" | "running" | "completed" | "partial" | "failed";
+  total_items: number;
+  completed_items: number;
+  failed_items: number;
+  overall_progress_percent: number;
+  output_dir: string;
+  max_concurrency: number;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items: BatchRenderItem[];
+}

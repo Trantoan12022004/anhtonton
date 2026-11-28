@@ -4,8 +4,10 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.studio import service
+from app.modules.studio import pipeline, service
 from app.modules.studio.schemas import (
+    BatchRenderCreateRequest,
+    BatchRenderJobOut,
     CapcutScanResultOut,
     ColorFilterOut,
     IconAssetOut,
@@ -253,3 +255,44 @@ async def post_start_test_render_job(
 @router.get("/test-render-jobs/{job_id}", response_model=TestRenderJobOut)
 def get_test_render_job(job_id: str) -> TestRenderJobOut:
     return service.get_test_render_job(job_id)
+
+
+# --- Option 1: Batch Preset Production Jobs ---
+
+
+@router.get("/jobs/batch", response_model=list[BatchRenderJobOut])
+def get_batch_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[BatchRenderJobOut]:
+    return pipeline.list_batch_jobs(db, limit=limit)
+
+
+@router.post(
+    "/jobs/batch",
+    response_model=BatchRenderJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_start_batch_job(
+    payload: BatchRenderCreateRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> BatchRenderJobOut:
+    return await pipeline.start_batch_render_job(db, payload, inline=inline)
+
+
+@router.get("/jobs/batch/{job_id}", response_model=BatchRenderJobOut)
+def get_batch_job_detail(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> BatchRenderJobOut:
+    return pipeline.get_batch_job(db, job_id)
+
+
+@router.delete("/jobs/batch/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_batch_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> Response:
+    pipeline.delete_batch_job(db, job_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
