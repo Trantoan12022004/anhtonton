@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +15,7 @@ class WordTiming:
 
 
 def is_faster_whisper_available() -> bool:
-    try:
-        import faster_whisper  # noqa: F401
-        return True
-    except Exception:
-        return False
+    return importlib.util.find_spec("faster_whisper") is not None
 
 
 @lru_cache(maxsize=2)

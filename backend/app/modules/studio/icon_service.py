@@ -1,15 +1,12 @@
 from collections import deque
+import importlib.util
 import io
 from pathlib import Path
 from PIL import Image
 
 
 def is_rembg_available() -> bool:
-    try:
-        import rembg  # noqa: F401
-        return True
-    except Exception:
-        return False
+    return importlib.util.find_spec("rembg") is not None
 
 
 def _fallback_remove_solid_bg(img: Image.Image, tolerance: int = 38) -> Image.Image:
