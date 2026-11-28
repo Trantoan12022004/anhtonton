@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   CalendarClock,
+  Clapperboard,
   Film,
   KeyRound,
   Layers,
@@ -10,9 +11,10 @@ import {
 import { SystemOverview } from "../features/system";
 import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
+import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
 
-type NavItemId = "system" | "facebook" | "analytics" | "autopost" | "media";
+type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
 
 interface NavItem {
   id: NavItemId;
@@ -42,6 +44,13 @@ const NAV_ITEMS: NavItem[] = [
     label: "Fanpage Analytics",
     branch: "feat/fanpage-analytics",
     icon: <BarChart3 className="h-4 w-4" />,
+    ready: true,
+  },
+  {
+    id: "content",
+    label: "Content",
+    branch: "feat/content-warehouse",
+    icon: <Clapperboard className="h-4 w-4" />,
     ready: true,
   },
   {
@@ -120,6 +129,8 @@ export function App() {
           <FacebookPagesModule />
         ) : activeNav === "analytics" ? (
           <FanpageAnalyticsModule onNavigateToTokens={() => setActiveNav("facebook")} />
+        ) : activeNav === "content" ? (
+          <ContentWarehouseModule />
         ) : activeNav === "media" ? (
           <MediaStudioModule />
         ) : (

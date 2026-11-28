@@ -107,6 +107,15 @@ def get_allowed_roots(db: Session) -> list[Path]:
     for d in job_dirs:
         if d:
             roots.append(Path(d))
+    try:
+        from app.modules.content.models import ContentItem
+
+        content_video_paths = db.execute(select(ContentItem.video_path).distinct()).scalars().all()
+        for vp in content_video_paths:
+            if vp:
+                roots.append(Path(vp).parent)
+    except Exception:
+        pass
     return roots
 
 
