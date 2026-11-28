@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 import importlib.util
@@ -172,6 +173,7 @@ def transcribe_video_to_words(
     model_size: str = "small.en",
     language: str = "en",
     speed: float = 1.0,
+    on_progress: Callable[[float], None] | None = None,
 ) -> list[WordTiming]:
     """Run offline faster-whisper with Silero VAD to detect speech regions and word timestamps."""
     if not is_faster_whisper_available():
@@ -180,7 +182,7 @@ def transcribe_video_to_words(
         )
 
     model = _load_whisper_model(model_size)
-    segments, _info = model.transcribe(
+    segments, info = model.transcribe(
         str(video_path),
         language=language,
         word_timestamps=True,
@@ -189,9 +191,12 @@ def transcribe_video_to_words(
         beam_size=3,
     )
 
+    total_dur = float(getattr(info, "duration", 0.0) or 0.0)
     spd = max(0.25, float(speed or 1.0))
     words: list[WordTiming] = []
     for seg in segments:
+        if on_progress and total_dur > 0.1:
+            on_progress(min(1.0, max(0.0, float(seg.end) / total_dur)))
         if seg.words:
             for w in seg.words:
                 txt = (w.word or "").strip()
@@ -213,6 +218,8 @@ def transcribe_video_to_words(
                     end=float(seg.end) / spd,
                 )
             )
+    if on_progress:
+        on_progress(1.0)
     return words
 
 
@@ -225,12 +232,15 @@ def generate_ass_subtitles_for_video(
     speed: float = 1.0,
     play_res: tuple[int, int] = (1080, 1920),
     precomputed_words: list[WordTiming] | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> int:
     """Transcribe speech (or use precomputed_words) and write an .ass file. Returns number of subtitle lines."""
     words = (
         precomputed_words
         if precomputed_words is not None
-        else transcribe_video_to_words(video_path, model_size=model_size, speed=speed)
+        else transcribe_video_to_words(
+            video_path, model_size=model_size, speed=speed, on_progress=on_progress
+        )
     )
     groups = group_words_into_lines(words, max_words_per_line=config.max_words_per_line)
     if not groups:

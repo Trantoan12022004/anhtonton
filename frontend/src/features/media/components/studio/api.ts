@@ -8,6 +8,7 @@ import type {
   StudioPresetItem,
   StudioPresetPayload,
   StudioSettings,
+  TestRenderJobStatus,
 } from "./types";
 
 export function fetchStudioSettings(): Promise<StudioSettings> {
@@ -146,4 +147,19 @@ export function testRenderStudioPreset(
     video_path: videoPath,
     max_duration_seconds: maxDurationSeconds ?? null,
   });
+}
+
+export function startPresetTestRenderJob(
+  presetId: number,
+  videoPath: string,
+  maxDurationSeconds?: number,
+): Promise<TestRenderJobStatus> {
+  return apiPost<TestRenderJobStatus>(`/studio/presets/${presetId}/test-render-jobs`, {
+    video_path: videoPath,
+    max_duration_seconds: maxDurationSeconds ?? null,
+  });
+}
+
+export function fetchTestRenderJobStatus(jobId: string): Promise<TestRenderJobStatus> {
+  return apiGet<TestRenderJobStatus>(`/studio/test-render-jobs/${jobId}`);
 }

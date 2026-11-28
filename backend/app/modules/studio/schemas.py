@@ -112,11 +112,13 @@ class CanvasOverlayItem(BaseModel):
     padding_y: int = Field(default=12, ge=0, le=60)
     stroke_color: str | None = Field(default="#000000", max_length=16)
     stroke_width: int = Field(default=2, ge=0, le=10)
-    max_width_percent: float = Field(default=86.0, ge=20.0, le=98.0)
+    max_width_percent: float = Field(default=86.0, ge=15.0, le=98.0)
+    fixed_width: bool = False
 
     # Icon overlay properties
     icon_id: int | None = None
-    width_percent: float = Field(default=22.0, ge=4.0, le=90.0)
+    width_percent: float = Field(default=22.0, ge=4.0, le=95.0)
+    height_percent: float | None = Field(default=None, ge=4.0, le=95.0)
 
 
 # --- Studio Presets ---
@@ -203,3 +205,13 @@ class RealesrganInstallOut(BaseModel):
     installed: bool
     bin_path: str | None = None
     message: str
+
+
+class TestRenderJobOut(BaseModel):
+    job_id: str
+    preset_id: int
+    status: Literal["running", "done", "failed"]
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    error_message: str | None = None
+    result: PresetTestRenderOut | None = None

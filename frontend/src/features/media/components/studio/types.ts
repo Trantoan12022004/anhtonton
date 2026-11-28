@@ -82,8 +82,10 @@ export interface CanvasOverlayItem {
   stroke_color?: string | null;
   stroke_width: number;
   max_width_percent: number;
+  fixed_width?: boolean;
   icon_id?: number | null;
   width_percent: number;
+  height_percent?: number | null;
 }
 
 export type EnhanceMode = "none" | "hd_fast" | "ai_realesrgan";
@@ -149,4 +151,14 @@ export interface RealesrganInstallResult {
   installed: boolean;
   bin_path: string | null;
   message: string;
+}
+
+export interface TestRenderJobStatus {
+  job_id: string;
+  preset_id: number;
+  status: "running" | "done" | "failed";
+  progress_percent: number;
+  progress_message: string;
+  error_message: string | null;
+  result: PresetTestRenderResult | null;
 }

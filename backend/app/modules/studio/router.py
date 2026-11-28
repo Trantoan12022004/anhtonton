@@ -17,6 +17,7 @@ from app.modules.studio.schemas import (
     StudioPresetUpdate,
     StudioSettingsOut,
     StudioSettingsUpdate,
+    TestRenderJobOut,
 )
 
 router = APIRouter(prefix="/studio", tags=["Video Studio & Presets"])
@@ -203,3 +204,22 @@ async def post_test_render_preset(
     db: Session = Depends(get_db),
 ) -> PresetTestRenderOut:
     return await service.test_render_preset(db, preset_id, payload)
+
+
+@router.post(
+    "/presets/{preset_id}/test-render-jobs",
+    response_model=TestRenderJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_start_test_render_job(
+    preset_id: int,
+    payload: PresetTestRenderRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> TestRenderJobOut:
+    return await service.start_test_render_job(db, preset_id, payload, inline=inline)
+
+
+@router.get("/test-render-jobs/{job_id}", response_model=TestRenderJobOut)
+def get_test_render_job(job_id: str) -> TestRenderJobOut:
+    return service.get_test_render_job(job_id)

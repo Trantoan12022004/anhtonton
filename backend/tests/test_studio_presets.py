@@ -184,7 +184,8 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
             assert ren["width"] == 1080
             assert ren["stream_url"].startswith("/api/v1/media/videos/stream")
 
-            # 6. Direct render_video_with_preset with precomputed ASS subtitles burned in
+            # 6. Direct render_video_with_preset with precomputed ASS subtitles + fixed_width text + stretched icon + progress callback
+            progress_ticks: list[float] = []
             sub_out = tmp_path / "with_subs.mp4"
             sub_res = render_video_with_preset(
                 ffmpeg_path=cfg_mod.get_settings().ffmpeg_path,
@@ -194,16 +195,52 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
                 spec=RenderPresetSpec(
                     subtitle_enabled=True,
                     subtitle_config=SubtitleConfigSchema(pos_y_percent=75),
-                    overlays=[CanvasOverlayItem(id="t1", kind="text", text="Hello", x_percent=50, y_percent=20)],
+                    overlays=[
+                        CanvasOverlayItem(
+                            id="t1",
+                            kind="text",
+                            text="Hello resized box",
+                            x_percent=50,
+                            y_percent=20,
+                            max_width_percent=75,
+                            fixed_width=True,
+                        ),
+                        CanvasOverlayItem(
+                            id="i1",
+                            kind="icon",
+                            icon_id=icon_id,
+                            x_percent=75,
+                            y_percent=30,
+                            width_percent=30,
+                            height_percent=12,
+                        ),
+                    ],
+                    icon_paths_by_id={icon_id: Path(ico_data["file_path"])},
                     use_nvenc=False,
                 ),
                 precomputed_words=[
                     WordTiming("Testing", 0.1, 0.7),
                     WordTiming("subtitles", 0.7, 1.4),
                 ],
+                on_progress=lambda pct, _msg: progress_ticks.append(pct),
             )
             assert sub_res.output_path.is_file()
             assert sub_res.subtitle_segments_count == 1
+            assert progress_ticks and progress_ticks[-1] == 100.0
+
+            # 6b. Async test-render-jobs API reports 100% progress + result
+            r_job = client.post(
+                f"/api/v1/studio/presets/{preset_id}/test-render-jobs?inline=true",
+                json={"video_path": str(sample_mp4)},
+            )
+            assert r_job.status_code == 202, r_job.text
+            job_data = r_job.json()
+            assert job_data["status"] == "done"
+            assert job_data["progress_percent"] == 100.0
+            assert job_data["result"] is not None
+            r_poll = client.get(f"/api/v1/studio/test-render-jobs/{job_data['job_id']}")
+            assert r_poll.status_code == 200
+            assert r_poll.json()["progress_percent"] == 100.0
 
             # 7. Cleanup delete
             assert client.delete(f"/api/v1/studio/presets/{dup_id}").status_code == 204

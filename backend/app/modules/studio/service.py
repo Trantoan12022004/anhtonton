@@ -4,11 +4,13 @@ import json
 from pathlib import Path
 import shutil
 from urllib.parse import quote
+import uuid
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
+from app.core.database import SessionLocal
 from app.modules.media import service as media_service
 from app.modules.media.video_utils import probe_video_metadata
 from app.modules.studio.capcut_scanner import (
@@ -52,6 +54,7 @@ from app.modules.studio.schemas import (
     StudioSettingsOut,
     StudioSettingsUpdate,
     SubtitleConfigSchema,
+    TestRenderJobOut,
 )
 from app.modules.studio.subtitle_engine import WordTiming, is_faster_whisper_available
 from app.modules.studio.upscale_engine import find_realesrgan_binary, install_realesrgan_windows
@@ -816,3 +819,144 @@ async def test_render_preset(
             f"{render_res.subtitle_segments_count} dòng phụ đề)."
         ),
     )
+
+
+# --- Async Test-Render Progress Tracker ---
+
+_test_render_jobs: dict[str, TestRenderJobOut] = {}
+_test_render_tasks: set[asyncio.Task] = set()
+
+
+def get_test_render_job(job_id: str) -> TestRenderJobOut:
+    job = _test_render_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy tiến trình render.")
+    return job
+
+
+async def _run_test_render_job(
+    job_id: str,
+    preset_id: int,
+    payload: PresetTestRenderRequest,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    factory = session_factory or SessionLocal
+    cfg = get_settings()
+
+    def _on_progress(pct: float, msg: str) -> None:
+        cur = _test_render_jobs.get(job_id)
+        if cur is not None and cur.status == "running":
+            cur.progress_percent = pct
+            cur.progress_message = msg
+
+    try:
+        with factory() as db:
+            preset = get_preset_or_404(db, preset_id)
+            preset_name = preset.name
+            src_path = Path(payload.video_path.strip())
+            if not src_path.is_file():
+                raise RuntimeError(f"Không tìm thấy video mẫu tại '{src_path}'.")
+            spec = build_render_spec_from_preset(
+                db, preset, max_duration_seconds=payload.max_duration_seconds
+            )
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        out_dir = cfg.resolved_studio_outputs_dir / "test_renders"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_filename = f"{slugify_filter(src_path.stem, 32)}__{slugify_filter(preset_name, 32)}_{stamp}.mp4"
+        out_path = (out_dir / out_filename).resolve()
+
+        render_res = await asyncio.to_thread(
+            render_video_with_preset,
+            ffmpeg_path=cfg.ffmpeg_path,
+            ffprobe_path=cfg.ffprobe_path,
+            input_video=src_path,
+            output_video=out_path,
+            spec=spec,
+            on_progress=_on_progress,
+        )
+
+        meta = probe_video_metadata(render_res.output_path, cfg.ffprobe_path)
+        st_file = render_res.output_path.stat()
+        encoded_p = quote(str(render_res.output_path), safe="")
+        ver = f"{st_file.st_mtime_ns}_{st_file.st_size}"
+
+        result_out = PresetTestRenderOut(
+            preset_id=preset_id,
+            preset_name=preset_name,
+            output_path=str(render_res.output_path),
+            filename=render_res.output_path.name,
+            duration_seconds=meta.duration_seconds,
+            width=meta.width,
+            height=meta.height,
+            size_bytes=st_file.st_size,
+            thumbnail_url=f"/api/v1/media/videos/thumbnail?path={encoded_p}&v={ver}",
+            stream_url=f"/api/v1/media/videos/stream?path={encoded_p}&v={ver}",
+            subtitle_segments_count=render_res.subtitle_segments_count,
+            encoder_used=render_res.encoder_used,
+            message=(
+                f"Render thử Preset '{preset_name}' thành công ({render_res.encoder_used}, "
+                f"{render_res.subtitle_segments_count} dòng phụ đề)."
+            ),
+        )
+        _test_render_jobs[job_id] = TestRenderJobOut(
+            job_id=job_id,
+            preset_id=preset_id,
+            status="done",
+            progress_percent=100.0,
+            progress_message="Render hoàn tất!",
+            result=result_out,
+        )
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        _test_render_jobs[job_id] = TestRenderJobOut(
+            job_id=job_id,
+            preset_id=preset_id,
+            status="failed",
+            progress_percent=_test_render_jobs.get(job_id, TestRenderJobOut(job_id=job_id, preset_id=preset_id, status="failed")).progress_percent,
+            progress_message="Render thất bại.",
+            error_message=str(detail),
+            result=None,
+        )
+
+
+async def start_test_render_job(
+    db: Session,
+    preset_id: int,
+    payload: PresetTestRenderRequest,
+    *,
+    inline: bool = False,
+) -> TestRenderJobOut:
+    get_preset_or_404(db, preset_id)
+    src_path = Path(payload.video_path.strip())
+    if not src_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Không tìm thấy video mẫu tại '{src_path}'.",
+        )
+
+    # Trim old completed entries so memory stays bounded
+    if len(_test_render_jobs) > 40:
+        for old_key in list(_test_render_jobs.keys())[:-20]:
+            if _test_render_jobs[old_key].status != "running":
+                _test_render_jobs.pop(old_key, None)
+
+    job_id = uuid.uuid4().hex[:12]
+    initial = TestRenderJobOut(
+        job_id=job_id,
+        preset_id=preset_id,
+        status="running",
+        progress_percent=1.0,
+        progress_message="Đang khởi tạo tiến trình render...",
+    )
+    _test_render_jobs[job_id] = initial
+
+    if inline:
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await _run_test_render_job(job_id, preset_id, payload, session_factory=inline_factory)
+        return _test_render_jobs[job_id]
+
+    task = asyncio.create_task(_run_test_render_job(job_id, preset_id, payload))
+    _test_render_tasks.add(task)
+    task.add_done_callback(_test_render_tasks.discard)
+    return initial

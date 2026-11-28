@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 import os
@@ -176,8 +177,11 @@ def render_overlays_rgba_png(
                 with Image.open(icon_file) as src_icon:
                     ico = src_icon.convert("RGBA")
                 target_w = max(16, int(round(canvas_w * (item.width_percent / 100.0))))
-                ratio = ico.height / max(1, ico.width)
-                target_h = max(16, int(round(target_w * ratio)))
+                if item.height_percent is not None:
+                    target_h = max(16, int(round(canvas_h * (item.height_percent / 100.0))))
+                else:
+                    ratio = ico.height / max(1, ico.width)
+                    target_h = max(16, int(round(target_w * ratio)))
                 ico = ico.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 if item.opacity < 0.99:
                     alpha = ico.getchannel("A").point(lambda v: int(v * item.opacity))
@@ -192,8 +196,11 @@ def render_overlays_rgba_png(
         elif item.kind == "text" and item.text and item.text.strip():
             font_px = max(14, int(round(item.font_size * scale_factor)))
             font = _resolve_windows_font(item.font_name, item.bold, font_px)
-            max_box_w = max(80, int(round(canvas_w * (item.max_width_percent / 100.0))))
-            lines = _wrap_text_lines(draw, item.text.strip(), font, max_box_w)
+            pad_x = int(round(item.padding_x * scale_factor))
+            pad_y = int(round(item.padding_y * scale_factor))
+            max_box_outer_w = max(96, int(round(canvas_w * (item.max_width_percent / 100.0))))
+            max_inner_w = max(48, max_box_outer_w - pad_x * 2)
+            lines = _wrap_text_lines(draw, item.text.strip(), font, max_inner_w)
 
             line_heights: list[int] = []
             line_widths: list[int] = []
@@ -207,9 +214,8 @@ def render_overlays_rgba_png(
             total_text_w = max(line_widths) if line_widths else 0
             total_text_h = sum(line_heights) + line_gap * max(0, len(lines) - 1)
 
-            pad_x = int(round(item.padding_x * scale_factor))
-            pad_y = int(round(item.padding_y * scale_factor))
-            box_w = total_text_w + pad_x * 2
+            auto_box_w = total_text_w + pad_x * 2
+            box_w = max(auto_box_w, max_box_outer_w) if item.fixed_width else auto_box_w
             box_h = total_text_h + pad_y * 2
             left = int(round(cx - box_w / 2.0))
             top = int(round(cy - box_h / 2.0))
@@ -270,15 +276,31 @@ def render_video_with_preset(
     output_video: Path,
     spec: RenderPresetSpec,
     precomputed_words: list[WordTiming] | None = None,
+    on_progress: Callable[[float, str], None] | None = None,
 ) -> RenderVideoResult:
     """Execute the full local video render pipeline from a StudioPreset specification."""
     if not input_video.is_file():
         raise RuntimeError(f"Không tìm thấy video nguồn: {input_video}")
 
+    def _emit(pct: float, msg: str) -> None:
+        if on_progress:
+            on_progress(round(max(0.0, min(100.0, pct)), 1), msg)
+
+    _emit(2.0, "Đang phân tích thông số video nguồn...")
     meta = probe_video_metadata(input_video, ffprobe_path)
     src_w = meta.width or 1080
     src_h = meta.height or 1920
     src_fps = meta.fps or 30.0
+    src_duration = float(meta.duration_seconds or 0.0)
+
+    # Allocate progress budget cleanly across active stages
+    has_ai = spec.enhance_mode == "ai_realesrgan"
+    has_sub = bool(spec.subtitle_enabled)
+    ai_start, ai_span = 4.0, (42.0 if has_ai else 0.0)
+    sub_start = ai_start + ai_span
+    sub_span = 26.0 if has_sub else 0.0
+    enc_start = sub_start + sub_span
+    enc_span = max(20.0, 98.0 - enc_start)
 
     # Keep even dimensions; if hd_fast is enabled on low-res vertical source (<1080w), upscale cleanly to 1080w
     target_w = src_w - (src_w % 2)
@@ -297,13 +319,14 @@ def render_video_with_preset(
         working_video = input_video
 
         # Step 1: Optional AI Upscale via Real-ESRGAN Vulkan GPU
-        if spec.enhance_mode == "ai_realesrgan":
+        if has_ai:
             realesrgan_bin = find_realesrgan_binary(spec.realesrgan_bin_path)
             if realesrgan_bin is None:
                 raise RuntimeError(
                     "Chưa cài gói AI Upscale (realesrgan-ncnn-vulkan.exe). "
                     "Hãy bấm nút 'Cài AI Upscale (GPU)' trong tab Làm nét hoặc chọn chế độ 'HD Nhanh'."
                 )
+            _emit(ai_start, "Đang làm nét AI 2x bằng GPU Real-ESRGAN...")
             upscaled_path = tmp_dir / "upscaled_ai.mp4"
             working_video = upscale_video_realesrgan_vulkan(
                 ffmpeg_path,
@@ -312,10 +335,13 @@ def render_video_with_preset(
                 fps=src_fps,
                 realesrgan_bin=realesrgan_bin,
                 use_nvenc=spec.use_nvenc and is_nvenc_available(ffmpeg_path),
+                on_progress=lambda frac: _emit(
+                    ai_start + ai_span * frac,
+                    f"Đang làm nét AI GPU Real-ESRGAN ({int(round(frac * 100))}%)...",
+                ),
             )
             up_meta = probe_video_metadata(working_video, ffprobe_path)
             if up_meta.width and up_meta.height:
-                # Cap output to 1080x1920 if 2x exceeded 1080p so encoding & playback stay crisp and fast
                 if up_meta.height >= up_meta.width and up_meta.width > 1080:
                     target_w = 1080
                     target_h = int(round(up_meta.height * (1080.0 / up_meta.width)))
@@ -326,7 +352,8 @@ def render_video_with_preset(
 
         # Step 2: Optional Offline English Subtitles (.ass) via faster-whisper
         ass_path: Path | None = None
-        if spec.subtitle_enabled:
+        if has_sub:
+            _emit(sub_start, f"Đang nhận diện thoại tiếng Anh offline ({spec.subtitle_model})...")
             sub_cfg = spec.subtitle_config or SubtitleConfigSchema()
             cand_ass = tmp_dir / "subtitles.ass"
             subtitle_count = generate_ass_subtitles_for_video(
@@ -337,6 +364,10 @@ def render_video_with_preset(
                 speed=spec.speed,
                 play_res=(target_w, target_h),
                 precomputed_words=precomputed_words,
+                on_progress=lambda frac: _emit(
+                    sub_start + sub_span * frac,
+                    f"Đang tạo phụ đề offline ({int(round(frac * 100))}%)...",
+                ),
             )
             if subtitle_count > 0 and cand_ass.is_file():
                 ass_path = cand_ass
@@ -344,6 +375,7 @@ def render_video_with_preset(
         # Step 3: Composite Text + Icon overlays into a single RGBA PNG
         overlay_png: Path | None = None
         if spec.overlays:
+            _emit(enc_start, "Đang tổng hợp lớp Text & Icon...")
             overlay_png = render_overlays_rgba_png(
                 target_w,
                 target_h,
@@ -455,8 +487,11 @@ def render_video_with_preset(
 
         filter_complex = ";".join(graph_parts)
         duration_args = ["-t", f"{spec.max_duration_seconds:.2f}"] if spec.max_duration_seconds else []
+        expected_out_dur = (src_duration / spd) if src_duration > 0 else 0.0
+        if spec.max_duration_seconds and (expected_out_dur <= 0 or spec.max_duration_seconds < expected_out_dur):
+            expected_out_dur = spec.max_duration_seconds
 
-        def _run_encode(codec: str) -> subprocess.CompletedProcess[str]:
+        def _run_encode_with_progress(codec: str) -> tuple[int, str]:
             if codec == "h264_nvenc":
                 v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
             else:
@@ -467,6 +502,9 @@ def render_video_with_preset(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-progress",
+                "pipe:1",
+                "-nostats",
                 *inputs,
                 "-filter_complex",
                 filter_complex,
@@ -479,21 +517,47 @@ def render_video_with_preset(
                 "+faststart",
                 str(output_video),
             ]
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+            _emit(enc_start, f"Đang xuất video ({codec})...")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            last_pct = enc_start
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if line.startswith("out_time_us=") and expected_out_dur > 0.05:
+                        val_str = line.split("=", 1)[1].strip()
+                        if val_str.isdigit():
+                            cur_sec = int(val_str) / 1_000_000.0
+                            frac = min(1.0, max(0.0, cur_sec / expected_out_dur))
+                            pct = enc_start + enc_span * frac
+                            if pct - last_pct >= 1.0 or frac >= 0.99:
+                                last_pct = pct
+                                _emit(pct, f"Đang xuất video ({codec}) — {int(round(pct))}%")
+                    elif line == "progress=end":
+                        _emit(98.5, "Đang hoàn tất file MP4...")
+            _, stderr_txt = proc.communicate(timeout=120)
+            return proc.returncode, (stderr_txt or "").strip()
 
         encoder_used = "libx264"
         if spec.use_nvenc and is_nvenc_available(ffmpeg_path):
-            res = _run_encode("h264_nvenc")
-            if res.returncode == 0 and output_video.is_file() and output_video.stat().st_size > 1000:
+            rc, err_msg = _run_encode_with_progress("h264_nvenc")
+            if rc == 0 and output_video.is_file() and output_video.stat().st_size > 1000:
                 encoder_used = "h264_nvenc"
             else:
-                res = _run_encode("libx264")
+                rc, err_msg = _run_encode_with_progress("libx264")
         else:
-            res = _run_encode("libx264")
+            rc, err_msg = _run_encode_with_progress("libx264")
 
-        if res.returncode != 0 or not output_video.is_file():
-            raise RuntimeError(f"FFmpeg render video thất bại: {res.stderr.strip() or 'lỗi không xác định'}")
+        if rc != 0 or not output_video.is_file():
+            raise RuntimeError(f"FFmpeg render video thất bại: {err_msg or 'lỗi không xác định'}")
 
+    _emit(100.0, "Render hoàn tất!")
     return RenderVideoResult(
         output_path=output_video.resolve(),
         subtitle_segments_count=subtitle_count,

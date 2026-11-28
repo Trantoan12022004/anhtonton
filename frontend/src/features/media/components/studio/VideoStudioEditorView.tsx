@@ -31,8 +31,9 @@ import {
   fetchStudioIcons,
   fetchStudioPresets,
   fetchStudioSettings,
+  fetchTestRenderJobStatus,
   installRealesrganTool,
-  testRenderStudioPreset,
+  startPresetTestRenderJob,
   updateStudioPreset,
   uploadStudioIcon,
 } from "./api";
@@ -44,10 +45,56 @@ import type {
   StudioPresetItem,
   StudioPresetPayload,
   SubtitleConfig,
+  TestRenderJobStatus,
   WhisperModel,
 } from "./types";
 
 type EditorPanelTab = "filter" | "transform" | "enhance" | "subtitle" | "overlays";
+
+type CanvasDragState =
+  | { mode: "move-overlay"; id: string }
+  | { mode: "move-subtitle" }
+  | {
+      mode: "resize-text-width";
+      id: string;
+      side: "left" | "right";
+      startClientX: number;
+      startWidthPct: number;
+    }
+  | {
+      mode: "resize-text-scale";
+      id: string;
+      centerX: number;
+      centerY: number;
+      startDist: number;
+      startFontSize: number;
+      startWidthPct: number;
+      wasFixedWidth: boolean;
+    }
+  | {
+      mode: "resize-icon-corner";
+      id: string;
+      centerX: number;
+      centerY: number;
+      startDist: number;
+      startWidthPct: number;
+      startHeightPct: number | null;
+    }
+  | {
+      mode: "resize-icon-x";
+      id: string;
+      side: "left" | "right";
+      startClientX: number;
+      startWidthPct: number;
+      lockedHeightPct: number;
+    }
+  | {
+      mode: "resize-icon-y";
+      id: string;
+      side: "top" | "bottom";
+      startClientY: number;
+      startHeightPct: number;
+    };
 
 const DEFAULT_SUBTITLE_CFG: SubtitleConfig = {
   pos_y_percent: 76,
@@ -124,9 +171,10 @@ export function VideoStudioEditorView() {
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [previewVideoModal, setPreviewVideoModal] = useState<VideoFileItem | null>(null);
   const [lastTestRender, setLastTestRender] = useState<PresetTestRenderResult | null>(null);
+  const [renderJob, setRenderJob] = useState<TestRenderJobStatus | null>(null);
 
-  // Dragging state on interactive Canvas
-  const [dragTarget, setDragTarget] = useState<{ kind: "overlay"; id: string } | { kind: "subtitle" } | null>(null);
+  // Drag & resize state on interactive Canvas
+  const [dragState, setDragState] = useState<CanvasDragState | null>(null);
 
   // Icon upload state
   const [iconName, setIconName] = useState("");
@@ -266,7 +314,6 @@ export function VideoStudioEditorView() {
       if (!sampleVideoPath) {
         throw new Error("Hãy chọn 1 video mẫu từ reels_download trước khi render thử.");
       }
-      // Save latest draft first so test render reflects current canvas edits
       const saved =
         editingPresetId !== null
           ? await updateStudioPreset(editingPresetId, {
@@ -276,30 +323,65 @@ export function VideoStudioEditorView() {
           : await createStudioPreset(draft);
       setEditingPresetId(saved.id);
       void queryClient.invalidateQueries({ queryKey: ["studio-presets"] });
-      return testRenderStudioPreset(saved.id, sampleVideoPath);
+      return startPresetTestRenderJob(saved.id, sampleVideoPath);
     },
-    onSuccess: (res) => {
-      setLastTestRender(res);
-      setBanner({ tone: "ok", text: res.message });
-      setPreviewVideoModal({
-        name: res.filename,
-        stem: res.filename.replace(/\.[^.]+$/, ""),
-        extension: ".mp4",
-        path: res.output_path,
-        size_bytes: res.size_bytes,
-        duration_seconds: res.duration_seconds,
-        width: res.width,
-        height: res.height,
-        aspect_ratio: res.width && res.height ? `${res.width}:${res.height}` : "9:16",
-        fps: null,
-        codec: res.encoder_used,
-        modified_at: new Date().toISOString(),
-        thumbnail_url: res.thumbnail_url,
-        stream_url: res.stream_url,
-      });
+    onSuccess: (job) => {
+      setBanner(null);
+      setRenderJob(job);
     },
-    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+    onError: (err: Error) => {
+      setRenderJob(null);
+      setBanner({ tone: "error", text: err.message });
+    },
   });
+
+  // Poll active test-render job every 400ms for real-time percentage progress
+  useEffect(() => {
+    if (!renderJob || renderJob.status !== "running") return;
+    let active = true;
+    const timer = setInterval(() => {
+      void fetchTestRenderJobStatus(renderJob.job_id)
+        .then((next) => {
+          if (!active) return;
+          setRenderJob(next);
+          if (next.status === "done" && next.result) {
+            const res = next.result;
+            setLastTestRender(res);
+            setBanner({ tone: "ok", text: res.message });
+            setPreviewVideoModal({
+              name: res.filename,
+              stem: res.filename.replace(/\.[^.]+$/, ""),
+              extension: ".mp4",
+              path: res.output_path,
+              size_bytes: res.size_bytes,
+              duration_seconds: res.duration_seconds,
+              width: res.width,
+              height: res.height,
+              aspect_ratio: res.width && res.height ? `${res.width}:${res.height}` : "9:16",
+              fps: null,
+              codec: res.encoder_used,
+              modified_at: new Date().toISOString(),
+              thumbnail_url: res.thumbnail_url,
+              stream_url: res.stream_url,
+            });
+          } else if (next.status === "failed") {
+            setBanner({
+              tone: "error",
+              text: next.error_message || "Render thử thất bại.",
+            });
+          }
+        })
+        .catch(() => {
+          // transient poll error ignored; next tick retries
+        });
+    }, 400);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [renderJob]);
+
+  const isRendering = testRenderMutation.isPending || renderJob?.status === "running";
 
   // Preview frame URL with live LUT color applied
   const framePreviewUrl = useMemo(() => {
@@ -352,8 +434,10 @@ export function VideoStudioEditorView() {
       padding_y: 12,
       stroke_color: "#000000",
       stroke_width: 2,
-      max_width_percent: 86,
+      max_width_percent: 78,
+      fixed_width: false,
       width_percent: 40,
+      height_percent: null,
     };
     setDraft((prev) => ({ ...prev, overlays: [...prev.overlays, newItem] }));
     setSelectedOverlayId(newItem.id);
@@ -380,8 +464,10 @@ export function VideoStudioEditorView() {
       stroke_color: null,
       stroke_width: 0,
       max_width_percent: 80,
+      fixed_width: false,
       icon_id: iconId,
-      width_percent: 22,
+      width_percent: 24,
+      height_percent: null,
     };
     setDraft((prev) => ({ ...prev, overlays: [...prev.overlays, newItem] }));
     setSelectedOverlayId(newItem.id);
@@ -393,28 +479,107 @@ export function VideoStudioEditorView() {
     if (selectedOverlayId === id) setSelectedOverlayId(null);
   };
 
-  // Pointer drag handler on Canvas
-  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragTarget || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const xPct = Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100));
-    const yPct = Math.max(4, Math.min(96, ((e.clientY - rect.top) / rect.height) * 100));
+  // Window-level pointer move/up while dragging or resizing on Canvas so handles never drop
+  useEffect(() => {
+    if (!dragState) return;
 
-    if (dragTarget.kind === "subtitle") {
-      setDraft((prev) => ({
-        ...prev,
-        subtitle_config: {
-          ...prev.subtitle_config,
-          pos_y_percent: Math.round(yPct * 10) / 10,
-        },
-      }));
-    } else {
-      updateOverlay(dragTarget.id, {
-        x_percent: Math.round(xPct * 10) / 10,
-        y_percent: Math.round(yPct * 10) / 10,
-      });
-    }
-  };
+    const onMove = (e: PointerEvent) => {
+      if (!canvasRef.current) return;
+      const rect = canvasRef.current.getBoundingClientRect();
+
+      if (dragState.mode === "move-subtitle") {
+        const yPct = Math.max(5, Math.min(95, ((e.clientY - rect.top) / rect.height) * 100));
+        setDraft((prev) => ({
+          ...prev,
+          subtitle_config: {
+            ...prev.subtitle_config,
+            pos_y_percent: Math.round(yPct * 10) / 10,
+          },
+        }));
+        return;
+      }
+
+      if (dragState.mode === "move-overlay") {
+        const xPct = Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100));
+        const yPct = Math.max(4, Math.min(96, ((e.clientY - rect.top) / rect.height) * 100));
+        updateOverlay(dragState.id, {
+          x_percent: Math.round(xPct * 10) / 10,
+          y_percent: Math.round(yPct * 10) / 10,
+        });
+        return;
+      }
+
+      if (dragState.mode === "resize-text-width") {
+        const dxPx = e.clientX - dragState.startClientX;
+        const signedDx = dragState.side === "right" ? dxPx : -dxPx;
+        const deltaPct = (signedDx * 2 / rect.width) * 100;
+        const nextW = Math.max(16, Math.min(96, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
+        updateOverlay(dragState.id, { max_width_percent: nextW, fixed_width: true });
+        return;
+      }
+
+      if (dragState.mode === "resize-text-scale") {
+        const curDist = Math.max(
+          10,
+          Math.hypot(e.clientX - dragState.centerX, e.clientY - dragState.centerY),
+        );
+        const ratio = curDist / Math.max(10, dragState.startDist);
+        const nextFont = Math.max(16, Math.min(140, Math.round(dragState.startFontSize * ratio)));
+        const patch: Partial<CanvasOverlayItem> = { font_size: nextFont };
+        if (dragState.wasFixedWidth) {
+          patch.max_width_percent = Math.max(
+            16,
+            Math.min(96, Math.round(dragState.startWidthPct * ratio * 10) / 10),
+          );
+        }
+        updateOverlay(dragState.id, patch);
+        return;
+      }
+
+      if (dragState.mode === "resize-icon-corner") {
+        const curDist = Math.max(
+          10,
+          Math.hypot(e.clientX - dragState.centerX, e.clientY - dragState.centerY),
+        );
+        const ratio = curDist / Math.max(10, dragState.startDist);
+        const nextW = Math.max(5, Math.min(94, Math.round(dragState.startWidthPct * ratio * 10) / 10));
+        const nextH =
+          dragState.startHeightPct != null
+            ? Math.max(4, Math.min(94, Math.round(dragState.startHeightPct * ratio * 10) / 10))
+            : null;
+        updateOverlay(dragState.id, { width_percent: nextW, height_percent: nextH });
+        return;
+      }
+
+      if (dragState.mode === "resize-icon-x") {
+        const dxPx = e.clientX - dragState.startClientX;
+        const signedDx = dragState.side === "right" ? dxPx : -dxPx;
+        const deltaPct = (signedDx * 2 / rect.width) * 100;
+        const nextW = Math.max(5, Math.min(94, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
+        updateOverlay(dragState.id, {
+          width_percent: nextW,
+          height_percent: dragState.lockedHeightPct,
+        });
+        return;
+      }
+
+      if (dragState.mode === "resize-icon-y") {
+        const dyPx = e.clientY - dragState.startClientY;
+        const signedDy = dragState.side === "bottom" ? dyPx : -dyPx;
+        const deltaPct = (signedDy * 2 / rect.height) * 100;
+        const nextH = Math.max(4, Math.min(94, Math.round((dragState.startHeightPct + deltaPct) * 10) / 10));
+        updateOverlay(dragState.id, { height_percent: nextH });
+      }
+    };
+
+    const onUp = () => setDragState(null);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [dragState]);
 
   // Scale factor from 1080p logical render space to ~315px canvas preview width
   const previewScale = 315 / 1080;
@@ -642,25 +807,44 @@ export function VideoStudioEditorView() {
             <button
               type="button"
               onClick={() => testRenderMutation.mutate()}
-              disabled={testRenderMutation.isPending || !sampleVideoPath}
+              disabled={isRendering || !sampleVideoPath}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
               title="Lưu Preset và render thử trực tiếp trên video mẫu để kiểm tra"
             >
-              {testRenderMutation.isPending ? (
+              {isRendering ? (
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              {testRenderMutation.isPending ? "Đang render..." : "Render thử"}
+              {isRendering
+                ? `Đang render ${Math.round(renderJob?.progress_percent ?? 0)}%`
+                : "Render thử"}
             </button>
           </div>
+
+          {/* Live Render Progress Bar */}
+          {renderJob && (renderJob.status === "running" || renderJob.status === "done") && (
+            <div className="w-full rounded-xl border border-emerald-500/30 bg-emerald-500/5 px-3 py-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="truncate font-medium text-emerald-200">
+                  {renderJob.progress_message || "Đang xử lý video..."}
+                </span>
+                <span className="ml-2 font-mono font-bold text-emerald-300">
+                  {Math.round(renderJob.progress_percent)}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
+                  style={{ width: `${Math.max(2, Math.min(100, renderJob.progress_percent))}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* 9:16 Interactive Canvas Stage */}
           <div
             ref={canvasRef}
-            onPointerMove={handleCanvasPointerMove}
-            onPointerUp={() => setDragTarget(null)}
-            onPointerLeave={() => setDragTarget(null)}
             onClick={() => setSelectedOverlayId(null)}
             className="relative aspect-[9/16] w-[315px] select-none overflow-hidden rounded-2xl border-2 border-zinc-700 bg-black shadow-2xl"
           >
@@ -686,10 +870,114 @@ export function VideoStudioEditorView() {
               className="pointer-events-none relative h-full w-full object-contain transition-transform duration-75"
             />
 
-            {/* Draggable Text & Icon Overlays */}
+            {/* Draggable & Resizable Text & Icon Overlays */}
             {draft.overlays.map((ov) => {
               const selected = selectedOverlayId === ov.id;
               const ico = ov.kind === "icon" && ov.icon_id ? iconById.get(ov.icon_id) : null;
+
+              const startTextWidthResize = (
+                e: React.PointerEvent<HTMLDivElement>,
+                side: "left" | "right",
+              ) => {
+                e.stopPropagation();
+                if (!canvasRef.current) return;
+                const canvasRect = canvasRef.current.getBoundingClientRect();
+                const elRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                const currentW = ov.fixed_width
+                  ? ov.max_width_percent
+                  : elRect
+                    ? Math.min(96, Math.max(16, (elRect.width / canvasRect.width) * 100))
+                    : ov.max_width_percent;
+                setDragState({
+                  mode: "resize-text-width",
+                  id: ov.id,
+                  side,
+                  startClientX: e.clientX,
+                  startWidthPct: currentW,
+                });
+              };
+
+              const startTextCornerScale = (e: React.PointerEvent<HTMLDivElement>) => {
+                e.stopPropagation();
+                const parentRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                if (!parentRect) return;
+                const centerX = parentRect.left + parentRect.width / 2;
+                const centerY = parentRect.top + parentRect.height / 2;
+                const startDist = Math.max(10, Math.hypot(e.clientX - centerX, e.clientY - centerY));
+                setDragState({
+                  mode: "resize-text-scale",
+                  id: ov.id,
+                  centerX,
+                  centerY,
+                  startDist,
+                  startFontSize: ov.font_size,
+                  startWidthPct: ov.max_width_percent,
+                  wasFixedWidth: Boolean(ov.fixed_width),
+                });
+              };
+
+              const startIconCornerResize = (e: React.PointerEvent<HTMLDivElement>) => {
+                e.stopPropagation();
+                const parentRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                if (!parentRect) return;
+                const centerX = parentRect.left + parentRect.width / 2;
+                const centerY = parentRect.top + parentRect.height / 2;
+                const startDist = Math.max(10, Math.hypot(e.clientX - centerX, e.clientY - centerY));
+                setDragState({
+                  mode: "resize-icon-corner",
+                  id: ov.id,
+                  centerX,
+                  centerY,
+                  startDist,
+                  startWidthPct: ov.width_percent,
+                  startHeightPct: ov.height_percent ?? null,
+                });
+              };
+
+              const startIconSideX = (
+                e: React.PointerEvent<HTMLDivElement>,
+                side: "left" | "right",
+              ) => {
+                e.stopPropagation();
+                if (!canvasRef.current) return;
+                const canvasRect = canvasRef.current.getBoundingClientRect();
+                const elRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                const lockedH =
+                  ov.height_percent ??
+                  (elRect
+                    ? Math.max(4, Math.min(94, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
+                    : Math.round(ov.width_percent * (9 / 16) * 10) / 10);
+                setDragState({
+                  mode: "resize-icon-x",
+                  id: ov.id,
+                  side,
+                  startClientX: e.clientX,
+                  startWidthPct: ov.width_percent,
+                  lockedHeightPct: lockedH,
+                });
+              };
+
+              const startIconSideY = (
+                e: React.PointerEvent<HTMLDivElement>,
+                side: "top" | "bottom",
+              ) => {
+                e.stopPropagation();
+                if (!canvasRef.current) return;
+                const canvasRect = canvasRef.current.getBoundingClientRect();
+                const elRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                const startH =
+                  ov.height_percent ??
+                  (elRect
+                    ? Math.max(4, Math.min(94, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
+                    : Math.round(ov.width_percent * (9 / 16) * 10) / 10);
+                setDragState({
+                  mode: "resize-icon-y",
+                  id: ov.id,
+                  side,
+                  startClientY: e.clientY,
+                  startHeightPct: startH,
+                });
+              };
 
               return (
                 <div
@@ -698,7 +986,7 @@ export function VideoStudioEditorView() {
                     e.stopPropagation();
                     setSelectedOverlayId(ov.id);
                     setActiveTab("overlays");
-                    setDragTarget({ kind: "overlay", id: ov.id });
+                    setDragState({ mode: "move-overlay", id: ov.id });
                   }}
                   onClick={(e) => e.stopPropagation()}
                   style={{
@@ -707,8 +995,17 @@ export function VideoStudioEditorView() {
                     transform: "translate(-50%, -50%)",
                     opacity: ov.opacity,
                     zIndex: 10 + ov.z_index,
+                    width:
+                      ov.kind === "icon"
+                        ? `${ov.width_percent}%`
+                        : ov.fixed_width
+                          ? `${ov.max_width_percent}%`
+                          : undefined,
+                    height:
+                      ov.kind === "icon" && ov.height_percent != null
+                        ? `${ov.height_percent}%`
+                        : undefined,
                     maxWidth: ov.kind === "text" ? `${ov.max_width_percent}%` : undefined,
-                    width: ov.kind === "icon" ? `${ov.width_percent}%` : undefined,
                   }}
                   className={`absolute cursor-move ${
                     selected
@@ -736,7 +1033,7 @@ export function VideoStudioEditorView() {
                             : undefined,
                         lineHeight: 1.2,
                       }}
-                      className="whitespace-pre-wrap break-words text-center"
+                      className="w-full whitespace-pre-wrap break-words text-center"
                     >
                       {ov.text || "Text"}
                     </div>
@@ -745,12 +1042,97 @@ export function VideoStudioEditorView() {
                       src={`${backendUrl}${ico.image_url}`}
                       alt={ico.name}
                       draggable={false}
-                      className="h-auto w-full object-contain"
+                      className={`h-full w-full ${ov.height_percent != null ? "object-fill" : "object-contain"}`}
                     />
                   ) : (
                     <div className="rounded bg-rose-600/80 px-2 py-1 text-[10px] text-white">
                       Icon #{ov.icon_id}
                     </div>
+                  )}
+
+                  {/* Interactive Resize Handles when selected */}
+                  {selected && ov.kind === "text" && (
+                    <>
+                      {/* 4 Corner Handles -> Scale Font Size */}
+                      <div
+                        onPointerDown={startTextCornerScale}
+                        title="Kéo góc để phóng to / thu nhỏ chữ"
+                        className="absolute -left-1.5 -top-1.5 h-3 w-3 cursor-nwse-resize rounded-full border-2 border-indigo-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startTextCornerScale}
+                        title="Kéo góc để phóng to / thu nhỏ chữ"
+                        className="absolute -right-1.5 -top-1.5 h-3 w-3 cursor-nesw-resize rounded-full border-2 border-indigo-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startTextCornerScale}
+                        title="Kéo góc để phóng to / thu nhỏ chữ"
+                        className="absolute -bottom-1.5 -left-1.5 h-3 w-3 cursor-nesw-resize rounded-full border-2 border-indigo-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startTextCornerScale}
+                        title="Kéo góc để phóng to / thu nhỏ chữ"
+                        className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-full border-2 border-indigo-500 bg-white shadow"
+                      />
+                      {/* Left / Right Side Handles -> Stretch / Shrink Box Width */}
+                      <div
+                        onPointerDown={(e) => startTextWidthResize(e, "left")}
+                        title="Kéo cạnh trái để chỉnh dài / ngắn hộp chữ"
+                        className="absolute -left-1.5 top-1/2 h-5 w-2 -translate-y-1/2 cursor-ew-resize rounded-full border border-indigo-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={(e) => startTextWidthResize(e, "right")}
+                        title="Kéo cạnh phải để chỉnh dài / ngắn hộp chữ"
+                        className="absolute -right-1.5 top-1/2 h-5 w-2 -translate-y-1/2 cursor-ew-resize rounded-full border border-indigo-500 bg-white shadow"
+                      />
+                    </>
+                  )}
+
+                  {selected && ov.kind === "icon" && (
+                    <>
+                      {/* 4 Corner Handles -> Proportional Scale */}
+                      <div
+                        onPointerDown={startIconCornerResize}
+                        title="Kéo góc để phóng to / thu nhỏ đều"
+                        className="absolute -left-1.5 -top-1.5 h-3 w-3 cursor-nwse-resize rounded-full border-2 border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startIconCornerResize}
+                        title="Kéo góc để phóng to / thu nhỏ đều"
+                        className="absolute -right-1.5 -top-1.5 h-3 w-3 cursor-nesw-resize rounded-full border-2 border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startIconCornerResize}
+                        title="Kéo góc để phóng to / thu nhỏ đều"
+                        className="absolute -bottom-1.5 -left-1.5 h-3 w-3 cursor-nesw-resize rounded-full border-2 border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={startIconCornerResize}
+                        title="Kéo góc để phóng to / thu nhỏ đều"
+                        className="absolute -bottom-1.5 -right-1.5 h-3 w-3 cursor-nwse-resize rounded-full border-2 border-amber-500 bg-white shadow"
+                      />
+                      {/* 4 Edge Handles -> Stretch Width / Height independently */}
+                      <div
+                        onPointerDown={(e) => startIconSideX(e, "left")}
+                        title="Kéo cạnh trái để chỉnh độ rộng icon"
+                        className="absolute -left-1.5 top-1/2 h-5 w-2 -translate-y-1/2 cursor-ew-resize rounded-full border border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={(e) => startIconSideX(e, "right")}
+                        title="Kéo cạnh phải để chỉnh độ rộng icon"
+                        className="absolute -right-1.5 top-1/2 h-5 w-2 -translate-y-1/2 cursor-ew-resize rounded-full border border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={(e) => startIconSideY(e, "top")}
+                        title="Kéo cạnh trên để chỉnh chiều cao icon"
+                        className="absolute -top-1.5 left-1/2 h-2 w-5 -translate-x-1/2 cursor-ns-resize rounded-full border border-amber-500 bg-white shadow"
+                      />
+                      <div
+                        onPointerDown={(e) => startIconSideY(e, "bottom")}
+                        title="Kéo cạnh dưới để chỉnh chiều cao icon"
+                        className="absolute -bottom-1.5 left-1/2 h-2 w-5 -translate-x-1/2 cursor-ns-resize rounded-full border border-amber-500 bg-white shadow"
+                      />
+                    </>
                   )}
                 </div>
               );
@@ -762,7 +1144,7 @@ export function VideoStudioEditorView() {
                 onPointerDown={(e) => {
                   e.stopPropagation();
                   setActiveTab("subtitle");
-                  setDragTarget({ kind: "subtitle" });
+                  setDragState({ mode: "move-subtitle" });
                 }}
                 onClick={(e) => e.stopPropagation()}
                 style={{
@@ -824,7 +1206,7 @@ export function VideoStudioEditorView() {
           </div>
 
           <p className="text-[11px] text-zinc-500">
-            Kéo thả trực tiếp <strong>Text</strong>, <strong>Icon</strong> và khung <strong>Phụ đề</strong> trên Canvas để căn vị trí.
+            Nhấn vào <strong>Text</strong> hoặc <strong>Icon</strong> trên Canvas rồi kéo <strong>4 góc</strong> để chỉnh to/nhỏ, kéo <strong>cạnh bên</strong> để chỉnh dài/ngắn.
           </p>
         </div>
 
@@ -1370,13 +1752,13 @@ export function VideoStudioEditorView() {
 
                         <div className="space-y-1">
                           <div className="flex justify-between text-[11px]">
-                            <span className="text-zinc-400">Cỡ chữ</span>
+                            <span className="text-zinc-400">Cỡ chữ (kéo 4 góc trên Canvas)</span>
                             <span className="font-mono text-white">{selectedOverlay.font_size}px</span>
                           </div>
                           <input
                             type="range"
-                            min={18}
-                            max={120}
+                            min={16}
+                            max={140}
                             step={2}
                             value={selectedOverlay.font_size}
                             onChange={(e) =>
@@ -1386,6 +1768,39 @@ export function VideoStudioEditorView() {
                             }
                             className="w-full accent-indigo-500"
                           />
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-400">Độ dài hộp chữ (kéo cạnh trái/phải)</span>
+                            <span className="font-mono text-white">
+                              {Math.round(selectedOverlay.max_width_percent)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={16}
+                            max={96}
+                            step={1}
+                            value={selectedOverlay.max_width_percent}
+                            onChange={(e) =>
+                              updateOverlay(selectedOverlay.id, {
+                                max_width_percent: Number(e.target.value),
+                                fixed_width: true,
+                              })
+                            }
+                            className="w-full accent-indigo-500"
+                          />
+                          <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-zinc-400">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedOverlay.fixed_width)}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, { fixed_width: e.target.checked })
+                              }
+                            />
+                            <span>Cố định độ dài nền hộp chữ theo khung kéo</span>
+                          </label>
                         </div>
 
                         <div className="grid grid-cols-3 gap-2">
@@ -1430,26 +1845,63 @@ export function VideoStudioEditorView() {
                         </div>
                       </>
                     ) : (
-                      <div className="space-y-1.5">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-zinc-400">Kích thước Icon (% rộng khung)</span>
-                          <span className="font-mono text-white">
-                            {selectedOverlay.width_percent}%
-                          </span>
+                      <div className="space-y-2.5">
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px]">
+                            <span className="text-zinc-400">Chiều rộng Icon (% khung)</span>
+                            <span className="font-mono text-white">
+                              {Math.round(selectedOverlay.width_percent)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={5}
+                            max={94}
+                            step={1}
+                            value={selectedOverlay.width_percent}
+                            onChange={(e) =>
+                              updateOverlay(selectedOverlay.id, {
+                                width_percent: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-amber-500"
+                          />
                         </div>
-                        <input
-                          type="range"
-                          min={6}
-                          max={75}
-                          step={1}
-                          value={selectedOverlay.width_percent}
-                          onChange={(e) =>
-                            updateOverlay(selectedOverlay.id, {
-                              width_percent: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-indigo-500"
-                        />
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-400">Chiều cao Icon (% khung)</span>
+                            <span className="font-mono text-white">
+                              {selectedOverlay.height_percent != null
+                                ? `${Math.round(selectedOverlay.height_percent)}%`
+                                : "Tự động (tỷ lệ gốc)"}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={4}
+                            max={94}
+                            step={1}
+                            value={selectedOverlay.height_percent ?? Math.round(selectedOverlay.width_percent * 0.6)}
+                            onChange={(e) =>
+                              updateOverlay(selectedOverlay.id, {
+                                height_percent: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-amber-500"
+                          />
+                          {selectedOverlay.height_percent != null && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOverlay(selectedOverlay.id, { height_percent: null })
+                              }
+                              className="text-[10px] text-amber-400 hover:underline"
+                            >
+                              Khôi phục đúng tỷ lệ ảnh gốc
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>

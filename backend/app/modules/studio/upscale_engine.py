@@ -1,8 +1,10 @@
+from collections.abc import Callable
 import io
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 import httpx
 
@@ -87,6 +89,7 @@ def upscale_video_realesrgan_vulkan(
     model_name: str = "realesr-animevideov3",
     scale: int = 2,
     use_nvenc: bool = True,
+    on_progress: Callable[[float], None] | None = None,
 ) -> Path:
     """Upscale video frames 2x locally on Vulkan GPU (e.g. GTX 1650) and remux with original audio."""
     if not realesrgan_bin.is_file():
@@ -103,7 +106,7 @@ def upscale_video_realesrgan_vulkan(
         in_frames.mkdir()
         out_frames.mkdir()
 
-        # 1. Extract frames as fast JPEG/PNG (PNG lossless avoids double-compression)
+        # 1. Extract frames
         ext_cmd = [
             ffmpeg_path,
             "-y",
@@ -120,7 +123,11 @@ def upscale_video_realesrgan_vulkan(
         if r1.returncode != 0:
             raise RuntimeError(f"Lỗi tách frame để AI Upscale: {r1.stderr.strip()}")
 
-        # 2. Run Real-ESRGAN-ncnn-vulkan on GPU
+        total_frames = max(1, sum(1 for _ in in_frames.glob("frame_*.jpg")))
+        if on_progress:
+            on_progress(0.1)
+
+        # 2. Run Real-ESRGAN-ncnn-vulkan on GPU with live frame progress polling
         esr_cmd = [
             str(realesrgan_bin),
             "-i",
@@ -134,15 +141,24 @@ def upscale_video_realesrgan_vulkan(
             "-f",
             "jpg",
         ]
-        r2 = subprocess.run(
+        proc = subprocess.Popen(
             esr_cmd,
             cwd=str(realesrgan_bin.parent),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=1800,
         )
-        if r2.returncode != 0:
-            raise RuntimeError(f"Real-ESRGAN Vulkan lỗi: {r2.stderr.strip() or r2.stdout.strip()}")
+        while proc.poll() is None:
+            if on_progress:
+                done_frames = sum(1 for _ in out_frames.glob("frame_*.jpg"))
+                frac = 0.1 + 0.8 * min(1.0, done_frames / float(total_frames))
+                on_progress(frac)
+            time.sleep(0.4)
+        stdout_txt, stderr_txt = proc.communicate(timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Real-ESRGAN Vulkan lỗi: {stderr_txt.strip() or stdout_txt.strip()}")
+        if on_progress:
+            on_progress(0.92)
 
         # 3. Re-assemble upscaled frames + original audio
         fps_str = f"{max(1.0, fps):.4f}"
