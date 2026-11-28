@@ -24,4 +24,6 @@ contextBridge.exposeInMainWorld("desktopApi", {
     ipcRenderer.invoke("browser:open-in-app", url, options),
   openExternal: (url: string): Promise<boolean> =>
     ipcRenderer.invoke("browser:open-in-app", url),
+  revealInExplorer: (localPath: string): Promise<boolean> =>
+    ipcRenderer.invoke("fs:reveal-in-explorer", localPath),
 });

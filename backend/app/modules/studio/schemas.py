@@ -1,0 +1,395 @@
+from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, Field
+
+
+FilterSourceLiteral = Literal["capcut_cache", "custom", "builtin"]
+BackgroundModeLiteral = Literal["blur", "black"]
+EnhanceModeLiteral = Literal["none", "hd_fast", "ai_realesrgan"]
+WhisperModelLiteral = Literal["base.en", "small.en"]
+
+
+class StudioSettingsOut(BaseModel):
+    capcut_cache_dir: str
+    capcut_cache_exists: bool
+    realesrgan_bin_path: str | None = None
+    realesrgan_available: bool = False
+    whisper_available: bool = False
+    rembg_available: bool = False
+    nvenc_available: bool = False
+    whisper_model_default: str = "small.en"
+    use_nvenc: bool = True
+    updated_at: datetime
+
+
+class StudioSettingsUpdate(BaseModel):
+    capcut_cache_dir: str | None = None
+    realesrgan_bin_path: str | None = None
+    whisper_model_default: WhisperModelLiteral | None = None
+    use_nvenc: bool | None = None
+
+
+class ColorFilterOut(BaseModel):
+    id: int
+    name: str
+    slug: str
+    source_type: str
+    capcut_effect_id: str | None = None
+    category: str | None = None
+    is_vip_tag: bool = False
+    lut_cube_path: str
+    lut_size: int
+    cover_url: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CapcutScanResultOut(BaseModel):
+    capcut_cache_dir: str
+    scanned_effect_dirs: int
+    matched_capcut_filters: int
+    imported_new: int
+    updated_existing: int
+    skipped_non_lut: int
+    message: str
+    filters: list[ColorFilterOut] = Field(default_factory=list)
+
+
+class FilterPreviewRequest(BaseModel):
+    video_path: str | None = None
+    intensity: float = Field(default=100.0, ge=0.0, le=100.0)
+
+
+# --- Icon Library ---
+
+
+class IconAssetOut(BaseModel):
+    id: int
+    name: str
+    file_path: str
+    width: int
+    height: int
+    has_removed_bg: bool
+    image_url: str
+    created_at: datetime
+
+
+class OutroAssetOut(BaseModel):
+    id: int
+    name: str
+    file_path: str
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str
+    stream_url: str
+    created_at: datetime
+
+
+# --- Subtitle & Canvas Overlays ---
+
+
+class SubtitleConfigSchema(BaseModel):
+    pos_y_percent: float = Field(default=76.0, ge=5.0, le=95.0)
+    font_size: int = Field(default=54, ge=18, le=140)
+    font_name: str = Field(default="Arial", max_length=80)
+    text_color: str = Field(default="#FFFFFF", max_length=16)
+    highlight_color: str = Field(default="#FACC15", max_length=16)
+    outline_color: str = Field(default="#000000", max_length=16)
+    outline_width: int = Field(default=3, ge=0, le=10)
+    bg_color: str = Field(default="#000000", max_length=16)
+    bg_opacity: float = Field(default=0.45, ge=0.0, le=1.0)
+    highlight_active_word: bool = True
+    max_words_per_line: int = Field(default=4, ge=2, le=10)
+
+
+class CanvasOverlayItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    kind: Literal["text", "icon"]
+    x_percent: float = Field(default=50.0, ge=0.0, le=100.0)
+    y_percent: float = Field(default=20.0, ge=0.0, le=100.0)
+    opacity: float = Field(default=1.0, ge=0.05, le=1.0)
+    z_index: int = Field(default=1)
+
+    # Text overlay properties
+    text: str | None = None
+    font_size: int = Field(default=48, ge=14, le=180)
+    font_name: str = Field(default="Arial", max_length=80)
+    bold: bool = True
+    text_color: str = Field(default="#FFFFFF", max_length=16)
+    bg_color: str | None = Field(default="#000000", max_length=16)
+    bg_opacity: float = Field(default=0.65, ge=0.0, le=1.0)
+    border_radius: int = Field(default=14, ge=0, le=60)
+    padding_x: int = Field(default=24, ge=0, le=80)
+    padding_y: int = Field(default=12, ge=0, le=60)
+    stroke_color: str | None = Field(default="#000000", max_length=16)
+    stroke_width: int = Field(default=2, ge=0, le=10)
+    max_width_percent: float = Field(default=86.0, ge=15.0, le=98.0)
+    fixed_width: bool = False
+
+    # Icon overlay properties
+    icon_id: int | None = None
+    width_percent: float = Field(default=22.0, ge=4.0, le=95.0)
+    height_percent: float | None = Field(default=None, ge=4.0, le=95.0)
+
+
+# --- Studio Presets ---
+
+
+class StudioPresetCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    description: str | None = None
+    filter_id: int | None = None
+    filter_intensity: float = Field(default=100.0, ge=0.0, le=100.0)
+    outro_id: int | None = None
+    zoom_percent: float = Field(default=100.0, ge=100.0, le=250.0)
+    offset_y_percent: float = Field(default=0.0, ge=-50.0, le=50.0)
+    background_mode: BackgroundModeLiteral = "blur"
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    enhance_mode: EnhanceModeLiteral = "none"
+    enhance_strength: float = Field(default=55.0, ge=0.0, le=100.0)
+    subtitle_enabled: bool = False
+    subtitle_model: WhisperModelLiteral = "small.en"
+    subtitle_config: SubtitleConfigSchema = Field(default_factory=SubtitleConfigSchema)
+    overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+
+
+class StudioPresetUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = None
+    filter_id: int | None = None
+    clear_filter: bool = False
+    filter_intensity: float | None = Field(default=None, ge=0.0, le=100.0)
+    outro_id: int | None = None
+    clear_outro: bool = False
+    zoom_percent: float | None = Field(default=None, ge=100.0, le=250.0)
+    offset_y_percent: float | None = Field(default=None, ge=-50.0, le=50.0)
+    background_mode: BackgroundModeLiteral | None = None
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    enhance_mode: EnhanceModeLiteral | None = None
+    enhance_strength: float | None = Field(default=None, ge=0.0, le=100.0)
+    subtitle_enabled: bool | None = None
+    subtitle_model: WhisperModelLiteral | None = None
+    subtitle_config: SubtitleConfigSchema | None = None
+    overlays: list[CanvasOverlayItem] | None = None
+
+
+class StudioPresetOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    filter_id: int | None = None
+    filter_name: str | None = None
+    filter_intensity: float
+    outro_id: int | None = None
+    outro_name: str | None = None
+    zoom_percent: float
+    offset_y_percent: float
+    background_mode: str
+    speed: float
+    enhance_mode: str
+    enhance_strength: float
+    subtitle_enabled: bool
+    subtitle_model: str
+    subtitle_config: SubtitleConfigSchema
+    overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+    preview_video_path: str | None = None
+    preview_thumbnail_url: str | None = None
+    preview_stream_url: str | None = None
+    preview_duration_seconds: float | None = None
+    preview_size_bytes: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class PresetTestRenderRequest(BaseModel):
+    video_path: str = Field(..., min_length=1)
+    max_duration_seconds: float | None = Field(default=None, ge=1.0, le=600.0)
+
+
+class PresetTestRenderOut(BaseModel):
+    preset_id: int
+    preset_name: str
+    output_path: str
+    filename: str
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str
+    stream_url: str
+    subtitle_segments_count: int = 0
+    encoder_used: str = "libx264"
+    message: str
+
+
+class RealesrganInstallOut(BaseModel):
+    installed: bool
+    bin_path: str | None = None
+    message: str
+
+
+class TestRenderJobOut(BaseModel):
+    job_id: str
+    preset_id: int
+    status: Literal["running", "done", "failed"]
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    error_message: str | None = None
+    result: PresetTestRenderOut | None = None
+
+
+# --- Option 1: Batch Preset Production Jobs ---
+
+
+class BatchRenderCreateRequest(BaseModel):
+    video_paths: list[str] = Field(..., min_length=1)
+    preset_ids: list[int] = Field(..., min_length=1)
+    max_concurrency: int = Field(default=2, ge=1, le=2)
+
+
+class BatchRenderItemOut(BaseModel):
+    id: int
+    job_id: int
+    source_video_path: str
+    source_video_name: str
+    preset_id: int | None = None
+    preset_name: str
+    status: Literal["pending", "running", "completed", "failed"]
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    output_video_path: str | None = None
+    output_filename: str | None = None
+    content_item_id: int | None = None
+    encoder_used: str | None = None
+    error_message: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class BatchRenderJobOut(BaseModel):
+    id: int
+    batch_slug: str
+    status: Literal["queued", "running", "completed", "partial", "failed"]
+    total_items: int
+    completed_items: int
+    failed_items: int
+    overall_progress_percent: float = 0.0
+    output_dir: str
+    max_concurrency: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[BatchRenderItemOut] = Field(default_factory=list)
+
+
+# --- Option 2: Full Automation Pipeline (Reels -> Story -> Presets -> Content) ---
+
+
+AutoItemStatusLiteral = Literal[
+    "pending",
+    "downloading",
+    "download_failed",
+    "waiting_story_url",
+    "scraping_story",
+    "waiting_chapter_url",
+    "rendering",
+    "completed",
+    "failed",
+]
+
+AutoJobStatusLiteral = Literal[
+    "queued",
+    "running",
+    "waiting_input",
+    "completed",
+    "partial",
+    "failed",
+]
+
+
+class AutoPipelineCreateRequest(BaseModel):
+    reels_urls: list[str] = Field(..., min_length=1)
+    preset_ids: list[int] = Field(..., min_length=1)
+    pause_before_scrape: bool = False
+
+
+class AutoPipelineResumeRequest(BaseModel):
+    story_url: str | None = None
+    first_chapter_url: str | None = None
+    total_chapters: int | None = Field(default=None, ge=0)
+    story_title: str | None = None
+    skip_scrape: bool = False
+
+
+class AutoRenderedOutputOut(BaseModel):
+    preset_id: int | None = None
+    preset_name: str
+    status: Literal["completed", "failed"] = "completed"
+    output_video_path: str | None = None
+    output_filename: str | None = None
+    content_item_id: int | None = None
+    encoder_used: str | None = None
+    error_message: str | None = None
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+
+
+class AutoPipelineItemOut(BaseModel):
+    id: int
+    job_id: int
+    index_number: int
+    reels_url: str
+    status: AutoItemStatusLiteral
+    progress_percent: float = 0.0
+    progress_message: str = ""
+    error_message: str | None = None
+
+    downloaded_video_path: str | None = None
+    downloaded_filename: str | None = None
+    downloaded_thumbnail_url: str | None = None
+    downloaded_stream_url: str | None = None
+    reels_title: str | None = None
+    reels_caption: str | None = None
+
+    extracted_story_url: str | None = None
+    story_url: str | None = None
+
+    scraped_story_id: int | None = None
+    story_title: str | None = None
+    first_chapter_url: str | None = None
+    total_chapters: int | None = None
+    cover_image_url: str | None = None
+
+    final_caption: str | None = None
+    rendered_outputs: list[AutoRenderedOutputOut] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class AutoPipelineJobOut(BaseModel):
+    id: int
+    batch_slug: str
+    status: AutoJobStatusLiteral
+    preset_ids: list[int] = Field(default_factory=list)
+    preset_names: list[str] = Field(default_factory=list)
+    pause_before_scrape: bool = False
+    total_items: int
+    completed_items: int
+    waiting_items: int
+    failed_items: int
+    overall_progress_percent: float = 0.0
+    output_dir: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[AutoPipelineItemOut] = Field(default_factory=list)

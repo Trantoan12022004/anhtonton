@@ -40,8 +40,8 @@ REGISTERED_MODULES: list[ModuleSummary] = [
     ModuleSummary(
         id="media",
         name="Media Studio",
-        status="planned",
-        description="Quản lý kho nội dung & xử lý video hàng loạt bằng FFmpeg.",
+        status="active",
+        description="Thư viện Video dùng chung (frame đầu + hover zoom + xem preview), quản lý thư mục & xử lý FFmpeg.",
     ),
 ]
 

@@ -1,0 +1,446 @@
+import asyncio
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+import uuid
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.modules.content import service as content_service
+from app.modules.content.schemas import ContentItemCreate
+from app.modules.media.video_utils import probe_video_metadata
+from app.modules.studio import service as studio_service
+from app.modules.studio.lut_utils import slugify_filter
+from app.modules.studio.models import StudioBatchItem, StudioBatchJob, StudioPreset
+from app.modules.studio.render_engine import render_video_with_preset
+from app.modules.studio.schemas import (
+    BatchRenderCreateRequest,
+    BatchRenderItemOut,
+    BatchRenderJobOut,
+)
+from app.modules.studio.subtitle_engine import WordTiming, transcribe_video_to_words
+
+_batch_tasks: set[asyncio.Task] = set()
+# Live volatile progress for active items: item_id -> (progress_percent, progress_message)
+_live_item_progress: dict[int, tuple[float, str]] = {}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _serialize_batch_item(row: StudioBatchItem) -> BatchRenderItemOut:
+    progress_pct = row.progress_percent
+    progress_msg = row.progress_message or ""
+    if row.status == "running" and row.id in _live_item_progress:
+        progress_pct, progress_msg = _live_item_progress[row.id]
+    elif row.status == "completed":
+        progress_pct = 100.0
+
+    output_filename: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes = 0
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+
+    if row.output_video_path:
+        p = Path(row.output_video_path)
+        output_filename = p.name
+        if p.is_file():
+            try:
+                st = p.stat()
+                size_bytes = st.st_size
+                meta = probe_video_metadata(p, get_settings().ffprobe_path)
+                duration_seconds = meta.duration_seconds
+                width = meta.width
+                height = meta.height
+                encoded = quote(str(p.resolve()), safe="")
+                ver = f"{st.st_mtime_ns}_{st.st_size}"
+                thumbnail_url = f"/api/v1/media/videos/thumbnail?path={encoded}&v={ver}"
+                stream_url = f"/api/v1/media/videos/stream?path={encoded}&v={ver}"
+            except OSError:
+                pass
+
+    return BatchRenderItemOut(
+        id=row.id,
+        job_id=row.job_id,
+        source_video_path=row.source_video_path,
+        source_video_name=row.source_video_name,
+        preset_id=row.preset_id,
+        preset_name=row.preset_name,
+        status=row.status,  # type: ignore[arg-type]
+        progress_percent=round(max(0.0, min(100.0, float(progress_pct))), 1),
+        progress_message=progress_msg,
+        output_video_path=row.output_video_path,
+        output_filename=output_filename,
+        content_item_id=row.content_item_id,
+        encoder_used=row.encoder_used,
+        error_message=row.error_message,
+        duration_seconds=duration_seconds,
+        width=width,
+        height=height,
+        size_bytes=size_bytes,
+        thumbnail_url=thumbnail_url,
+        stream_url=stream_url,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _serialize_batch_job(db: Session, job: StudioBatchJob) -> BatchRenderJobOut:
+    items = (
+        db.execute(
+            select(StudioBatchItem)
+            .where(StudioBatchItem.job_id == job.id)
+            .order_by(StudioBatchItem.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    serialized_items = [_serialize_batch_item(it) for it in items]
+    if serialized_items:
+        total_pct = sum(
+            100.0 if it.status in ("completed", "failed") else it.progress_percent
+            for it in serialized_items
+        )
+        overall = round(total_pct / len(serialized_items), 1)
+    else:
+        overall = 100.0 if job.status in ("completed", "partial", "failed") else 0.0
+
+    return BatchRenderJobOut(
+        id=job.id,
+        batch_slug=job.batch_slug,
+        status=job.status,  # type: ignore[arg-type]
+        total_items=job.total_items,
+        completed_items=job.completed_items,
+        failed_items=job.failed_items,
+        overall_progress_percent=overall,
+        output_dir=job.output_dir,
+        max_concurrency=job.max_concurrency,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+        items=serialized_items,
+    )
+
+
+def list_batch_jobs(db: Session, *, limit: int = 20) -> list[BatchRenderJobOut]:
+    jobs = (
+        db.execute(
+            select(StudioBatchJob)
+            .order_by(desc(StudioBatchJob.created_at), desc(StudioBatchJob.id))
+            .limit(max(1, min(limit, 100)))
+        )
+        .scalars()
+        .all()
+    )
+    return [_serialize_batch_job(db, j) for j in jobs]
+
+
+def get_batch_job(db: Session, job_id: int) -> BatchRenderJobOut:
+    job = db.get(StudioBatchJob, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình render hàng loạt.",
+        )
+    return _serialize_batch_job(db, job)
+
+
+def delete_batch_job(db: Session, job_id: int) -> None:
+    job = db.get(StudioBatchJob, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình render hàng loạt.",
+        )
+    if job.status in ("queued", "running"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể xóa lịch sử của tiến trình đang chạy.",
+        )
+    db.delete(job)
+    db.commit()
+
+
+def _unique_output_file_path(out_dir: Path, video_stem: str, preset_slug: str, reserved: set[str]) -> Path:
+    safe_stem = slugify_filter(video_stem, 48) or "video"
+    base_name = f"{safe_stem}__{preset_slug}"
+    cand = (out_dir / f"{base_name}.mp4").resolve()
+    idx = 2
+    while str(cand).lower() in reserved or cand.exists():
+        cand = (out_dir / f"{base_name}_{idx}.mp4").resolve()
+        idx += 1
+    reserved.add(str(cand).lower())
+    return cand
+
+
+async def _run_batch_job(
+    job_id: int,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    factory = session_factory or SessionLocal
+    cfg = get_settings()
+
+    with factory() as db:
+        job = db.get(StudioBatchJob, job_id)
+        if job is None:
+            return
+        job.status = "running"
+        job.started_at = _utcnow()
+        job.updated_at = _utcnow()
+        db.commit()
+
+        batch_slug = job.batch_slug
+        out_dir = Path(job.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        max_conc = max(1, min(job.max_concurrency, 2))
+        item_ids = (
+            db.execute(
+                select(StudioBatchItem.id)
+                .where(StudioBatchItem.job_id == job_id)
+                .order_by(StudioBatchItem.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+
+    semaphore = asyncio.Semaphore(max_conc)
+    reserved_paths: set[str] = set()
+    reserved_lock = asyncio.Lock()
+
+    # Reuse Whisper transcription when multiple presets share the same (source_video, model)
+    subtitle_cache: dict[tuple[str, str], list[WordTiming]] = {}
+    subtitle_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    async def _process_item(item_id: int) -> None:
+        async with semaphore:
+            _live_item_progress[item_id] = (2.0, "Đang chuẩn bị cấu hình Preset...")
+            try:
+                with factory() as db:
+                    item = db.get(StudioBatchItem, item_id)
+                    if item is None:
+                        return
+                    item.status = "running"
+                    item.progress_percent = 2.0
+                    item.progress_message = "Đang chuẩn bị cấu hình Preset..."
+                    item.updated_at = _utcnow()
+                    db.commit()
+
+                    src_path = Path(item.source_video_path)
+                    if not src_path.is_file():
+                        raise RuntimeError(f"Không tìm thấy video nguồn: {src_path}")
+
+                    if item.preset_id is None:
+                        raise RuntimeError("Thiếu preset_id cho mục render.")
+                    preset = studio_service.get_preset_or_404(db, item.preset_id)
+                    preset_name = preset.name
+                    spec = studio_service.build_render_spec_from_preset(db, preset)
+
+                preset_slug = slugify_filter(preset_name, 32) or f"preset-{item.preset_id}"
+                async with reserved_lock:
+                    out_path = _unique_output_file_path(out_dir, src_path.stem, preset_slug, reserved_paths)
+
+                # Shared Whisper transcription cache per (source_video, model) at speed=1.0, scaled per preset speed
+                precomputed_words: list[WordTiming] | None = None
+                if spec.subtitle_enabled:
+                    cache_key = (str(src_path.resolve()), spec.subtitle_model)
+                    lock = subtitle_locks.setdefault(cache_key, asyncio.Lock())
+                    async with lock:
+                        if cache_key not in subtitle_cache:
+                            _live_item_progress[item_id] = (
+                                10.0,
+                                f"Đang nhận diện phụ đề EN ({spec.subtitle_model})...",
+                            )
+                            subtitle_cache[cache_key] = await asyncio.to_thread(
+                                transcribe_video_to_words,
+                                src_path,
+                                model_size=spec.subtitle_model,
+                                speed=1.0,
+                            )
+                        spd = max(0.25, float(spec.speed or 1.0))
+                        precomputed_words = [
+                            WordTiming(word=w.word, start=w.start / spd, end=w.end / spd)
+                            for w in subtitle_cache[cache_key]
+                        ]
+
+                def _on_progress(pct: float, msg: str) -> None:
+                    _live_item_progress[item_id] = (pct, msg)
+
+                render_res = await asyncio.to_thread(
+                    render_video_with_preset,
+                    ffmpeg_path=cfg.ffmpeg_path,
+                    ffprobe_path=cfg.ffprobe_path,
+                    input_video=src_path,
+                    output_video=out_path,
+                    spec=spec,
+                    precomputed_words=precomputed_words,
+                    on_progress=_on_progress,
+                )
+
+                # Save finished video as an independent row in Tab Content (empty caption & link per Option 1 spec)
+                with factory() as db_done:
+                    content_row = content_service.create_content_record(
+                        db_done,
+                        ContentItemCreate(
+                            title=f"{src_path.stem} · {preset_name}",
+                            video_path=str(render_res.output_path.resolve()),
+                            caption="",
+                            first_chapter_url="",
+                            preset_id=item.preset_id,
+                            preset_name=preset_name,
+                            batch_id=batch_slug,
+                            origin_mode="option1_batch",
+                            status="ready",
+                        ),
+                        commit=False,
+                    )
+
+                    db_item = db_done.get(StudioBatchItem, item_id)
+                    db_job = db_done.get(StudioBatchJob, job_id)
+                    if db_item is not None:
+                        db_item.status = "completed"
+                        db_item.progress_percent = 100.0
+                        db_item.progress_message = "Hoàn thành & đã lưu vào Tab Content"
+                        db_item.output_video_path = str(render_res.output_path.resolve())
+                        db_item.content_item_id = content_row.id
+                        db_item.encoder_used = render_res.encoder_used
+                        db_item.error_message = None
+                        db_item.updated_at = _utcnow()
+                    if db_job is not None:
+                        db_job.completed_items += 1
+                        db_job.updated_at = _utcnow()
+                    db_done.commit()
+
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                with factory() as db_err:
+                    db_item = db_err.get(StudioBatchItem, item_id)
+                    db_job = db_err.get(StudioBatchJob, job_id)
+                    if db_item is not None:
+                        cur_pct = _live_item_progress.get(item_id, (db_item.progress_percent, ""))[0]
+                        db_item.status = "failed"
+                        db_item.progress_percent = cur_pct
+                        db_item.progress_message = "Render thất bại"
+                        db_item.error_message = str(detail)
+                        db_item.updated_at = _utcnow()
+                    if db_job is not None:
+                        db_job.failed_items += 1
+                        db_job.updated_at = _utcnow()
+                    db_err.commit()
+            finally:
+                _live_item_progress.pop(item_id, None)
+
+    await asyncio.gather(*(_process_item(iid) for iid in item_ids))
+
+    with factory() as db_fin:
+        db_job = db_fin.get(StudioBatchJob, job_id)
+        if db_job is not None:
+            if db_job.failed_items == 0:
+                db_job.status = "completed"
+            elif db_job.completed_items > 0:
+                db_job.status = "partial"
+            else:
+                db_job.status = "failed"
+            db_job.finished_at = _utcnow()
+            db_job.updated_at = _utcnow()
+            db_fin.commit()
+
+
+async def start_batch_render_job(
+    db: Session,
+    payload: BatchRenderCreateRequest,
+    *,
+    inline: bool = False,
+) -> BatchRenderJobOut:
+    # Deduplicate while preserving order
+    unique_videos: list[Path] = []
+    seen_v: set[str] = set()
+    for raw in payload.video_paths:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned)
+        if not p.is_absolute():
+            p = (get_settings().resolved_media_dir / p).resolve()
+        else:
+            p = p.resolve()
+        if not p.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Không tìm thấy file video nguồn: '{p}'.",
+            )
+        key = str(p).lower()
+        if key not in seen_v:
+            seen_v.add(key)
+            unique_videos.append(p)
+
+    if not unique_videos:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Vui lòng chọn ít nhất 1 video hợp lệ.",
+        )
+
+    unique_preset_ids = list(dict.fromkeys(payload.preset_ids))
+    presets: list[StudioPreset] = []
+    for pid in unique_preset_ids:
+        presets.append(studio_service.get_preset_or_404(db, pid))
+
+    # Protect 4GB VRAM: clamp concurrency to 1 whenever Real-ESRGAN or Whisper is enabled
+    has_heavy_ai = any(
+        p.enhance_mode == "ai_realesrgan" or p.subtitle_enabled for p in presets
+    )
+    effective_concurrency = 1 if has_heavy_ai else max(1, min(payload.max_concurrency, 2))
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    batch_slug = f"batch-{stamp}-{uuid.uuid4().hex[:4]}"
+    out_dir = (get_settings().resolved_studio_outputs_dir / batch_slug).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    job = StudioBatchJob(
+        batch_slug=batch_slug,
+        status="queued",
+        total_items=len(unique_videos) * len(presets),
+        completed_items=0,
+        failed_items=0,
+        output_dir=str(out_dir),
+        max_concurrency=effective_concurrency,
+    )
+    db.add(job)
+    db.flush()
+
+    for vpath in unique_videos:
+        for preset in presets:
+            db.add(
+                StudioBatchItem(
+                    job_id=job.id,
+                    source_video_path=str(vpath),
+                    source_video_name=vpath.name,
+                    preset_id=preset.id,
+                    preset_name=preset.name,
+                    status="pending",
+                    progress_percent=0.0,
+                    progress_message="Đang chờ lượt render...",
+                )
+            )
+
+    db.commit()
+    db.refresh(job)
+    job_id = job.id
+
+    if inline:
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await _run_batch_job(job_id, session_factory=inline_factory)
+        db.expire_all()
+        return get_batch_job(db, job_id)
+
+    task = asyncio.create_task(_run_batch_job(job_id))
+    _batch_tasks.add(task)
+    task.add_done_callback(_batch_tasks.discard)
+    return _serialize_batch_job(db, job)

@@ -1,0 +1,1142 @@
+import { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Clapperboard,
+  Clock,
+  Copy,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Link2,
+  Loader2,
+  PauseCircle,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Wand2,
+} from "lucide-react";
+import { getBackendBaseUrl } from "../../../../shared/api/client";
+import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
+import {
+  deleteAutoPipelineJob,
+  fetchAutoPipelineJobDetail,
+  fetchAutoPipelineJobs,
+  fetchStudioPresets,
+  resumeAutoPipelineItem,
+  startAutoPipelineJob,
+} from "./api";
+import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./types";
+
+interface AutoPipelineRunnerProps {
+  onOpenContentTab?: () => void;
+  onOpenPresetEditor?: () => void;
+}
+
+async function openInApp(url: string, title: string): Promise<void> {
+  const cleaned = url.trim();
+  if (!cleaned) return;
+  if (window.desktopApi) {
+    await window.desktopApi.openInAppBrowser(cleaned, {
+      title,
+      width: 1180,
+      height: 820,
+    });
+  } else {
+    window.open(cleaned, "_blank", "noopener,noreferrer");
+  }
+}
+
+function shortenUrl(url: string, maxLen = 46): string {
+  const clean = url.replace(/^https?:\/\//i, "");
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+export function AutoPipelineRunner({
+  onOpenContentTab,
+  onOpenPresetEditor,
+}: AutoPipelineRunnerProps) {
+  const queryClient = useQueryClient();
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+
+  const [reelsText, setReelsText] = useState("");
+  const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
+  const [pauseBeforeScrape, setPauseBeforeScrape] = useState(false);
+
+  const [activeJobId, setActiveJobId] = useState<number | null>(null);
+  const [storyUrlDrafts, setStoryUrlDrafts] = useState<Record<number, string>>({});
+  const [chapterUrlDrafts, setChapterUrlDrafts] = useState<Record<number, string>>({});
+  const [expandedCaptions, setExpandedCaptions] = useState<Record<number, boolean>>({});
+  const [resumingItemId, setResumingItemId] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [previewState, setPreviewState] = useState<{
+    videos: VideoFileItem[];
+    index: number;
+  } | null>(null);
+  const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    void getBackendBaseUrl().then(setBackendBaseUrl);
+  }, []);
+
+  const presetsQuery = useQuery({
+    queryKey: ["studio-presets"],
+    queryFn: fetchStudioPresets,
+  });
+
+  const jobsQuery = useQuery({
+    queryKey: ["studio-auto-jobs"],
+    queryFn: () => fetchAutoPipelineJobs(20),
+  });
+
+  const presets = presetsQuery.data ?? [];
+  const jobs = jobsQuery.data ?? [];
+
+  useEffect(() => {
+    if (activeJobId === null && jobs.length > 0) {
+      setActiveJobId(jobs[0].id);
+    }
+  }, [jobs, activeJobId]);
+
+  const activeJobQuery = useQuery({
+    queryKey: ["studio-auto-job", activeJobId],
+    queryFn: () => fetchAutoPipelineJobDetail(activeJobId!),
+    enabled: activeJobId !== null,
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      return st === "queued" || st === "running" ? 1200 : false;
+    },
+  });
+
+  const activeJob: AutoPipelineJob | null =
+    activeJobQuery.data ?? jobs.find((j) => j.id === activeJobId) ?? null;
+
+  // Sync draft input values whenever new items load or get extracted URLs
+  useEffect(() => {
+    if (!activeJob) return;
+    setStoryUrlDrafts((prev) => {
+      const next = { ...prev };
+      for (const it of activeJob.items) {
+        if (next[it.id] === undefined) {
+          next[it.id] = it.story_url || it.extracted_story_url || "";
+        }
+      }
+      return next;
+    });
+    setChapterUrlDrafts((prev) => {
+      const next = { ...prev };
+      for (const it of activeJob.items) {
+        if (next[it.id] === undefined) {
+          next[it.id] = it.first_chapter_url || "";
+        }
+      }
+      return next;
+    });
+  }, [activeJob?.id, activeJob?.items]);
+
+  // Refresh jobs list & Content warehouse whenever active job status/completed count changes
+  useEffect(() => {
+    if (!activeJob) return;
+    if (
+      activeJob.status === "completed" ||
+      activeJob.status === "partial" ||
+      activeJob.status === "waiting_input" ||
+      activeJob.status === "failed"
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      if (activeJob.completed_items > 0) {
+        void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+      }
+    }
+  }, [
+    activeJob?.status,
+    activeJob?.completed_items,
+    activeJob?.waiting_items,
+    activeJob?.failed_items,
+    queryClient,
+  ]);
+
+  const parsedReelsUrls = useMemo(() => {
+    const lines = reelsText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^https?:\/\//i.test(l));
+    return Array.from(new Set(lines));
+  }, [reelsText]);
+
+  const startMutation = useMutation({
+    mutationFn: () =>
+      startAutoPipelineJob({
+        reels_urls: parsedReelsUrls,
+        preset_ids: selectedPresetIds,
+        pause_before_scrape: pauseBeforeScrape,
+      }),
+    onSuccess: (created) => {
+      setActiveJobId(created.id);
+      setReelsText("");
+      setBanner({
+        tone: "ok",
+        text: `Đã khởi chạy Auto Pipeline '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const deleteJobMutation = useMutation({
+    mutationFn: deleteAutoPipelineJob,
+    onSuccess: (_data, deletedId) => {
+      if (activeJobId === deletedId) setActiveJobId(null);
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const handleResumeWithStoryUrl = async (item: AutoPipelineItem) => {
+    const url = (storyUrlDrafts[item.id] ?? item.story_url ?? "").trim();
+    if (!url) {
+      setBanner({ tone: "error", text: "Vui lòng nhập Link Truyện hợp lệ trước khi bấm Cào tiếp." });
+      return;
+    }
+    setResumingItemId(item.id);
+    try {
+      await resumeAutoPipelineItem(item.id, { story_url: url });
+      setBanner({
+        tone: "ok",
+        text: `Đã gửi Link Truyện cho Reels #${item.index_number} — đang cào & render tiếp...`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({ tone: "error", text: err instanceof Error ? err.message : "Lỗi chạy tiếp." });
+    } finally {
+      setResumingItemId(null);
+    }
+  };
+
+  const handleResumeWithChapterUrl = async (item: AutoPipelineItem) => {
+    const chUrl = (chapterUrlDrafts[item.id] ?? item.first_chapter_url ?? "").trim();
+    if (!chUrl) {
+      setBanner({
+        tone: "error",
+        text: "Vui lòng nhập Link Chương 1 thủ công hoặc sửa Link Truyện để cào lại.",
+      });
+      return;
+    }
+    setResumingItemId(item.id);
+    try {
+      await resumeAutoPipelineItem(item.id, {
+        first_chapter_url: chUrl,
+        skip_scrape: true,
+      });
+      setBanner({
+        tone: "ok",
+        text: `Đã áp dụng Link Chương 1 thủ công cho Reels #${item.index_number} — đang render Preset...`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({ tone: "error", text: err instanceof Error ? err.message : "Lỗi chạy tiếp." });
+    } finally {
+      setResumingItemId(null);
+    }
+  };
+
+  const togglePreset = (id: number) => {
+    setSelectedPresetIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const openPresetPreview = (preset: StudioPresetItem) => {
+    if (!preset.preview_stream_url || !preset.preview_thumbnail_url || !preset.preview_video_path) {
+      return;
+    }
+    setPreviewState({
+      videos: [
+        {
+          name: `Preview · ${preset.name}`,
+          stem: preset.name,
+          extension: "mp4",
+          path: preset.preview_video_path,
+          size_bytes: preset.preview_size_bytes,
+          duration_seconds: preset.preview_duration_seconds,
+          width: null,
+          height: null,
+          aspect_ratio: "9:16",
+          fps: null,
+          codec: null,
+          modified_at: preset.updated_at,
+          thumbnail_url: preset.preview_thumbnail_url,
+          stream_url: preset.preview_stream_url,
+        },
+      ],
+      index: 0,
+    });
+  };
+
+  const openSingleVideo = (
+    path: string,
+    name: string,
+    thumbUrl: string,
+    streamUrl: string,
+    updatedAt: string,
+  ) => {
+    setPreviewState({
+      videos: [
+        {
+          name,
+          stem: name,
+          extension: "mp4",
+          path,
+          size_bytes: 0,
+          duration_seconds: null,
+          width: null,
+          height: null,
+          aspect_ratio: "9:16",
+          fps: null,
+          codec: null,
+          modified_at: updatedAt,
+          thumbnail_url: thumbUrl,
+          stream_url: streamUrl,
+        },
+      ],
+      index: 0,
+    });
+  };
+
+  const handleCopy = async (text: string, key: string) => {
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const totalExpectedOutputs = parsedReelsUrls.length * selectedPresetIds.length;
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-amber-500/30 bg-gradient-to-r from-amber-950/35 via-zinc-900/70 to-zinc-900/70 p-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+              Option 2 · Full Auto
+            </span>
+            <h2 className="text-lg font-semibold text-white">
+              Tự động hóa từ Link Reels → Cào Truyện → Render Preset → Tab Content
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-zinc-400">
+            Nhập link Reels → tự tải video (lỗi tải thì dừng dòng đó) → trích link truyện từ caption (nhập tay nếu thiếu) → cào &amp; đăng lấy Link Chap 1 + số chương (nhập tay nếu lỗi) → render toàn bộ Preset đã chọn → ghép{" "}
+            <strong className="text-zinc-200">Caption Reels (đã bỏ link cũ) + Link Chap 1</strong> và lưu vào{" "}
+            <strong className="text-zinc-200">Tab Content</strong>.
+          </p>
+        </div>
+
+        {onOpenContentTab && (
+          <button
+            type="button"
+            onClick={onOpenContentTab}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
+          >
+            <Clapperboard className="h-4 w-4" />
+            Mở Tab Content
+          </button>
+        )}
+      </div>
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
+            banner.tone === "ok"
+              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button type="button" onClick={() => setBanner(null)} className="opacity-70 hover:opacity-100">
+            Đóng
+          </button>
+        </div>
+      )}
+
+      {/* Input Row: Left Reels URLs, Right Presets */}
+      <div className="grid gap-4 xl:grid-cols-[1.15fr_1fr]">
+        {/* Left: Reels URLs Input */}
+        <div className="flex flex-col space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-600 text-[11px] font-bold text-white">
+                1
+              </span>
+              <h3 className="text-sm font-semibold text-white">
+                Nhập 1 hoặc nhiều link Facebook Reels ({parsedReelsUrls.length} link)
+              </h3>
+            </div>
+            {reelsText.trim() && (
+              <button
+                type="button"
+                onClick={() => setReelsText("")}
+                className="text-[11px] text-zinc-400 hover:text-white"
+              >
+                Xóa trắng
+              </button>
+            )}
+          </div>
+
+          <textarea
+            rows={7}
+            value={reelsText}
+            onChange={(e) => setReelsText(e.target.value)}
+            placeholder={
+              "Dán mỗi dòng 1 link Facebook Reels:\nhttps://www.facebook.com/reel/1234567890\nhttps://www.facebook.com/reel/9876543210"
+            }
+            className="w-full flex-1 rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-amber-500 focus:outline-none"
+          />
+
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={pauseBeforeScrape}
+              onChange={(e) => setPauseBeforeScrape(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-900 text-amber-500"
+            />
+            <span>
+              <strong>Tạm dừng duyệt link truyện trước khi cào</strong>{" "}
+              <span className="text-zinc-500">
+                (nếu bỏ tick: tự chạy liền mạch các dòng có link, chỉ dừng dòng thiếu link hoặc cào lỗi)
+              </span>
+            </span>
+          </label>
+        </div>
+
+        {/* Right: Multi-select Presets */}
+        <div className="flex flex-col space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-fuchsia-600 text-[11px] font-bold text-white">
+                2
+              </span>
+              <h3 className="text-sm font-semibold text-white">
+                Chọn Preset áp dụng ({selectedPresetIds.length} đã chọn)
+              </h3>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {presets.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedPresetIds(
+                      selectedPresetIds.length === presets.length ? [] : presets.map((p) => p.id),
+                    )
+                  }
+                  className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                >
+                  {selectedPresetIds.length === presets.length ? "Bỏ chọn hết" : "Chọn tất cả"}
+                </button>
+              )}
+              {onOpenPresetEditor && (
+                <button
+                  type="button"
+                  onClick={onOpenPresetEditor}
+                  className="rounded-md border border-fuchsia-500/40 bg-fuchsia-500/10 px-2 py-1 text-[11px] text-fuchsia-300 hover:bg-fuchsia-500/20"
+                >
+                  + Sửa / Tạo Preset
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="max-h-[250px] flex-1 space-y-2 overflow-y-auto pr-1">
+            {presets.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-400">
+                <Sparkles className="mb-2 h-6 w-6 text-zinc-600" />
+                Chưa có Preset nào. Tạo Preset ở mục Canvas &amp; Preset Editor trước nhé!
+              </div>
+            ) : (
+              presets.map((preset) => {
+                const checked = selectedPresetIds.includes(preset.id);
+                return (
+                  <div
+                    key={preset.id}
+                    onClick={() => togglePreset(preset.id)}
+                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border p-2.5 transition ${
+                      checked
+                        ? "border-amber-500/80 bg-amber-500/10"
+                        : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => togglePreset(preset.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 text-amber-500"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-semibold text-white">
+                          {preset.name}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap gap-1 text-[10px] text-zinc-400">
+                          {preset.filter_name && <span>{preset.filter_name}</span>}
+                          <span>· Zoom {preset.zoom_percent}%</span>
+                          <span>· {preset.speed}x</span>
+                          {preset.subtitle_enabled && <span className="text-sky-300">· Sub EN</span>}
+                          {preset.outro_name && <span className="text-violet-300">· Outro</span>}
+                        </div>
+                      </div>
+                    </div>
+                    {preset.preview_stream_url && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openPresetPreview(preset);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[10px] text-indigo-200 hover:bg-indigo-500/25"
+                      >
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                        Preview
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Launch Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-amber-500/35 bg-gradient-to-r from-amber-950/40 via-zinc-900 to-indigo-950/40 p-4">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Wand2 className="h-4 w-4 text-amber-400" />
+            <span>
+              {parsedReelsUrls.length} Reels × {selectedPresetIds.length} Preset ={" "}
+              <span className="text-amber-300">tối đa {totalExpectedOutputs} Content mới</span>
+            </span>
+          </div>
+          <p className="text-xs text-zinc-400">
+            Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={totalExpectedOutputs === 0 || startMutation.isPending}
+          onClick={() => startMutation.mutate()}
+          className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {startMutation.isPending ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <Wand2 className="h-4 w-4" />
+          )}
+          Bắt đầu Tự động hóa
+        </button>
+      </div>
+
+      {/* Live Progress & History */}
+      <div className="grid gap-4 xl:grid-cols-[260px_1fr]">
+        {/* Left: Auto Job History */}
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-3.5">
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Lịch sử Auto ({jobs.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] })}
+              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${jobsQuery.isFetching ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+
+          <div className="max-h-[460px] space-y-1.5 overflow-y-auto pr-1">
+            {jobs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-zinc-500">
+                Chưa có phiên Auto nào.
+              </div>
+            ) : (
+              jobs.map((job) => {
+                const selected = activeJob?.id === job.id;
+                const isRunning = job.status === "running" || job.status === "queued";
+                return (
+                  <div
+                    key={job.id}
+                    onClick={() => setActiveJobId(job.id)}
+                    className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl border p-2.5 text-xs transition ${
+                      selected
+                        ? "border-amber-500/70 bg-amber-500/15"
+                        : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        {isRunning ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+                        ) : job.status === "waiting_input" ? (
+                          <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        ) : job.status === "completed" ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : (
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                        )}
+                        <span className="truncate font-medium text-zinc-100">{job.batch_slug}</span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-400">
+                        <span>
+                          {job.completed_items}/{job.total_items} xong
+                          {job.waiting_items > 0 ? ` · ${job.waiting_items} chờ` : ""}
+                          {job.failed_items > 0 ? ` · ${job.failed_items} lỗi` : ""}
+                        </span>
+                        <span>{Math.round(job.overall_progress_percent)}%</span>
+                      </div>
+                    </div>
+
+                    {!isRunning && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteJobMutation.mutate(job.id);
+                        }}
+                        title="Xóa lịch sử"
+                        className="rounded p-1 text-zinc-500 opacity-0 hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right: Active Auto Job Items */}
+        <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
+          {!activeJob ? (
+            <div className="flex h-full min-h-[220px] flex-col items-center justify-center text-center text-xs text-zinc-500">
+              <Clock className="mb-2 h-7 w-7 text-zinc-700" />
+              Dán link Reels &amp; chọn Preset rồi bấm <strong>Bắt đầu Tự động hóa</strong> để theo dõi từng bước tại đây.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Top Job Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-white">{activeJob.batch_slug}</h3>
+                    <AutoJobBadge status={activeJob.status} />
+                    {activeJob.preset_names.map((pn) => (
+                      <span
+                        key={pn}
+                        className="rounded-full border border-fuchsia-500/35 bg-fuchsia-500/10 px-2 py-0.5 text-[10px] text-fuchsia-300"
+                      >
+                        {pn}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="mt-1 text-[11px] text-zinc-400">
+                    Xong: <strong className="text-emerald-300">{activeJob.completed_items}</strong> /{" "}
+                    {activeJob.total_items}
+                    {activeJob.waiting_items > 0 && (
+                      <>
+                        {" "}· Chờ nhập tay:{" "}
+                        <strong className="text-amber-300">{activeJob.waiting_items}</strong>
+                      </>
+                    )}
+                    {activeJob.failed_items > 0 && (
+                      <>
+                        {" "}· Lỗi:{" "}
+                        <strong className="text-rose-300">{activeJob.failed_items}</strong>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {window.desktopApi && (
+                    <button
+                      type="button"
+                      onClick={() => void window.desktopApi?.revealInExplorer(activeJob.output_dir)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Thư mục xuất
+                    </button>
+                  )}
+                  {onOpenContentTab && activeJob.completed_items > 0 && (
+                    <button
+                      type="button"
+                      onClick={onOpenContentTab}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                    >
+                      <Clapperboard className="h-3.5 w-3.5" />
+                      Xem trong Tab Content
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Overall Progress */}
+              <div>
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <span className="text-zinc-400">Tiến độ tổng Auto Pipeline</span>
+                  <span className="font-semibold text-amber-300">
+                    {activeJob.overall_progress_percent.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      activeJob.status === "completed"
+                        ? "bg-emerald-500"
+                        : activeJob.status === "waiting_input"
+                          ? "bg-amber-500"
+                          : activeJob.status === "failed"
+                            ? "bg-rose-500"
+                            : "bg-gradient-to-r from-amber-500 to-indigo-500"
+                    }`}
+                    style={{
+                      width: `${Math.min(100, Math.max(0, activeJob.overall_progress_percent))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Per-Reels Cards */}
+              <div className="space-y-3">
+                {activeJob.items.map((item) => {
+                  const needsStoryInput = item.status === "waiting_story_url";
+                  const needsChapterInput = item.status === "waiting_chapter_url";
+                  const isBusyItem =
+                    item.status === "downloading" ||
+                    item.status === "scraping_story" ||
+                    item.status === "rendering" ||
+                    resumingItemId === item.id;
+                  const storyDraft = storyUrlDrafts[item.id] ?? "";
+                  const chapterDraft = chapterUrlDrafts[item.id] ?? "";
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`rounded-2xl border p-4 transition ${
+                        needsStoryInput || needsChapterInput
+                          ? "border-amber-500/60 bg-amber-950/15"
+                          : item.status === "download_failed" || item.status === "failed"
+                            ? "border-rose-500/40 bg-rose-950/10"
+                            : item.status === "completed"
+                              ? "border-emerald-500/35 bg-zinc-950/75"
+                              : "border-zinc-800 bg-zinc-950/75"
+                      }`}
+                    >
+                      {/* Row Top Bar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] font-semibold text-zinc-200">
+                            Reels #{item.index_number}
+                          </span>
+                          <AutoItemBadge status={item.status} />
+                          <button
+                            type="button"
+                            onClick={() => void openInApp(item.reels_url, `Reels #${item.index_number}`)}
+                            className="inline-flex max-w-[300px] items-center gap-1 truncate text-xs text-sky-300 hover:underline"
+                            title={item.reels_url}
+                          >
+                            <ExternalLink className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{shortenUrl(item.reels_url, 48)}</span>
+                          </button>
+                        </div>
+                        <span className="text-xs font-semibold text-zinc-300">
+                          {Math.round(item.progress_percent)}%
+                        </span>
+                      </div>
+
+                      {/* Progress Bar + Status Message */}
+                      <div className="mt-2.5 space-y-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              item.status === "download_failed" || item.status === "failed"
+                                ? "bg-rose-500"
+                                : item.status === "completed"
+                                  ? "bg-emerald-500"
+                                  : needsStoryInput || needsChapterInput
+                                    ? "bg-amber-400"
+                                    : "bg-indigo-500"
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, item.progress_percent))}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
+                        {item.error_message && (
+                          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                            <strong>Lỗi:</strong> {item.error_message}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3-Column Pipeline Stages */}
+                      {item.status !== "download_failed" && (
+                        <div className="mt-3 grid gap-3 lg:grid-cols-3">
+                          {/* Column 1: Downloaded Video + Caption */}
+                          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3">
+                            <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              1. Video Reels &amp; Caption gốc
+                            </div>
+                            <div className="flex items-start gap-2.5">
+                              <button
+                                type="button"
+                                disabled={!item.downloaded_stream_url}
+                                onClick={() => {
+                                  if (
+                                    item.downloaded_video_path &&
+                                    item.downloaded_thumbnail_url &&
+                                    item.downloaded_stream_url
+                                  ) {
+                                    openSingleVideo(
+                                      item.downloaded_video_path,
+                                      item.downloaded_filename || `Reels #${item.index_number}`,
+                                      item.downloaded_thumbnail_url,
+                                      item.downloaded_stream_url,
+                                      item.updated_at,
+                                    );
+                                  }
+                                }}
+                                className="group/dl relative h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 disabled:cursor-default"
+                              >
+                                {item.downloaded_thumbnail_url ? (
+                                  <>
+                                    <img
+                                      src={`${backendBaseUrl}${item.downloaded_thumbnail_url}`}
+                                      alt="Reels"
+                                      className="h-full w-full object-cover transition-transform group-hover/dl:scale-110"
+                                    />
+                                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition group-hover/dl:opacity-100">
+                                      <Play className="h-3.5 w-3.5 fill-white text-white" />
+                                    </div>
+                                  </>
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                                    <Film className="h-4 w-4" />
+                                  </div>
+                                )}
+                              </button>
+                              <div className="min-w-0 flex-1 text-[11px]">
+                                {item.reels_caption ? (
+                                  <>
+                                    <p
+                                      className={`whitespace-pre-wrap break-words text-zinc-300 ${
+                                        expandedCaptions[item.id] ? "" : "line-clamp-3"
+                                      }`}
+                                    >
+                                      {item.reels_caption}
+                                    </p>
+                                    {item.reels_caption.length > 110 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedCaptions((p) => ({
+                                            ...p,
+                                            [item.id]: !p[item.id],
+                                          }))
+                                        }
+                                        className="mt-1 text-[10px] text-indigo-400 hover:underline"
+                                      >
+                                        {expandedCaptions[item.id] ? "Thu gọn" : "Xem đủ caption"}
+                                      </button>
+                                    )}
+                                  </>
+                                ) : (
+                                  <span className="italic text-zinc-500">
+                                    {item.downloaded_video_path
+                                      ? "Reels không có caption."
+                                      : "Đang chờ tải..."}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Column 2: Extracted / Manual Story URL */}
+                          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3">
+                            <div className="mb-2 flex items-center justify-between gap-1">
+                              <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                <Link2 className="h-3 w-3 text-amber-400" />
+                                2. Link Truyện gốc
+                              </span>
+                              {(storyDraft || item.story_url) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openInApp(
+                                      storyDraft || item.story_url || "",
+                                      `Kiểm tra Link Truyện #${item.index_number}`,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[10px] text-sky-400 hover:underline"
+                                >
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                  Check link
+                                </button>
+                              )}
+                            </div>
+
+                            {needsStoryInput || needsChapterInput ? (
+                              <div className="space-y-2">
+                                <input
+                                  type="url"
+                                  value={storyDraft}
+                                  onChange={(e) =>
+                                    setStoryUrlDrafts((prev) => ({
+                                      ...prev,
+                                      [item.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Dán link truyện (VD: https://...)"
+                                  className="w-full rounded-lg border border-amber-500/50 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-white focus:border-amber-400 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isBusyItem || !storyDraft.trim()}
+                                  onClick={() => void handleResumeWithStoryUrl(item)}
+                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                                >
+                                  {resumingItemId === item.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <BookOpen className="h-3.5 w-3.5" />
+                                  )}
+                                  {needsChapterInput ? "Cào lại từ Link này" : "Cào truyện & Chạy tiếp"}
+                                </button>
+                              </div>
+                            ) : item.story_url ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void openInApp(
+                                    item.story_url!,
+                                    `Link Truyện #${item.index_number}`,
+                                  )
+                                }
+                                title={item.story_url}
+                                className="block w-full truncate text-left text-xs text-sky-300 underline decoration-sky-500/40 hover:text-sky-200"
+                              >
+                                {shortenUrl(item.story_url, 42)}
+                              </button>
+                            ) : (
+                              <span className="text-[11px] italic text-zinc-500">
+                                Chưa trích xuất
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Column 3: Scraped Chapter 1 Link + Chapters Count (or Manual Fallback) */}
+                          <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3">
+                            <div className="mb-2 flex items-center justify-between gap-1">
+                              <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                <BookOpen className="h-3 w-3 text-violet-400" />
+                                3. Link Chap 1 &amp; Số chương
+                              </span>
+                              {item.total_chapters !== null && (
+                                <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                                  {item.total_chapters} chương
+                                </span>
+                              )}
+                            </div>
+
+                            {needsChapterInput || needsStoryInput ? (
+                              <div className="space-y-2">
+                                <input
+                                  type="url"
+                                  value={chapterDraft}
+                                  onChange={(e) =>
+                                    setChapterUrlDrafts((prev) => ({
+                                      ...prev,
+                                      [item.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Hoặc nhập thẳng Link Chap 1..."
+                                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isBusyItem || !chapterDraft.trim()}
+                                  onClick={() => void handleResumeWithChapterUrl(item)}
+                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/45 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-600/35 disabled:opacity-45"
+                                >
+                                  <Play className="h-3 w-3 fill-current" />
+                                  Dùng Link Chap 1 &amp; Render
+                                </button>
+                              </div>
+                            ) : item.first_chapter_url ? (
+                              <div className="space-y-1.5">
+                                {item.story_title && (
+                                  <div className="truncate text-xs font-medium text-white">
+                                    {item.story_title}
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void openInApp(
+                                      item.first_chapter_url!,
+                                      `Link Chap 1 — ${item.story_title || `#${item.index_number}`}`,
+                                    )
+                                  }
+                                  title={item.first_chapter_url}
+                                  className="block w-full truncate text-left text-xs text-emerald-300 underline decoration-emerald-500/40 hover:text-emerald-200"
+                                >
+                                  {shortenUrl(item.first_chapter_url, 42)}
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] italic text-zinc-500">
+                                {item.status === "scraping_story"
+                                  ? "Đang cào & đăng truyện..."
+                                  : "Đang chờ bước cào truyện"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Rendered Outputs + Composed Caption Preview */}
+                      {item.rendered_outputs.length > 0 && (
+                        <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {item.rendered_outputs.map((out, oIdx) => (
+                              <div
+                                key={`${out.preset_id}-${oIdx}`}
+                                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                                  out.status === "completed"
+                                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                                    : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                                }`}
+                              >
+                                <span className="font-medium">{out.preset_name}</span>
+                                {out.content_item_id && (
+                                  <span className="rounded bg-black/40 px-1.5 py-0.5 text-[10px]">
+                                    Content #{out.content_item_id}
+                                  </span>
+                                )}
+                                {out.stream_url && out.thumbnail_url && out.output_video_path && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openSingleVideo(
+                                        out.output_video_path!,
+                                        out.output_filename || out.preset_name,
+                                        out.thumbnail_url!,
+                                        out.stream_url!,
+                                        item.updated_at,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] text-white hover:bg-indigo-500"
+                                  >
+                                    <Play className="h-2.5 w-2.5 fill-current" />
+                                    Xem
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          {item.final_caption && (
+                            <div className="flex items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[11px]">
+                              <div className="min-w-0 flex-1">
+                                <span className="text-[10px] font-semibold uppercase text-zinc-500">
+                                  Caption đã lưu vào Tab Content:
+                                </span>
+                                <p className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words text-zinc-200">
+                                  {item.final_caption}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(item.final_caption!, `fc-${item.id}`)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-300 hover:text-white"
+                              >
+                                {copiedKey === `fc-${item.id}` ? (
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                Copy
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Shared Video Preview Modal */}
+      {previewState && (
+        <VideoPreviewModal
+          videos={previewState.videos}
+          currentIndex={previewState.index}
+          backendBaseUrl={backendBaseUrl}
+          onChangeIndex={(nextIdx) =>
+            setPreviewState((prev) => (prev ? { ...prev, index: nextIdx } : null))
+          }
+          onClose={() => setPreviewState(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function AutoJobBadge({ status }: { status: AutoPipelineJob["status"] }) {
+  const map: Record<AutoPipelineJob["status"], { label: string; cls: string }> = {
+    queued: { label: "Đang chờ", cls: "border-zinc-700 bg-zinc-800 text-zinc-300" },
+    running: { label: "Đang chạy tự động", cls: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300" },
+    waiting_input: { label: "Cần nhập tay", cls: "border-amber-500/50 bg-amber-500/15 text-amber-300" },
+    completed: { label: "Hoàn thành", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
+    partial: { label: "Hoàn thành 1 phần", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" },
+    failed: { label: "Thất bại", cls: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+  };
+  const info = map[status];
+  return (
+    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${info.cls}`}>
+      {info.label}
+    </span>
+  );
+}
+
+function AutoItemBadge({ status }: { status: AutoPipelineItem["status"] }) {
+  const map: Record<AutoPipelineItem["status"], { label: string; cls: string }> = {
+    pending: { label: "Đang chờ", cls: "bg-zinc-800 text-zinc-400" },
+    downloading: { label: "Đang tải Reels", cls: "bg-sky-500/20 text-sky-300" },
+    download_failed: { label: "Lỗi tải (Đã dừng)", cls: "bg-rose-500/20 text-rose-300" },
+    waiting_story_url: { label: "Chờ Link Truyện", cls: "bg-amber-500/20 text-amber-300" },
+    scraping_story: { label: "Đang cào Truyện", cls: "bg-violet-500/20 text-violet-300" },
+    waiting_chapter_url: { label: "Lỗi cào · Chờ Link Chap 1", cls: "bg-amber-500/20 text-amber-300" },
+    rendering: { label: "Đang render Preset", cls: "bg-fuchsia-500/20 text-fuchsia-300" },
+    completed: { label: "Hoàn thành", cls: "bg-emerald-500/20 text-emerald-300" },
+    failed: { label: "Lỗi render", cls: "bg-rose-500/20 text-rose-300" },
+  };
+  const info = map[status];
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${info.cls}`}>
+      {info.label}
+    </span>
+  );
+}

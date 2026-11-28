@@ -21,10 +21,13 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/anhtonton.db"
     media_dir: str = "./data/media"
     ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
     max_concurrent_video_jobs: int = 2
     meta_graph_api_version: str = "v21.0"
     meta_graph_timeout_seconds: float = 20.0
     default_expected_tokens_per_page: int = 3
+    agy_cli_path: str = "agy"
+    story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     encryption_key: str | None = None
 
     @property
@@ -46,6 +49,66 @@ class Settings(BaseSettings):
         path = Path(self.media_dir)
         if not path.is_absolute():
             path = (BACKEND_ROOT / path).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_reels_download_dir(self) -> Path:
+        path = self.resolved_media_dir / "reels_download"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_thumbs_dir(self) -> Path:
+        path = self.resolved_media_dir / ".thumbs"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_story_dir(self) -> Path:
+        path = self.resolved_media_dir / "story"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_dir(self) -> Path:
+        path = self.resolved_media_dir / "studio"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_filters_dir(self) -> Path:
+        path = self.resolved_studio_dir / "filters"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_previews_dir(self) -> Path:
+        path = self.resolved_studio_dir / ".previews"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_icons_dir(self) -> Path:
+        path = self.resolved_studio_dir / "icons"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_outros_dir(self) -> Path:
+        path = self.resolved_studio_dir / "outros"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_outputs_dir(self) -> Path:
+        path = self.resolved_studio_dir / "outputs"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_tools_dir(self) -> Path:
+        path = (BACKEND_ROOT / "tools").resolve()
         path.mkdir(parents=True, exist_ok=True)
         return path
 

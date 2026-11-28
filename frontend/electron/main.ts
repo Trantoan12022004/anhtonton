@@ -1,5 +1,5 @@
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 
 const BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
@@ -122,6 +122,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle("shell:open-external", (_event, rawUrl: string) =>
     openInAppBrowserWindow(rawUrl),
   );
+
+  // Local file explorer reveal only (never for web URLs).
+  ipcMain.handle("fs:reveal-in-explorer", async (_event, localPath: string) => {
+    if (typeof localPath !== "string" || !localPath.trim()) return false;
+    const normalized = path.resolve(localPath.trim());
+    shell.showItemInFolder(normalized);
+    return true;
+  });
 }
 
 app.whenReady().then(() => {
