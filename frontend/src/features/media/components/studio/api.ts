@@ -1,5 +1,7 @@
 import { apiDelete, apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../../../shared/api/client";
 import type {
+  AutoPipelineItem,
+  AutoPipelineJob,
   BatchRenderJob,
   CapcutScanResult,
   ColorFilterItem,
@@ -222,4 +224,39 @@ export function startBatchRenderJob(payload: {
 
 export function deleteBatchRenderJob(jobId: number): Promise<void> {
   return apiDelete(`/studio/jobs/batch/${jobId}`);
+}
+
+// --- Option 2: Full Automation Pipeline ---
+
+export function fetchAutoPipelineJobs(limit = 20): Promise<AutoPipelineJob[]> {
+  return apiGet<AutoPipelineJob[]>(`/studio/jobs/auto-pipeline?limit=${limit}`);
+}
+
+export function fetchAutoPipelineJobDetail(jobId: number): Promise<AutoPipelineJob> {
+  return apiGet<AutoPipelineJob>(`/studio/jobs/auto-pipeline/${jobId}`);
+}
+
+export function startAutoPipelineJob(payload: {
+  reels_urls: string[];
+  preset_ids: number[];
+  pause_before_scrape: boolean;
+}): Promise<AutoPipelineJob> {
+  return apiPost<AutoPipelineJob>("/studio/jobs/auto-pipeline", payload);
+}
+
+export function resumeAutoPipelineItem(
+  itemId: number,
+  payload: {
+    story_url?: string;
+    first_chapter_url?: string;
+    total_chapters?: number;
+    story_title?: string;
+    skip_scrape?: boolean;
+  },
+): Promise<AutoPipelineItem> {
+  return apiPost<AutoPipelineItem>(`/studio/jobs/auto-pipeline/items/${itemId}/resume`, payload);
+}
+
+export function deleteAutoPipelineJob(jobId: number): Promise<void> {
+  return apiDelete(`/studio/jobs/auto-pipeline/${jobId}`);
 }

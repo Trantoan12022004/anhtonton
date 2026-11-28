@@ -12,6 +12,7 @@ import {
   Palette,
   Sliders,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import {
   VideoListBrowser,
@@ -25,6 +26,7 @@ import {
 import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
+import { AutoPipelineRunner } from "./components/studio/AutoPipelineRunner";
 import { BatchPresetRunner } from "./components/studio/BatchPresetRunner";
 import { CapcutFilterGallery } from "./components/studio/CapcutFilterGallery";
 import { VideoStudioEditorView } from "./components/studio/VideoStudioEditorView";
@@ -37,6 +39,7 @@ type StudioSection =
   | { kind: "capcut_filters" }
   | { kind: "studio_editor" }
   | { kind: "batch_option1" }
+  | { kind: "auto_option2" }
   | { kind: "api_docs" };
 
 interface MediaStudioModuleProps {
@@ -180,6 +183,14 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
           >
             <Layers className="h-4 w-4" />
             Option 1 · Render Hàng Loạt
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection({ kind: "auto_option2" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-orange-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-orange-500"
+          >
+            <Wand2 className="h-4 w-4" />
+            Option 2 · Auto Reels
           </button>
           <button
             type="button"
@@ -378,6 +389,20 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
               </button>
               <button
                 type="button"
+                onClick={() => setSection({ kind: "auto_option2" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "auto_option2"
+                    ? "bg-orange-600/20 text-orange-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Wand2 className="h-4 w-4 text-orange-400" />
+                  <span>Option 2 · Auto Reels → Content</span>
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSection({ kind: "capcut_filters" })}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                   section?.kind === "capcut_filters"
@@ -410,7 +435,12 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "batch_option1" ? (
+          {section?.kind === "auto_option2" ? (
+            <AutoPipelineRunner
+              onOpenContentTab={onOpenContentTab}
+              onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
+            />
+          ) : section?.kind === "batch_option1" ? (
             <BatchPresetRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}

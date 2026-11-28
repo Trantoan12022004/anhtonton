@@ -1,0 +1,318 @@
+from pathlib import Path
+import subprocess
+import sys
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core.config import get_settings
+from app.core.database import Base, get_db
+from app.main import create_app
+from app.modules.media.downloader import (
+    DownloadResult,
+    VideoDownloadError,
+    VideoDownloader,
+    get_video_downloader,
+)
+from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
+from app.modules.stories.cms_client import CmsApiClient, get_cms_client
+from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
+from app.modules.studio.auto_pipeline import (
+    compose_final_caption,
+    extract_story_url_from_caption,
+)
+
+
+def _make_sample_video(output_path: Path) -> None:
+    cfg = get_settings()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cfg.ffmpeg_path,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x7c3aed:s=360x640:d=1.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=stereo",
+        "-t",
+        "1.0",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        str(output_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"FFmpeg sample generation failed: {res.stderr}"
+
+
+class FakeDownloader(VideoDownloader):
+    def __init__(self, responses: dict[str, tuple[str, str] | Exception]) -> None:
+        super().__init__()
+        self.responses = responses
+
+    async def download_highest_quality(
+        self, url: str, output_dir: Path, stem_name: str, on_progress=None
+    ) -> DownloadResult:
+        entry = self.responses[url]
+        if isinstance(entry, Exception):
+            raise entry
+        title, caption = entry
+        out = (output_dir / f"{stem_name}.mp4").resolve()
+        _make_sample_video(out)
+        if on_progress:
+            on_progress(100.0, out.stat().st_size, out.stat().st_size)
+        return DownloadResult(saved_path=out, title=title, caption=caption, source_id=stem_name)
+
+
+class FakeStoryFetcher(StoryHttpFetcher):
+    def __init__(self, pages: dict[str, str]) -> None:
+        self.pages = pages
+
+    async def fetch_html(self, url: str, *, retries: int = 3, delay_seconds: float = 0.0) -> str:
+        if url not in self.pages:
+            raise RuntimeError(f"404 Not Found: {url}")
+        return self.pages[url]
+
+    async def download_image(self, url: str, dest_dir: Path, stem: str) -> Path | None:
+        return None
+
+
+class FakeAgyHelper(AgyCliHelper):
+    def check_status(self):
+        return {"available": False, "binary": "agy", "version": None, "error": None}
+
+
+class FakeCmsClient(CmsApiClient):
+    def __init__(self) -> None:
+        self.existing_series: list[dict] = []
+        self.posts_by_slug: dict[str, dict] = {}
+
+    async def fetch_metadata(self, api_base_url: str, api_token: str, *, author: str | None = None) -> dict:
+        return {"categories": [], "tags": [], "series": self.existing_series}
+
+    async def search_series(self, api_base_url: str, api_token: str, query_text: str | None = None) -> list[dict]:
+        return self.existing_series
+
+    async def create_series(self, api_base_url: str, api_token: str, payload: dict) -> dict:
+        rec = {
+            "id": 99,
+            "name": payload.get("title", "The Hidden Heir"),
+            "slug": payload.get("slug", "the-hidden-heir"),
+        }
+        self.existing_series.append(rec)
+        return rec
+
+    async def create_chapter_posts(self, api_base_url: str, api_token: str, payload: dict) -> list[dict]:
+        slug_base = payload.get("permalink", "the-hidden-heir")
+        series_id = payload.get("series_id", 99)
+        count = max(1, payload.get("content", "").count("<h2>CHAPTER "))
+        created = []
+        for i in range(1, count + 1):
+            slug = f"{slug_base}-ch-{i}"
+            pid = 500 + i
+            created.append(
+                {
+                    "postId": pid,
+                    "slug": slug,
+                    "link": f"https://cms.example.com/{slug}",
+                }
+            )
+        for idx, item in enumerate(created):
+            self.posts_by_slug[item["slug"]] = {
+                "currentPostId": item["postId"],
+                "series_id": series_id,
+                "content": f"<p>Chapter {idx + 1}</p>",
+                "prev_chapter": created[idx - 1]["slug"] if idx > 0 else None,
+                "next_chapter": created[idx + 1]["slug"] if idx + 1 < len(created) else None,
+            }
+        return created
+
+    async def fetch_post_by_slug(self, api_base_url: str, api_token: str, slug: str) -> dict:
+        return self.posts_by_slug[slug]
+
+
+def test_caption_url_extraction_and_final_caption_composition():
+    cap = (
+        "She thought the wedding was real, until she saw his secret text!\n"
+        "Read full story here: https://l.facebook.com/l.php?u=https%3A%2F%2Ftreeiq.net%2Fhidden-heir-ch-1%2F\n"
+        "#drama #story"
+    )
+    extracted = extract_story_url_from_caption(cap)
+    assert extracted == "https://treeiq.net/hidden-heir-ch-1/"
+
+    final_cap = compose_final_caption(cap, "https://cms.example.com/the-hidden-heir-ch-1")
+    assert "treeiq.net" not in final_cap
+    assert "l.facebook.com" not in final_cap
+    assert "She thought the wedding was real" in final_cap
+    assert final_cap.endswith("\nhttps://cms.example.com/the-hidden-heir-ch-1")
+
+
+def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
+    tmp_path, monkeypatch
+):
+    db_file = tmp_path / "auto_opt2_test.db"
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    reel_auto_ok = "https://www.facebook.com/reel/1001"
+    reel_missing_link = "https://www.facebook.com/reel/1002"
+    reel_dl_fail = "https://www.facebook.com/reel/1003"
+    story_ch1_url = "https://treeiq.net/the-hidden-heir-chapter-1/"
+
+    fake_html = """
+    <html><head><title>The Hidden Heir - Chapter 1</title></head>
+    <body>
+      <article>
+        <h1 class="entry-title">The Hidden Heir - Chapter 1</h1>
+        <div class="entry-content">
+          <p>Chapter 1: Midnight Vow</p>
+          <p>She walked out of the ballroom without looking back, leaving the diamond ring on the table.</p>
+          <p>Everyone stared in stunned silence as the doors swung shut behind her.</p>
+        </div>
+      </article>
+    </body></html>
+    """
+
+    fake_dl = FakeDownloader(
+        {
+            reel_auto_ok: (
+                "Reels Story 1",
+                f"Unbelievable plot twist at the wedding!\nFull link: {story_ch1_url}",
+            ),
+            reel_missing_link: (
+                "Reels Story 2",
+                "Amazing story without any URL inside caption!",
+            ),
+            reel_dl_fail: VideoDownloadError("Private or unavailable Reels video"),
+        }
+    )
+    fake_fetcher = FakeStoryFetcher({story_ch1_url: fake_html})
+    fake_cms = FakeCmsClient()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_video_downloader] = lambda: fake_dl
+    app.dependency_overrides[get_story_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_agy_helper] = lambda: FakeAgyHelper()
+    app.dependency_overrides[get_cms_client] = lambda: fake_cms
+
+    with TestClient(app) as client:
+        # Configure Story CMS token & disable NVENC for fast headless test
+        client.patch(
+            "/api/v1/stories/config",
+            json={
+                "api_base_url": "https://cms.example.com/api",
+                "api_token": "test-secret-token",
+                "ai_enabled": False,
+                "auto_download_images": False,
+                "auto_translate_en": False,
+            },
+        )
+        client.patch("/api/v1/studio/settings", json={"use_nvenc": False})
+
+        p1 = client.post("/api/v1/studio/presets", json={"name": "Style One", "zoom_percent": 108.0})
+        p2 = client.post("/api/v1/studio/presets", json={"name": "Style Two", "zoom_percent": 115.0})
+        pid1, pid2 = p1.json()["id"], p2.json()["id"]
+
+        # Start Option 2 Auto Pipeline with 3 Reels x 2 Presets
+        resp = client.post(
+            "/api/v1/studio/jobs/auto-pipeline?inline=true",
+            json={
+                "reels_urls": [reel_auto_ok, reel_missing_link, reel_dl_fail],
+                "preset_ids": [pid1, pid2],
+                "pause_before_scrape": False,
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        job = resp.json()
+        assert job["status"] == "waiting_input"
+        assert job["completed_items"] == 1
+        assert job["waiting_items"] == 1
+        assert job["failed_items"] == 1
+
+        it1, it2, it3 = job["items"]
+
+        # Item 1: Full auto succeeded end-to-end -> 2 rendered videos + 2 Content items
+        assert it1["status"] == "completed"
+        assert it1["extracted_story_url"] == story_ch1_url
+        assert it1["first_chapter_url"] == "https://cms.example.com/the-hidden-heir-ch-1"
+        assert it1["total_chapters"] == 1
+        assert len(it1["rendered_outputs"]) == 2
+        assert all(o["status"] == "completed" and o["content_item_id"] is not None for o in it1["rendered_outputs"])
+        assert story_ch1_url not in (it1["final_caption"] or "")
+        assert (it1["final_caption"] or "").endswith("https://cms.example.com/the-hidden-heir-ch-1")
+
+        # Item 2: Missing link in caption -> paused at waiting_story_url
+        assert it2["status"] == "waiting_story_url"
+        assert it2["extracted_story_url"] is None
+        assert it2["downloaded_video_path"] is not None
+
+        # Item 3: Download failed -> stopped immediately at download_failed
+        assert it3["status"] == "download_failed"
+        assert "Private or unavailable" in (it3["error_message"] or "")
+
+        # Now user supplies manual Chapter 1 link for Item 2 and clicks Resume!
+        res_resume = client.post(
+            f"/api/v1/studio/jobs/auto-pipeline/items/{it2['id']}/resume?inline=true",
+            json={
+                "first_chapter_url": "https://manual.example.com/story-2/chapter-1",
+                "total_chapters": 25,
+                "skip_scrape": True,
+            },
+        )
+        assert res_resume.status_code == 200, res_resume.text
+        it2_done = res_resume.json()
+        assert it2_done["status"] == "completed"
+        assert len(it2_done["rendered_outputs"]) == 2
+        assert (it2_done["final_caption"] or "").endswith(
+            "https://manual.example.com/story-2/chapter-1"
+        )
+
+        # Verify Tab Content now holds 4 independent Option 2 rows (2 for Reel 1 + 2 for Reel 2)
+        content_res = client.get(f"/api/v1/content?batch_id={job['batch_slug']}").json()
+        assert content_res["summary"]["option2_count"] == 4
+        assert len(content_res["items"]) == 4
+        for ci in content_res["items"]:
+            assert ci["origin_mode"] == "option2_auto"
+            assert ci["video_exists"] is True
+            assert ci["first_chapter_url"] in {
+                "https://cms.example.com/the-hidden-heir-ch-1",
+                "https://manual.example.com/story-2/chapter-1",
+            }
+            assert ci["first_chapter_url"] in ci["caption"]
+
+        # Job status should now be partial (2 completed, 1 download_failed, 0 waiting)
+        final_job = client.get(f"/api/v1/studio/jobs/auto-pipeline/{job['id']}").json()
+        assert final_job["status"] == "partial"
+        assert final_job["completed_items"] == 2
+        assert final_job["waiting_items"] == 0
+        assert final_job["failed_items"] == 1
+
+    engine.dispose()
+    get_settings.cache_clear()

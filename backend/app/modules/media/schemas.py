@@ -100,6 +100,7 @@ class DownloadItemOut(BaseModel):
     saved_filename: str | None = None
     saved_path: str | None = None
     title: str | None = None
+    caption: str | None = None
     error_message: str | None = None
     duration_seconds: float | None = None
     width: int | None = None
