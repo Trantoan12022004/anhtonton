@@ -7,6 +7,8 @@ from app.core.database import init_db
 from app.modules.analytics import models as _analytics_models  # noqa: F401
 from app.modules.analytics.router import router as analytics_router
 from app.modules.analytics.scheduler import analytics_scheduler
+from app.modules.content import models as _content_models  # noqa: F401
+from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router
@@ -54,6 +56,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(facebook_router, prefix="/api/v1")
     application.include_router(analytics_router, prefix="/api/v1")
+    application.include_router(content_router, prefix="/api/v1")
     application.include_router(media_router, prefix="/api/v1")
     application.include_router(stories_router, prefix="/api/v1")
     application.include_router(studio_router, prefix="/api/v1")
