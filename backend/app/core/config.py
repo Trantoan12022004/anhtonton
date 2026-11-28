@@ -88,6 +88,30 @@ class Settings(BaseSettings):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    @property
+    def resolved_studio_icons_dir(self) -> Path:
+        path = self.resolved_studio_dir / "icons"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_outros_dir(self) -> Path:
+        path = self.resolved_studio_dir / "outros"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_outputs_dir(self) -> Path:
+        path = self.resolved_studio_dir / "outputs"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_studio_tools_dir(self) -> Path:
+        path = (BACKEND_ROOT / "tools").resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
 
 @lru_cache
 def get_settings() -> Settings:

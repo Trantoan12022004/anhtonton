@@ -1,5 +1,16 @@
 import { apiDelete, apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../../../shared/api/client";
-import type { CapcutScanResult, ColorFilterItem, StudioSettings } from "./types";
+import type {
+  CapcutScanResult,
+  ColorFilterItem,
+  IconAssetItem,
+  OutroAssetItem,
+  PresetTestRenderResult,
+  RealesrganInstallResult,
+  StudioPresetItem,
+  StudioPresetPayload,
+  StudioSettings,
+  TestRenderJobStatus,
+} from "./types";
 
 export function fetchStudioSettings(): Promise<StudioSettings> {
   return apiGet<StudioSettings>("/studio/settings");
@@ -7,6 +18,10 @@ export function fetchStudioSettings(): Promise<StudioSettings> {
 
 export function updateStudioSettings(capcutCacheDir: string): Promise<StudioSettings> {
   return apiPatch<StudioSettings>("/studio/settings", { capcut_cache_dir: capcutCacheDir });
+}
+
+export function installRealesrganTool(): Promise<RealesrganInstallResult> {
+  return apiPost<RealesrganInstallResult>("/studio/tools/install-realesrgan");
 }
 
 export function fetchColorFilters(params?: {
@@ -59,4 +74,129 @@ export async function importCustomFilter(params: {
 
 export function deleteColorFilter(filterId: number): Promise<void> {
   return apiDelete(`/studio/filters/${filterId}`);
+}
+
+// --- Icon Library ---
+
+export function fetchStudioIcons(): Promise<IconAssetItem[]> {
+  return apiGet<IconAssetItem[]>("/studio/icons");
+}
+
+export async function uploadStudioIcon(params: {
+  name: string;
+  file: File;
+  removeBg: boolean;
+}): Promise<IconAssetItem> {
+  const baseUrl = await getBackendBaseUrl();
+  const form = new FormData();
+  form.append("name", params.name);
+  form.append("remove_bg", params.removeBg ? "true" : "false");
+  form.append("file", params.file);
+
+  const resp = await fetch(`${baseUrl}/api/v1/studio/icons`, {
+    method: "POST",
+    body: form,
+  });
+  if (!resp.ok) {
+    let detail = resp.statusText;
+    try {
+      const parsed = (await resp.json()) as { detail?: string };
+      if (parsed.detail) detail = parsed.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail || `Upload icon failed (${resp.status})`);
+  }
+  return (await resp.json()) as IconAssetItem;
+}
+
+export function deleteStudioIcon(iconId: number): Promise<void> {
+  return apiDelete(`/studio/icons/${iconId}`);
+}
+
+// --- Video Outro Library ---
+
+export function fetchStudioOutros(): Promise<OutroAssetItem[]> {
+  return apiGet<OutroAssetItem[]>("/studio/outros");
+}
+
+export async function uploadStudioOutro(params: {
+  name: string;
+  file: File;
+}): Promise<OutroAssetItem> {
+  const baseUrl = await getBackendBaseUrl();
+  const form = new FormData();
+  form.append("name", params.name);
+  form.append("file", params.file);
+
+  const resp = await fetch(`${baseUrl}/api/v1/studio/outros`, {
+    method: "POST",
+    body: form,
+  });
+  if (!resp.ok) {
+    let detail = resp.statusText;
+    try {
+      const parsed = (await resp.json()) as { detail?: string };
+      if (parsed.detail) detail = parsed.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail || `Upload outro failed (${resp.status})`);
+  }
+  return (await resp.json()) as OutroAssetItem;
+}
+
+export function deleteStudioOutro(outroId: number): Promise<void> {
+  return apiDelete(`/studio/outros/${outroId}`);
+}
+
+// --- Studio Presets ---
+
+export function fetchStudioPresets(): Promise<StudioPresetItem[]> {
+  return apiGet<StudioPresetItem[]>("/studio/presets");
+}
+
+export function createStudioPreset(payload: StudioPresetPayload): Promise<StudioPresetItem> {
+  return apiPost<StudioPresetItem>("/studio/presets", payload);
+}
+
+export function updateStudioPreset(
+  presetId: number,
+  payload: Partial<StudioPresetPayload>,
+): Promise<StudioPresetItem> {
+  return apiPatch<StudioPresetItem>(`/studio/presets/${presetId}`, payload);
+}
+
+export function duplicateStudioPreset(presetId: number): Promise<StudioPresetItem> {
+  return apiPost<StudioPresetItem>(`/studio/presets/${presetId}/duplicate`);
+}
+
+export function deleteStudioPreset(presetId: number): Promise<void> {
+  return apiDelete(`/studio/presets/${presetId}`);
+}
+
+export function testRenderStudioPreset(
+  presetId: number,
+  videoPath: string,
+  maxDurationSeconds?: number,
+): Promise<PresetTestRenderResult> {
+  return apiPost<PresetTestRenderResult>(`/studio/presets/${presetId}/test-render`, {
+    video_path: videoPath,
+    max_duration_seconds: maxDurationSeconds ?? null,
+  });
+}
+
+export function startPresetTestRenderJob(
+  presetId: number,
+  videoPath: string,
+  maxDurationSeconds?: number,
+): Promise<TestRenderJobStatus> {
+  return apiPost<TestRenderJobStatus>(`/studio/presets/${presetId}/test-render-jobs`, {
+    video_path: videoPath,
+    max_duration_seconds: maxDurationSeconds ?? null,
+  });
+}
+
+export function fetchTestRenderJobStatus(jobId: string): Promise<TestRenderJobStatus> {
+  return apiGet<TestRenderJobStatus>(`/studio/test-render-jobs/${jobId}`);
 }
