@@ -3,6 +3,7 @@ import type {
   CapcutScanResult,
   ColorFilterItem,
   IconAssetItem,
+  OutroAssetItem,
   PresetTestRenderResult,
   RealesrganInstallResult,
   StudioPresetItem,
@@ -111,6 +112,42 @@ export async function uploadStudioIcon(params: {
 
 export function deleteStudioIcon(iconId: number): Promise<void> {
   return apiDelete(`/studio/icons/${iconId}`);
+}
+
+// --- Video Outro Library ---
+
+export function fetchStudioOutros(): Promise<OutroAssetItem[]> {
+  return apiGet<OutroAssetItem[]>("/studio/outros");
+}
+
+export async function uploadStudioOutro(params: {
+  name: string;
+  file: File;
+}): Promise<OutroAssetItem> {
+  const baseUrl = await getBackendBaseUrl();
+  const form = new FormData();
+  form.append("name", params.name);
+  form.append("file", params.file);
+
+  const resp = await fetch(`${baseUrl}/api/v1/studio/outros`, {
+    method: "POST",
+    body: form,
+  });
+  if (!resp.ok) {
+    let detail = resp.statusText;
+    try {
+      const parsed = (await resp.json()) as { detail?: string };
+      if (parsed.detail) detail = parsed.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail || `Upload outro failed (${resp.status})`);
+  }
+  return (await resp.json()) as OutroAssetItem;
+}
+
+export function deleteStudioOutro(outroId: number): Promise<void> {
+  return apiDelete(`/studio/outros/${outroId}`);
 }
 
 // --- Studio Presets ---

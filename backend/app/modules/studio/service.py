@@ -32,6 +32,7 @@ from app.modules.studio.lut_utils import (
 from app.modules.studio.models import (
     StudioColorFilter,
     StudioIconAsset,
+    StudioOutroAsset,
     StudioPreset,
     StudioSettings,
 )
@@ -45,6 +46,7 @@ from app.modules.studio.schemas import (
     CapcutScanResultOut,
     ColorFilterOut,
     IconAssetOut,
+    OutroAssetOut,
     PresetTestRenderOut,
     PresetTestRenderRequest,
     RealesrganInstallOut,
@@ -552,6 +554,94 @@ def delete_icon_asset(db: Session, icon_id: int) -> None:
     p.unlink(missing_ok=True)
 
 
+# --- Video Outro Library ---
+
+
+def _serialize_outro(row: StudioOutroAsset) -> OutroAssetOut:
+    p = Path(row.file_path)
+    ver = ""
+    if p.is_file():
+        st = p.stat()
+        ver = f"&v={st.st_mtime_ns}_{st.st_size}"
+    encoded_p = quote(str(p), safe="")
+    return OutroAssetOut(
+        id=row.id,
+        name=row.name,
+        file_path=row.file_path,
+        duration_seconds=row.duration_seconds,
+        width=row.width,
+        height=row.height,
+        size_bytes=row.size_bytes,
+        thumbnail_url=f"/api/v1/media/videos/thumbnail?path={encoded_p}{ver}",
+        stream_url=f"/api/v1/media/videos/stream?path={encoded_p}{ver}",
+        created_at=row.created_at,
+    )
+
+
+def list_outro_assets(db: Session) -> list[OutroAssetOut]:
+    rows = db.execute(select(StudioOutroAsset).order_by(desc(StudioOutroAsset.id))).scalars().all()
+    return [_serialize_outro(r) for r in rows]
+
+
+def get_outro_or_404(db: Session, outro_id: int) -> StudioOutroAsset:
+    row = db.execute(select(StudioOutroAsset).where(StudioOutroAsset.id == outro_id)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy video Outro.")
+    return row
+
+
+def upload_outro_asset(
+    db: Session,
+    *,
+    name: str,
+    original_filename: str,
+    raw_bytes: bytes,
+) -> OutroAssetOut:
+    cleaned = name.strip() or Path(original_filename or "Outro").stem or "Outro"
+    ext = Path(original_filename or ".mp4").suffix.lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Video Outro phải có định dạng .mp4, .mov, .mkv, .webm hoặc .m4v.",
+        )
+    if len(raw_bytes) < 512:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File video Outro rỗng hoặc hỏng.")
+
+    cfg = get_settings()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    dest = (cfg.resolved_studio_outros_dir / f"{slugify_filter(cleaned, 40)}_{stamp}{ext}").resolve()
+    dest.write_bytes(raw_bytes)
+
+    meta = probe_video_metadata(dest, cfg.ffprobe_path)
+    if meta.duration_seconds is None and meta.width is None:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không đọc được thông tin video từ file Outro vừa tải lên.",
+        )
+
+    row = StudioOutroAsset(
+        name=cleaned,
+        file_path=str(dest),
+        duration_seconds=meta.duration_seconds,
+        width=meta.width,
+        height=meta.height,
+        size_bytes=dest.stat().st_size,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _serialize_outro(row)
+
+
+def delete_outro_asset(db: Session, outro_id: int) -> None:
+    row = get_outro_or_404(db, outro_id)
+    p = Path(row.file_path)
+    db.delete(row)
+    db.commit()
+    p.unlink(missing_ok=True)
+
+
 # --- Studio Presets ---
 
 
@@ -578,10 +668,14 @@ def _parse_overlays(raw_json: str | None) -> list[CanvasOverlayItem]:
 def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
     filter_name: str | None = None
     if row.filter_id is not None:
-        flt = db.execute(
+        filter_name = db.execute(
             select(StudioColorFilter.name).where(StudioColorFilter.id == row.filter_id)
         ).scalar_one_or_none()
-        filter_name = flt
+    outro_name: str | None = None
+    if row.outro_id is not None:
+        outro_name = db.execute(
+            select(StudioOutroAsset.name).where(StudioOutroAsset.id == row.outro_id)
+        ).scalar_one_or_none()
     return StudioPresetOut(
         id=row.id,
         name=row.name,
@@ -589,6 +683,8 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
         filter_id=row.filter_id,
         filter_name=filter_name,
         filter_intensity=row.filter_intensity,
+        outro_id=row.outro_id,
+        outro_name=outro_name,
         zoom_percent=row.zoom_percent,
         offset_y_percent=row.offset_y_percent,
         background_mode=row.background_mode,
@@ -623,11 +719,14 @@ def get_preset_out(db: Session, preset_id: int) -> StudioPresetOut:
 def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
     if payload.filter_id is not None:
         get_filter_or_404(db, payload.filter_id)
+    if payload.outro_id is not None:
+        get_outro_or_404(db, payload.outro_id)
     row = StudioPreset(
         name=payload.name.strip(),
         description=(payload.description or "").strip() or None,
         filter_id=payload.filter_id,
         filter_intensity=payload.filter_intensity,
+        outro_id=payload.outro_id,
         zoom_percent=payload.zoom_percent,
         offset_y_percent=payload.offset_y_percent,
         background_mode=payload.background_mode,
@@ -658,6 +757,11 @@ def update_preset(db: Session, preset_id: int, payload: StudioPresetUpdate) -> S
         row.filter_id = payload.filter_id
     if payload.filter_intensity is not None:
         row.filter_intensity = payload.filter_intensity
+    if payload.clear_outro:
+        row.outro_id = None
+    elif payload.outro_id is not None:
+        get_outro_or_404(db, payload.outro_id)
+        row.outro_id = payload.outro_id
     if payload.zoom_percent is not None:
         row.zoom_percent = payload.zoom_percent
     if payload.offset_y_percent is not None:
@@ -690,6 +794,7 @@ def duplicate_preset(db: Session, preset_id: int) -> StudioPresetOut:
         description=src.description,
         filter_id=src.filter_id,
         filter_intensity=src.filter_intensity,
+        outro_id=src.outro_id,
         zoom_percent=src.zoom_percent,
         offset_y_percent=src.offset_y_percent,
         background_mode=src.background_mode,
@@ -737,6 +842,14 @@ def build_render_spec_from_preset(
             if Path(ico.file_path).is_file():
                 icon_map[ico.id] = Path(ico.file_path)
 
+    outro_path: Path | None = None
+    if preset.outro_id is not None:
+        outro_row = db.execute(
+            select(StudioOutroAsset).where(StudioOutroAsset.id == preset.outro_id)
+        ).scalar_one_or_none()
+        if outro_row and Path(outro_row.file_path).is_file():
+            outro_path = Path(outro_row.file_path)
+
     return RenderPresetSpec(
         filter_cube_path=lut_path,
         filter_intensity=preset.filter_intensity,
@@ -751,6 +864,7 @@ def build_render_spec_from_preset(
         subtitle_config=_parse_subtitle_cfg(preset.subtitle_config_json),
         overlays=overlays,
         icon_paths_by_id=icon_map,
+        outro_video_path=outro_path,
         realesrgan_bin_path=st.realesrgan_bin_path,
         use_nvenc=bool(st.use_nvenc),
         max_duration_seconds=max_duration_seconds,

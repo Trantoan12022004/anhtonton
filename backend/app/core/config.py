@@ -95,6 +95,12 @@ class Settings(BaseSettings):
         return path
 
     @property
+    def resolved_studio_outros_dir(self) -> Path:
+        path = self.resolved_studio_dir / "outros"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
     def resolved_studio_outputs_dir(self) -> Path:
         path = self.resolved_studio_dir / "outputs"
         path.mkdir(parents=True, exist_ok=True)

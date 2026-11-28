@@ -9,6 +9,7 @@ from app.modules.studio.schemas import (
     CapcutScanResultOut,
     ColorFilterOut,
     IconAssetOut,
+    OutroAssetOut,
     PresetTestRenderOut,
     PresetTestRenderRequest,
     RealesrganInstallOut,
@@ -156,6 +157,35 @@ def get_icon_image(
 @router.delete("/icons/{icon_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_icon(icon_id: int, db: Session = Depends(get_db)) -> Response:
     service.delete_icon_asset(db, icon_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Video Outro Library ---
+
+
+@router.get("/outros", response_model=list[OutroAssetOut])
+def get_outros(db: Session = Depends(get_db)) -> list[OutroAssetOut]:
+    return service.list_outro_assets(db)
+
+
+@router.post("/outros", response_model=OutroAssetOut, status_code=status.HTTP_201_CREATED)
+async def post_upload_outro(
+    name: str = Form(default=""),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> OutroAssetOut:
+    raw = await file.read()
+    return service.upload_outro_asset(
+        db,
+        name=name,
+        original_filename=file.filename or "outro.mp4",
+        raw_bytes=raw,
+    )
+
+
+@router.delete("/outros/{outro_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_outro(outro_id: int, db: Session = Depends(get_db)) -> Response:
+    service.delete_outro_asset(db, outro_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

@@ -242,6 +242,37 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
             assert r_poll.status_code == 200
             assert r_poll.json()["progress_percent"] == 100.0
 
+            # 6c. Upload a 2-second Video Outro, attach to preset, and verify concatenated duration (~4s)
+            outro_mp4 = _create_sample_vertical_mp4(tmp_path / "outro_src.mp4")
+            r_outro = client.post(
+                "/api/v1/studio/outros",
+                data={"name": "CTA Outro"},
+                files={"file": ("cta_outro.mp4", outro_mp4.read_bytes(), "video/mp4")},
+            )
+            assert r_outro.status_code == 201, r_outro.text
+            outro_id = r_outro.json()["id"]
+            assert r_outro.json()["duration_seconds"] is not None
+
+            r_attach = client.patch(
+                f"/api/v1/studio/presets/{preset_id}",
+                json={"outro_id": outro_id, "speed": 1.0},
+            )
+            assert r_attach.status_code == 200
+            assert r_attach.json()["outro_id"] == outro_id
+            assert r_attach.json()["outro_name"] == "CTA Outro"
+
+            r_outro_job = client.post(
+                f"/api/v1/studio/presets/{preset_id}/test-render-jobs?inline=true",
+                json={"video_path": str(sample_mp4)},
+            )
+            assert r_outro_job.status_code == 202, r_outro_job.text
+            outro_res = r_outro_job.json()["result"]
+            assert outro_res is not None
+            # 2s main + 2s outro -> ~4.0s total duration
+            assert (outro_res["duration_seconds"] or 0) >= 3.5
+
+            assert client.delete(f"/api/v1/studio/outros/{outro_id}").status_code == 204
+
             # 7. Cleanup delete
             assert client.delete(f"/api/v1/studio/presets/{dup_id}").status_code == 204
             assert client.delete(f"/api/v1/studio/icons/{icon_id}").status_code == 204

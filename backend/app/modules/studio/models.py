@@ -54,6 +54,19 @@ class StudioIconAsset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class StudioOutroAsset(Base):
+    __tablename__ = "studio_outro_assets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class StudioPreset(Base):
     __tablename__ = "studio_presets"
 
@@ -65,6 +78,10 @@ class StudioPreset(Base):
         Integer, ForeignKey("studio_color_filters.id", ondelete="SET NULL"), nullable=True, index=True
     )
     filter_intensity: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
+
+    outro_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("studio_outro_assets.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     zoom_percent: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
     offset_y_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)

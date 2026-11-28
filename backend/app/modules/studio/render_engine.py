@@ -33,6 +33,7 @@ class RenderPresetSpec:
     subtitle_config: SubtitleConfigSchema | None = None
     overlays: list[CanvasOverlayItem] | None = None
     icon_paths_by_id: dict[int, Path] | None = None
+    outro_video_path: Path | None = None
     realesrgan_bin_path: str | None = None
     use_nvenc: bool = True
     max_duration_seconds: float | None = None
@@ -296,11 +297,14 @@ def render_video_with_preset(
     # Allocate progress budget cleanly across active stages
     has_ai = spec.enhance_mode == "ai_realesrgan"
     has_sub = bool(spec.subtitle_enabled)
-    ai_start, ai_span = 4.0, (42.0 if has_ai else 0.0)
+    has_outro = bool(spec.outro_video_path and spec.outro_video_path.is_file())
+    ai_start, ai_span = 4.0, (38.0 if has_ai else 0.0)
     sub_start = ai_start + ai_span
-    sub_span = 26.0 if has_sub else 0.0
+    sub_span = 24.0 if has_sub else 0.0
+    outro_span = 16.0 if has_outro else 0.0
     enc_start = sub_start + sub_span
-    enc_span = max(20.0, 98.0 - enc_start)
+    enc_span = max(18.0, 98.0 - outro_span - enc_start)
+    outro_start = enc_start + enc_span
 
     # Keep even dimensions; if hd_fast is enabled on low-res vertical source (<1080w), upscale cleanly to 1080w
     target_w = src_w - (src_w % 2)
@@ -491,6 +495,8 @@ def render_video_with_preset(
         if spec.max_duration_seconds and (expected_out_dur <= 0 or spec.max_duration_seconds < expected_out_dur):
             expected_out_dur = spec.max_duration_seconds
 
+        main_target_path = (tmp_dir / "main_rendered.mp4") if has_outro else output_video
+
         def _run_encode_with_progress(codec: str) -> tuple[int, str]:
             if codec == "h264_nvenc":
                 v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
@@ -515,9 +521,9 @@ def render_video_with_preset(
                 *duration_args,
                 "-movflags",
                 "+faststart",
-                str(output_video),
+                str(main_target_path),
             ]
-            _emit(enc_start, f"Đang xuất video ({codec})...")
+            _emit(enc_start, f"Đang xuất video chính ({codec})...")
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -540,22 +546,120 @@ def render_video_with_preset(
                                 last_pct = pct
                                 _emit(pct, f"Đang xuất video ({codec}) — {int(round(pct))}%")
                     elif line == "progress=end":
-                        _emit(98.5, "Đang hoàn tất file MP4...")
+                        _emit(enc_start + enc_span, "Hoàn tất video chính...")
             _, stderr_txt = proc.communicate(timeout=120)
             return proc.returncode, (stderr_txt or "").strip()
 
         encoder_used = "libx264"
         if spec.use_nvenc and is_nvenc_available(ffmpeg_path):
             rc, err_msg = _run_encode_with_progress("h264_nvenc")
-            if rc == 0 and output_video.is_file() and output_video.stat().st_size > 1000:
+            if rc == 0 and main_target_path.is_file() and main_target_path.stat().st_size > 1000:
                 encoder_used = "h264_nvenc"
             else:
                 rc, err_msg = _run_encode_with_progress("libx264")
         else:
             rc, err_msg = _run_encode_with_progress("libx264")
 
-        if rc != 0 or not output_video.is_file():
+        if rc != 0 or not main_target_path.is_file():
             raise RuntimeError(f"FFmpeg render video thất bại: {err_msg or 'lỗi không xác định'}")
+
+        # Step 5: Append Outro video to the end (normalizing resolution, fps, and audio tracks)
+        if has_outro and spec.outro_video_path is not None:
+            _emit(outro_start, "Đang ghép video Outro vào cuối...")
+            main_meta = probe_video_metadata(main_target_path, ffprobe_path)
+            outro_meta = probe_video_metadata(spec.outro_video_path, ffprobe_path)
+            main_dur = max(0.1, float(main_meta.duration_seconds or expected_out_dur or 1.0))
+            outro_dur = max(0.1, float(outro_meta.duration_seconds or 1.0))
+            total_concat_dur = main_dur + outro_dur
+            out_fps = round(float(main_meta.fps or src_fps or 30.0), 3)
+
+            main_has_audio = _has_audio_stream(ffprobe_path, main_target_path)
+            outro_has_audio = _has_audio_stream(ffprobe_path, spec.outro_video_path)
+
+            concat_parts: list[str] = [
+                f"[0:v]scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={out_fps},format=yuv420p[v0]",
+                f"[1:v]scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={out_fps},format=yuv420p[v1]",
+            ]
+            if main_has_audio:
+                concat_parts.append("[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a0]")
+            else:
+                concat_parts.append(f"anullsrc=r=44100:cl=stereo:d={main_dur:.3f}[a0]")
+
+            if outro_has_audio:
+                concat_parts.append("[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a1]")
+            else:
+                concat_parts.append(f"anullsrc=r=44100:cl=stereo:d={outro_dur:.3f}[a1]")
+
+            concat_parts.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][ac]")
+            concat_graph = ";".join(concat_parts)
+
+            def _run_concat(codec: str) -> tuple[int, str]:
+                if codec == "h264_nvenc":
+                    v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
+                else:
+                    v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+                c_cmd = [
+                    ffmpeg_path,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-progress",
+                    "pipe:1",
+                    "-nostats",
+                    "-i",
+                    str(main_target_path),
+                    "-i",
+                    str(spec.outro_video_path),
+                    "-filter_complex",
+                    concat_graph,
+                    "-map",
+                    "[vc]",
+                    "-map",
+                    "[ac]",
+                    *v_args,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(output_video),
+                ]
+                proc = subprocess.Popen(
+                    c_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                )
+                last_pct = outro_start
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if line.startswith("out_time_us=") and total_concat_dur > 0.1:
+                            val_str = line.split("=", 1)[1].strip()
+                            if val_str.isdigit():
+                                frac = min(1.0, max(0.0, (int(val_str) / 1_000_000.0) / total_concat_dur))
+                                pct = outro_start + outro_span * frac
+                                if pct - last_pct >= 1.0 or frac >= 0.99:
+                                    last_pct = pct
+                                    _emit(pct, f"Đang ghép Outro — {int(round(pct))}%")
+                _, stderr_txt = proc.communicate(timeout=180)
+                return proc.returncode, (stderr_txt or "").strip()
+
+            c_rc, c_err = _run_concat(encoder_used)
+            if (c_rc != 0 or not output_video.is_file()) and encoder_used == "h264_nvenc":
+                c_rc, c_err = _run_concat("libx264")
+                if c_rc == 0:
+                    encoder_used = "libx264"
+            if c_rc != 0 or not output_video.is_file():
+                raise RuntimeError(f"FFmpeg ghép video Outro thất bại: {c_err or 'lỗi không xác định'}")
 
     _emit(100.0, "Render hoàn tất!")
     return RenderVideoResult(

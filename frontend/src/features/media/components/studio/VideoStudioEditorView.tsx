@@ -25,10 +25,12 @@ import type { VideoFileItem } from "../../../../shared/components/media";
 import {
   createStudioPreset,
   deleteStudioIcon,
+  deleteStudioOutro,
   deleteStudioPreset,
   duplicateStudioPreset,
   fetchColorFilters,
   fetchStudioIcons,
+  fetchStudioOutros,
   fetchStudioPresets,
   fetchStudioSettings,
   fetchTestRenderJobStatus,
@@ -36,6 +38,7 @@ import {
   startPresetTestRenderJob,
   updateStudioPreset,
   uploadStudioIcon,
+  uploadStudioOutro,
 } from "./api";
 import type {
   BackgroundMode,
@@ -110,12 +113,13 @@ const DEFAULT_SUBTITLE_CFG: SubtitleConfig = {
   max_words_per_line: 4,
 };
 
-function makeEmptyDraft(): StudioPresetPayload {
+function makeEmptyDraft(defaultName = "Preset mới"): StudioPresetPayload {
   return {
-    name: "Preset mới",
+    name: defaultName,
     description: "",
     filter_id: null,
     filter_intensity: 100,
+    outro_id: null,
     zoom_percent: 100,
     offset_y_percent: 0,
     background_mode: "blur",
@@ -135,6 +139,7 @@ function presetToDraft(p: StudioPresetItem): StudioPresetPayload {
     description: p.description ?? "",
     filter_id: p.filter_id,
     filter_intensity: p.filter_intensity,
+    outro_id: p.outro_id,
     zoom_percent: p.zoom_percent,
     offset_y_percent: p.offset_y_percent,
     background_mode: p.background_mode,
@@ -160,6 +165,8 @@ function hexWithOpacity(hex: string | null | undefined, opacity: number): string
 export function VideoStudioEditorView() {
   const queryClient = useQueryClient();
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const presetNameInputRef = useRef<HTMLInputElement | null>(null);
+  const hasInitializedPresetRef = useRef(false);
 
   const [backendUrl, setBackendUrl] = useState("http://127.0.0.1:8765");
   const [activeTab, setActiveTab] = useState<EditorPanelTab>("filter");
@@ -180,6 +187,10 @@ export function VideoStudioEditorView() {
   const [iconName, setIconName] = useState("");
   const [iconFile, setIconFile] = useState<File | null>(null);
   const [iconRemoveBg, setIconRemoveBg] = useState(true);
+
+  // Outro upload state
+  const [outroName, setOutroName] = useState("");
+  const [outroFile, setOutroFile] = useState<File | null>(null);
 
   useEffect(() => {
     void getBackendBaseUrl().then((url) => setBackendUrl(url.replace(/\/+$/, "")));
@@ -210,6 +221,11 @@ export function VideoStudioEditorView() {
     queryFn: fetchStudioIcons,
   });
 
+  const outrosQuery = useQuery({
+    queryKey: ["studio-outros"],
+    queryFn: fetchStudioOutros,
+  });
+
   const videosQuery = useQuery({
     queryKey: ["media-videos", "reels_download_studio_sample"],
     queryFn: () => fetchVideos({ folderSlug: "reels_download", sortBy: "newest" }),
@@ -218,6 +234,7 @@ export function VideoStudioEditorView() {
   const filters = filtersQuery.data ?? [];
   const presets = presetsQuery.data ?? [];
   const icons = iconsQuery.data ?? [];
+  const outros = outrosQuery.data ?? [];
   const sampleVideos = videosQuery.data?.videos ?? [];
   const st = settingsQuery.data;
 
@@ -228,13 +245,16 @@ export function VideoStudioEditorView() {
     }
   }, [sampleVideoPath, sampleVideos]);
 
-  // Auto-load first saved preset on mount
+  // Auto-load first saved preset ONCE on initial mount (never override when user clicks "+ Mới")
   useEffect(() => {
-    if (editingPresetId === null && presets.length > 0 && draft.name === "Preset mới" && draft.overlays.length === 0) {
-      setEditingPresetId(presets[0].id);
-      setDraft(presetToDraft(presets[0]));
+    if (!hasInitializedPresetRef.current && presetsQuery.isSuccess) {
+      hasInitializedPresetRef.current = true;
+      if (presets.length > 0) {
+        setEditingPresetId(presets[0].id);
+        setDraft(presetToDraft(presets[0]));
+      }
     }
-  }, [presets, editingPresetId, draft.name, draft.overlays.length]);
+  }, [presetsQuery.isSuccess, presets]);
 
   const savePresetMutation = useMutation({
     mutationFn: async () => {
@@ -242,6 +262,7 @@ export function VideoStudioEditorView() {
         return updateStudioPreset(editingPresetId, {
           ...draft,
           clear_filter: draft.filter_id === null,
+          clear_outro: draft.outro_id === null,
         });
       }
       return createStudioPreset(draft);
@@ -300,6 +321,29 @@ export function VideoStudioEditorView() {
     },
   });
 
+  const uploadOutroMutation = useMutation({
+    mutationFn: uploadStudioOutro,
+    onSuccess: (created) => {
+      setOutroName("");
+      setOutroFile(null);
+      setDraft((prev) => ({ ...prev, outro_id: created.id }));
+      setBanner({
+        tone: "ok",
+        text: `Đã tải lên Video Outro '${created.name}' và gắn vào Preset hiện tại.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-outros"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const deleteOutroMutation = useMutation({
+    mutationFn: deleteStudioOutro,
+    onSuccess: (_d, deletedId) => {
+      setDraft((prev) => (prev.outro_id === deletedId ? { ...prev, outro_id: null } : prev));
+      void queryClient.invalidateQueries({ queryKey: ["studio-outros"] });
+    },
+  });
+
   const installEsrganMutation = useMutation({
     mutationFn: installRealesrganTool,
     onSuccess: (res) => {
@@ -319,6 +363,7 @@ export function VideoStudioEditorView() {
           ? await updateStudioPreset(editingPresetId, {
               ...draft,
               clear_filter: draft.filter_id === null,
+              clear_outro: draft.outro_id === null,
             })
           : await createStudioPreset(draft);
       setEditingPresetId(saved.id);
@@ -643,9 +688,18 @@ export function VideoStudioEditorView() {
               <button
                 type="button"
                 onClick={() => {
+                  hasInitializedPresetRef.current = true;
                   setEditingPresetId(null);
-                  setDraft(makeEmptyDraft());
+                  setDraft(makeEmptyDraft(`Preset ${presets.length + 1}`));
                   setSelectedOverlayId(null);
+                  setBanner({
+                    tone: "ok",
+                    text: "Đang tạo Preset mới — chỉnh thông số trên Canvas rồi bấm 'Lưu Preset'.",
+                  });
+                  setTimeout(() => {
+                    presetNameInputRef.current?.focus();
+                    presetNameInputRef.current?.select();
+                  }, 30);
                 }}
                 className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
               >
@@ -700,6 +754,11 @@ export function VideoStudioEditorView() {
                         )}
                         {p.subtitle_enabled && (
                           <span className="rounded bg-sky-500/15 px-1 py-0.5 text-sky-300">Sub EN</span>
+                        )}
+                        {p.outro_name && (
+                          <span className="rounded bg-fuchsia-500/15 px-1 py-0.5 text-fuchsia-300">
+                            + Outro
+                          </span>
                         )}
                       </div>
                     </button>
@@ -785,6 +844,7 @@ export function VideoStudioEditorView() {
           {/* Preset Name + Save / Test Render Bar */}
           <div className="flex w-full flex-wrap items-center gap-2">
             <input
+              ref={presetNameInputRef}
               type="text"
               value={draft.name}
               onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))}
@@ -798,11 +858,7 @@ export function VideoStudioEditorView() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" />
-              {savePresetMutation.isPending
-                ? "Đang lưu..."
-                : editingPresetId !== null
-                  ? "Cập nhật Preset"
-                  : "Lưu Preset mới"}
+              {savePresetMutation.isPending ? "Đang lưu..." : "Lưu Preset"}
             </button>
             <button
               type="button"
@@ -1202,6 +1258,11 @@ export function VideoStudioEditorView() {
                   Y {draft.offset_y_percent > 0 ? `+${draft.offset_y_percent}` : draft.offset_y_percent}%
                 </span>
               )}
+              {draft.outro_id != null && (
+                <span className="rounded bg-fuchsia-600/85 px-1.5 py-0.5 font-medium text-white">
+                  + Outro
+                </span>
+              )}
             </div>
           </div>
 
@@ -1426,6 +1487,151 @@ export function VideoStudioEditorView() {
                         {sp}x
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                {/* Video Outro Upload & Picker */}
+                <div className="space-y-2.5 border-t border-zinc-800 pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-fuchsia-300">
+                      Video Outro (ghép tự động vào cuối)
+                    </span>
+                    {draft.outro_id != null && (
+                      <button
+                        type="button"
+                        onClick={() => setDraft((p) => ({ ...p, outro_id: null }))}
+                        className="text-[10px] text-zinc-400 hover:text-rose-300"
+                      >
+                        Bỏ gắn Outro
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Upload new Outro */}
+                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                    <input
+                      type="file"
+                      accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.mkv,.webm"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] ?? null;
+                        setOutroFile(f);
+                        if (f && !outroName.trim()) {
+                          setOutroName(f.name.replace(/\.[^.]+$/, ""));
+                        }
+                      }}
+                      className="block w-full text-[11px] text-zinc-300 file:mr-2 file:rounded file:border-0 file:bg-zinc-800 file:px-2.5 file:py-1 file:text-[11px] file:text-white"
+                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={outroName}
+                        onChange={(e) => setOutroName(e.target.value)}
+                        placeholder="Tên đoạn Outro..."
+                        className="flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={!outroFile || uploadOutroMutation.isPending}
+                        onClick={() => {
+                          if (!outroFile) return;
+                          uploadOutroMutation.mutate({
+                            name: outroName.trim() || outroFile.name.replace(/\.[^.]+$/, ""),
+                            file: outroFile,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded bg-fuchsia-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                      >
+                        <Upload className="h-3 w-3" />
+                        {uploadOutroMutation.isPending ? "Đang tải..." : "Tải Outro"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Saved Outros List */}
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setDraft((p) => ({ ...p, outro_id: null }))}
+                      className={`w-full rounded-lg border px-2.5 py-1.5 text-left text-[11px] ${
+                        draft.outro_id == null
+                          ? "border-fuchsia-500 bg-fuchsia-500/15 text-white"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
+                      }`}
+                    >
+                      Không ghép Outro
+                    </button>
+
+                    {outros.map((ou) => {
+                      const picked = draft.outro_id === ou.id;
+                      return (
+                        <div
+                          key={ou.id}
+                          className={`flex items-center gap-2 rounded-lg border p-1.5 transition ${
+                            picked
+                              ? "border-fuchsia-500 bg-fuchsia-500/15"
+                              : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setDraft((p) => ({ ...p, outro_id: ou.id }))}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <img
+                              src={`${backendUrl}${ou.thumbnail_url}`}
+                              alt={ou.name}
+                              className="h-10 w-8 shrink-0 rounded bg-black object-cover"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[11px] font-medium text-white">
+                                {ou.name}
+                              </div>
+                              <div className="text-[10px] text-zinc-500">
+                                {ou.duration_seconds != null ? `${ou.duration_seconds.toFixed(1)}s` : "?"} ·{" "}
+                                {ou.width ?? "?"}×{ou.height ?? "?"}
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewVideoModal({
+                                name: ou.name,
+                                stem: ou.name,
+                                extension: ".mp4",
+                                path: ou.file_path,
+                                size_bytes: ou.size_bytes,
+                                duration_seconds: ou.duration_seconds,
+                                width: ou.width,
+                                height: ou.height,
+                                aspect_ratio: "9:16",
+                                fps: null,
+                                codec: null,
+                                modified_at: ou.created_at,
+                                thumbnail_url: ou.thumbnail_url,
+                                stream_url: ou.stream_url,
+                              })
+                            }
+                            title="Xem thử đoạn Outro"
+                            className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                          >
+                            <Play className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (window.confirm(`Xóa video Outro '${ou.name}'?`)) {
+                                deleteOutroMutation.mutate(ou.id);
+                              }
+                            }}
+                            title="Xóa Outro"
+                            className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

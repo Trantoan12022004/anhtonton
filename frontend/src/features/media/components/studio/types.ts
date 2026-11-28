@@ -48,6 +48,19 @@ export interface IconAssetItem {
   created_at: string;
 }
 
+export interface OutroAssetItem {
+  id: number;
+  name: string;
+  file_path: string;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  size_bytes: number;
+  thumbnail_url: string;
+  stream_url: string;
+  created_at: string;
+}
+
 export interface SubtitleConfig {
   pos_y_percent: number;
   font_size: number;
@@ -99,6 +112,8 @@ export interface StudioPresetItem {
   filter_id: number | null;
   filter_name: string | null;
   filter_intensity: number;
+  outro_id: number | null;
+  outro_name: string | null;
   zoom_percent: number;
   offset_y_percent: number;
   background_mode: BackgroundMode;
@@ -119,6 +134,8 @@ export interface StudioPresetPayload {
   filter_id?: number | null;
   clear_filter?: boolean;
   filter_intensity: number;
+  outro_id?: number | null;
+  clear_outro?: boolean;
   zoom_percent: number;
   offset_y_percent: number;
   background_mode: BackgroundMode;

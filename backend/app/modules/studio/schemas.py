@@ -74,6 +74,19 @@ class IconAssetOut(BaseModel):
     created_at: datetime
 
 
+class OutroAssetOut(BaseModel):
+    id: int
+    name: str
+    file_path: str
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    size_bytes: int = 0
+    thumbnail_url: str
+    stream_url: str
+    created_at: datetime
+
+
 # --- Subtitle & Canvas Overlays ---
 
 
@@ -129,6 +142,7 @@ class StudioPresetCreate(BaseModel):
     description: str | None = None
     filter_id: int | None = None
     filter_intensity: float = Field(default=100.0, ge=0.0, le=100.0)
+    outro_id: int | None = None
     zoom_percent: float = Field(default=100.0, ge=100.0, le=250.0)
     offset_y_percent: float = Field(default=0.0, ge=-50.0, le=50.0)
     background_mode: BackgroundModeLiteral = "blur"
@@ -147,6 +161,8 @@ class StudioPresetUpdate(BaseModel):
     filter_id: int | None = None
     clear_filter: bool = False
     filter_intensity: float | None = Field(default=None, ge=0.0, le=100.0)
+    outro_id: int | None = None
+    clear_outro: bool = False
     zoom_percent: float | None = Field(default=None, ge=100.0, le=250.0)
     offset_y_percent: float | None = Field(default=None, ge=-50.0, le=50.0)
     background_mode: BackgroundModeLiteral | None = None
@@ -166,6 +182,8 @@ class StudioPresetOut(BaseModel):
     filter_id: int | None = None
     filter_name: str | None = None
     filter_intensity: float
+    outro_id: int | None = None
+    outro_name: str | None = None
     zoom_percent: float
     offset_y_percent: float
     background_mode: str
