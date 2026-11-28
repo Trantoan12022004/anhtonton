@@ -98,6 +98,7 @@ class StudioPreset(Base):
     subtitle_config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
 
     overlays_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    preview_video_path: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

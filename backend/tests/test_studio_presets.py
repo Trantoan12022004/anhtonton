@@ -228,7 +228,7 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
             assert sub_res.subtitle_segments_count == 1
             assert progress_ticks and progress_ticks[-1] == 100.0
 
-            # 6b. Async test-render-jobs API reports 100% progress + result
+            # 6b. Async test-render-jobs API reports 100% progress + result & persists per-preset preview
             r_job = client.post(
                 f"/api/v1/studio/presets/{preset_id}/test-render-jobs?inline=true",
                 json={"video_path": str(sample_mp4)},
@@ -241,6 +241,19 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
             r_poll = client.get(f"/api/v1/studio/test-render-jobs/{job_data['job_id']}")
             assert r_poll.status_code == 200
             assert r_poll.json()["progress_percent"] == 100.0
+
+            # Verify preset now persists its own dedicated preview video (while duplicated preset has none)
+            r_p_get = client.get(f"/api/v1/studio/presets/{preset_id}")
+            assert r_p_get.status_code == 200
+            p_after = r_p_get.json()
+            assert p_after["preview_video_path"] is not None
+            assert Path(p_after["preview_video_path"]).is_file()
+            assert p_after["preview_stream_url"] is not None
+            assert p_after["preview_thumbnail_url"] is not None
+
+            r_dup_get = client.get(f"/api/v1/studio/presets/{dup_id}")
+            assert r_dup_get.status_code == 200
+            assert r_dup_get.json()["preview_video_path"] is None
 
             # 6c. Upload a 2-second Video Outro, attach to preset, and verify concatenated duration (~4s)
             outro_mp4 = _create_sample_vertical_mp4(tmp_path / "outro_src.mp4")

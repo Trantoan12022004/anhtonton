@@ -676,6 +676,25 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
         outro_name = db.execute(
             select(StudioOutroAsset.name).where(StudioOutroAsset.id == row.outro_id)
         ).scalar_one_or_none()
+
+    prev_path: str | None = None
+    prev_thumb: str | None = None
+    prev_stream: str | None = None
+    prev_dur: float | None = None
+    prev_size = 0
+    if row.preview_video_path and Path(row.preview_video_path).is_file():
+        p = Path(row.preview_video_path)
+        st = p.stat()
+        cfg = get_settings()
+        meta = probe_video_metadata(p, cfg.ffprobe_path)
+        encoded_p = quote(str(p), safe="")
+        ver = f"{st.st_mtime_ns}_{st.st_size}"
+        prev_path = str(p)
+        prev_thumb = f"/api/v1/media/videos/thumbnail?path={encoded_p}&v={ver}"
+        prev_stream = f"/api/v1/media/videos/stream?path={encoded_p}&v={ver}"
+        prev_dur = meta.duration_seconds
+        prev_size = st.st_size
+
     return StudioPresetOut(
         id=row.id,
         name=row.name,
@@ -695,6 +714,11 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
         subtitle_model=row.subtitle_model,
         subtitle_config=_parse_subtitle_cfg(row.subtitle_config_json),
         overlays=_parse_overlays(row.overlays_json),
+        preview_video_path=prev_path,
+        preview_thumbnail_url=prev_thumb,
+        preview_stream_url=prev_stream,
+        preview_duration_seconds=prev_dur,
+        preview_size_bytes=prev_size,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -814,8 +838,42 @@ def duplicate_preset(db: Session, preset_id: int) -> StudioPresetOut:
 
 def delete_preset(db: Session, preset_id: int) -> None:
     row = get_preset_or_404(db, preset_id)
+    old_preview = row.preview_video_path
     db.delete(row)
     db.commit()
+    if old_preview:
+        p = Path(old_preview)
+        previews_root = get_settings().resolved_studio_outputs_dir / "preset_previews"
+        try:
+            if p.is_file() and p.resolve().is_relative_to(previews_root.resolve()):
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _build_preset_preview_output_path(preset_id: int, preset_name: str) -> Path:
+    cfg = get_settings()
+    out_dir = cfg.resolved_studio_outputs_dir / "preset_previews"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return (out_dir / f"preset_{preset_id}_{slugify_filter(preset_name, 28)}_preview.mp4").resolve()
+
+
+def _save_preset_preview_path(db: Session, preset_id: int, new_path: Path) -> None:
+    row = db.execute(select(StudioPreset).where(StudioPreset.id == preset_id)).scalar_one_or_none()
+    if row is None:
+        return
+    old_path = row.preview_video_path
+    row.preview_video_path = str(new_path.resolve())
+    db.commit()
+    # Clean up stale differently-named preview file if preset was renamed
+    if old_path and Path(old_path).resolve() != new_path.resolve():
+        previews_root = get_settings().resolved_studio_outputs_dir / "preset_previews"
+        try:
+            op = Path(old_path)
+            if op.is_file() and op.resolve().is_relative_to(previews_root.resolve()):
+                op.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def build_render_spec_from_preset(
@@ -891,11 +949,7 @@ async def test_render_preset(
         db, preset, max_duration_seconds=payload.max_duration_seconds
     )
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    out_dir = cfg.resolved_studio_outputs_dir / "test_renders"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_filename = f"{slugify_filter(src_path.stem, 32)}__{slugify_filter(preset.name, 32)}_{stamp}.mp4"
-    out_path = (out_dir / out_filename).resolve()
+    out_path = _build_preset_preview_output_path(preset.id, preset.name)
 
     try:
         render_res = await asyncio.to_thread(
@@ -909,6 +963,8 @@ async def test_render_preset(
         )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    _save_preset_preview_path(db, preset.id, render_res.output_path)
 
     meta = probe_video_metadata(render_res.output_path, cfg.ffprobe_path)
     st_file = render_res.output_path.stat()
@@ -974,11 +1030,7 @@ async def _run_test_render_job(
                 db, preset, max_duration_seconds=payload.max_duration_seconds
             )
 
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_dir = cfg.resolved_studio_outputs_dir / "test_renders"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_filename = f"{slugify_filter(src_path.stem, 32)}__{slugify_filter(preset_name, 32)}_{stamp}.mp4"
-        out_path = (out_dir / out_filename).resolve()
+        out_path = _build_preset_preview_output_path(preset_id, preset_name)
 
         render_res = await asyncio.to_thread(
             render_video_with_preset,
@@ -989,6 +1041,9 @@ async def _run_test_render_job(
             spec=spec,
             on_progress=_on_progress,
         )
+
+        with factory() as db_save:
+            _save_preset_preview_path(db_save, preset_id, render_res.output_path)
 
         meta = probe_video_metadata(render_res.output_path, cfg.ffprobe_path)
         st_file = render_res.output_path.stat()

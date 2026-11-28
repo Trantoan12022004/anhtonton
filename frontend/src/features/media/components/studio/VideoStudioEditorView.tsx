@@ -393,6 +393,7 @@ export function VideoStudioEditorView() {
             const res = next.result;
             setLastTestRender(res);
             setBanner({ tone: "ok", text: res.message });
+            void queryClient.invalidateQueries({ queryKey: ["studio-presets"] });
             setPreviewVideoModal({
               name: res.filename,
               stem: res.filename.replace(/\.[^.]+$/, ""),
@@ -626,6 +627,28 @@ export function VideoStudioEditorView() {
     };
   }, [dragState]);
 
+  const openPresetPreviewModal = (p: StudioPresetItem) => {
+    if (!p.preview_video_path || !p.preview_stream_url || !p.preview_thumbnail_url) return;
+    setPreviewVideoModal({
+      name: `${p.name} (Preview).mp4`,
+      stem: p.name,
+      extension: ".mp4",
+      path: p.preview_video_path,
+      size_bytes: p.preview_size_bytes,
+      duration_seconds: p.preview_duration_seconds,
+      width: null,
+      height: null,
+      aspect_ratio: "9:16",
+      fps: null,
+      codec: null,
+      modified_at: p.updated_at,
+      thumbnail_url: p.preview_thumbnail_url,
+      stream_url: p.preview_stream_url,
+    });
+  };
+
+  const activePresetItem = presets.find((p) => p.id === editingPresetId) ?? null;
+
   // Scale factor from 1080p logical render space to ~315px canvas preview width
   const previewScale = 315 / 1080;
 
@@ -763,27 +786,42 @@ export function VideoStudioEditorView() {
                       </div>
                     </button>
 
-                    <div className="mt-1.5 flex items-center justify-end gap-1 opacity-70 group-hover:opacity-100">
-                      <button
-                        type="button"
-                        onClick={() => duplicateMutation.mutate(p.id)}
-                        title="Nhân bản Preset"
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                      >
-                        <Copy className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (window.confirm(`Xóa Preset '${p.name}'?`)) {
-                            deletePresetMutation.mutate(p.id);
-                          }
-                        }}
-                        title="Xóa Preset"
-                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                    <div className="mt-1.5 flex items-center justify-between gap-1">
+                      <div>
+                        {p.preview_stream_url && (
+                          <button
+                            type="button"
+                            onClick={() => openPresetPreviewModal(p)}
+                            title={`Xem video preview đã render của '${p.name}'`}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                          >
+                            <Play className="h-2.5 w-2.5 fill-current" />
+                            Preview
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 opacity-75 group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => duplicateMutation.mutate(p.id)}
+                          title="Nhân bản Preset"
+                          className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`Xóa Preset '${p.name}'?`)) {
+                              deletePresetMutation.mutate(p.id);
+                            }
+                          }}
+                          title="Xóa Preset"
+                          className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -809,7 +847,35 @@ export function VideoStudioEditorView() {
                 </option>
               ))}
             </select>
-            {lastTestRender && (
+            {activePresetItem?.preview_stream_url && activePresetItem.preview_thumbnail_url ? (
+              <div className="mt-2.5 space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
+                <div className="flex items-center gap-2">
+                  <img
+                    src={`${backendUrl}${activePresetItem.preview_thumbnail_url}`}
+                    alt={activePresetItem.name}
+                    className="h-12 w-8 shrink-0 rounded bg-black object-cover"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] font-medium text-emerald-200">
+                      Preview của Preset này
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      {activePresetItem.preview_duration_seconds != null
+                        ? `${activePresetItem.preview_duration_seconds.toFixed(1)}s`
+                        : "Đã lưu"}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openPresetPreviewModal(activePresetItem)}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600/20 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-600/30"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  Xem Preview Preset
+                </button>
+              </div>
+            ) : lastTestRender && editingPresetId === lastTestRender.preset_id ? (
               <button
                 type="button"
                 onClick={() =>
@@ -833,9 +899,9 @@ export function VideoStudioEditorView() {
                 className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
               >
                 <Play className="h-3 w-3" />
-                Xem lại video vừa render
+                Xem Preview Preset
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 

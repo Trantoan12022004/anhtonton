@@ -194,6 +194,11 @@ class StudioPresetOut(BaseModel):
     subtitle_model: str
     subtitle_config: SubtitleConfigSchema
     overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+    preview_video_path: str | None = None
+    preview_thumbnail_url: str | None = None
+    preview_stream_url: str | None = None
+    preview_duration_seconds: float | None = None
+    preview_size_bytes: int = 0
     created_at: datetime
     updated_at: datetime
 

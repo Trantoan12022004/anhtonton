@@ -124,6 +124,11 @@ export interface StudioPresetItem {
   subtitle_model: WhisperModel;
   subtitle_config: SubtitleConfig;
   overlays: CanvasOverlayItem[];
+  preview_video_path: string | null;
+  preview_thumbnail_url: string | null;
+  preview_stream_url: string | null;
+  preview_duration_seconds: number | null;
+  preview_size_bytes: number;
   created_at: string;
   updated_at: string;
 }
