@@ -8,6 +8,7 @@ import {
   Folder,
   FolderCog,
   FolderPlus,
+  Layers,
   Palette,
   Sliders,
   Trash2,
@@ -24,6 +25,7 @@ import {
 import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
+import { BatchPresetRunner } from "./components/studio/BatchPresetRunner";
 import { CapcutFilterGallery } from "./components/studio/CapcutFilterGallery";
 import { VideoStudioEditorView } from "./components/studio/VideoStudioEditorView";
 
@@ -34,9 +36,14 @@ type StudioSection =
   | { kind: "story_scraper" }
   | { kind: "capcut_filters" }
   | { kind: "studio_editor" }
+  | { kind: "batch_option1" }
   | { kind: "api_docs" };
 
-export function MediaStudioModule() {
+interface MediaStudioModuleProps {
+  onOpenContentTab?: () => void;
+}
+
+export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
   const [section, setSection] = useState<StudioSection | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -165,6 +172,14 @@ export function MediaStudioModule() {
           >
             <Sliders className="h-4 w-4" />
             Canvas &amp; Preset
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection({ kind: "batch_option1" })}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-pink-500"
+          >
+            <Layers className="h-4 w-4" />
+            Option 1 · Render Hàng Loạt
           </button>
           <button
             type="button"
@@ -349,6 +364,20 @@ export function MediaStudioModule() {
               </button>
               <button
                 type="button"
+                onClick={() => setSection({ kind: "batch_option1" })}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                  section?.kind === "batch_option1"
+                    ? "bg-pink-600/20 text-pink-200"
+                    : "text-zinc-300 hover:bg-zinc-800/70"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-pink-400" />
+                  <span>Option 1 · Render Hàng Loạt</span>
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSection({ kind: "capcut_filters" })}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                   section?.kind === "capcut_filters"
@@ -381,7 +410,12 @@ export function MediaStudioModule() {
 
         {/* Right Main Content */}
         <div>
-          {section?.kind === "studio_editor" ? (
+          {section?.kind === "batch_option1" ? (
+            <BatchPresetRunner
+              onOpenContentTab={onOpenContentTab}
+              onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
+            />
+          ) : section?.kind === "studio_editor" ? (
             <VideoStudioEditorView />
           ) : section?.kind === "capcut_filters" ? (
             <CapcutFilterGallery />

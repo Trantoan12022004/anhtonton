@@ -132,7 +132,7 @@ export function App() {
         ) : activeNav === "content" ? (
           <ContentWarehouseModule />
         ) : activeNav === "media" ? (
-          <MediaStudioModule />
+          <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
         ) : (
           <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center">
             <div className="rounded-xl bg-zinc-900 p-3 text-indigo-400">

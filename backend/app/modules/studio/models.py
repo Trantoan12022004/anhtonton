@@ -104,3 +104,52 @@ class StudioPreset(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+class StudioBatchJob(Base):
+    """Option 1 batch job: N source videos x M presets -> N*M rendered videos saved to Content."""
+
+    __tablename__ = "studio_batch_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    # queued | running | completed | partial | failed
+    status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False, index=True)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class StudioBatchItem(Base):
+    """Individual (video x preset) render item belonging to a StudioBatchJob."""
+
+    __tablename__ = "studio_batch_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("studio_batch_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_video_path: Mapped[str] = mapped_column(Text, nullable=False)
+    source_video_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    preset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    preset_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    # pending | running | completed | failed
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    progress_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    progress_message: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    output_video_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    encoder_used: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
