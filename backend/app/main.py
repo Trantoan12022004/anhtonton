@@ -8,6 +8,10 @@ from app.modules.analytics import models as _analytics_models  # noqa: F401
 from app.modules.analytics import service as analytics_service
 from app.modules.analytics.router import router as analytics_router
 from app.modules.analytics.scheduler import analytics_scheduler
+from app.modules.autopost import models as _autopost_models  # noqa: F401
+from app.modules.autopost import service as autopost_service
+from app.modules.autopost.router import router as autopost_router
+from app.modules.autopost.scheduler import autopost_scheduler
 from app.modules.content import models as _content_models  # noqa: F401
 from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
@@ -28,10 +32,13 @@ async def lifespan(_app: FastAPI):
     init_db()
     with SessionLocal() as db:
         analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
+        autopost_service.recover_orphaned_campaigns(db)
     analytics_scheduler.start()
+    autopost_scheduler.start()
     try:
         yield
     finally:
+        autopost_scheduler.shutdown()
         analytics_scheduler.shutdown()
 
 
@@ -59,6 +66,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(facebook_router, prefix="/api/v1")
     application.include_router(analytics_router, prefix="/api/v1")
+    application.include_router(autopost_router, prefix="/api/v1")
     application.include_router(content_router, prefix="/api/v1")
     application.include_router(media_router, prefix="/api/v1")
     application.include_router(stories_router, prefix="/api/v1")

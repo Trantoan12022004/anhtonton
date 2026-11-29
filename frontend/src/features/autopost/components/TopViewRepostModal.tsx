@@ -1,0 +1,646 @@
+import { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  CalendarClock,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Eye,
+  Film,
+  Flame,
+  FolderOpen,
+  KeyRound,
+  Loader2,
+  MessageSquareText,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Trophy,
+  Unlock,
+  X,
+} from "lucide-react";
+import { unlockPage, verifyUnlockPage } from "../../analytics/api";
+import { formatCompactNumber, openUrlInApp } from "../../analytics/components/StatusBadge";
+import {
+  createSingleRepost,
+  fetchAutoPostSettings,
+  fetchAutoPostTargets,
+  fetchPageTopViews,
+  importTopViewToLocal,
+} from "../api";
+import type { PageTopViewItem } from "../types";
+
+export interface TopViewRepostModalProps {
+  pageId: number;
+  pageName: string;
+  initialReelId?: number | null;
+  initialContentItem?: {
+    id: number;
+    title: string;
+    caption: string;
+    first_chapter_url: string;
+    video_path: string;
+    posted_count: number;
+  } | null;
+  onClose: () => void;
+  onPublished?: (campaignId: number) => void;
+}
+
+export function TopViewRepostModal({
+  pageId,
+  pageName,
+  initialReelId = null,
+  initialContentItem = null,
+  onClose,
+  onPublished,
+}: TopViewRepostModalProps) {
+  const queryClient = useQueryClient();
+  const isDirectContentMode = Boolean(initialContentItem && !initialReelId);
+
+  const settingsQuery = useQuery({
+    queryKey: ["autopost-settings"],
+    queryFn: fetchAutoPostSettings,
+  });
+
+  const [limit, setLimit] = useState<number>(initialReelId ? 50 : 3);
+  const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
+  const [selectedTokenGroupId, setSelectedTokenGroupId] = useState<number | null>(null);
+  const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
+  const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
+  const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [captionOverride, setCaptionOverride] = useState<string>("");
+  const [chapterUrlOverride, setChapterUrlOverride] = useState<string>("");
+  const [scheduledLocal, setScheduledLocal] = useState<string>("");
+  const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (settingsQuery.data) {
+      if (!initialReelId) {
+        setLimit(settingsQuery.data.default_top_views_limit || 3);
+      }
+      setCommentEnabled(settingsQuery.data.default_comment_enabled);
+      setCommentPrefix(settingsQuery.data.default_comment_prefix || "FULL STORY");
+    }
+  }, [settingsQuery.data, initialReelId]);
+
+  const targetsQuery = useQuery({
+    queryKey: ["autopost-targets", selectedTokenGroupId],
+    queryFn: () => fetchAutoPostTargets(selectedTokenGroupId),
+  });
+
+  useEffect(() => {
+    if (selectedTokenGroupId === null && targetsQuery.data?.selected_token_group_id) {
+      setSelectedTokenGroupId(targetsQuery.data.selected_token_group_id);
+    }
+  }, [selectedTokenGroupId, targetsQuery.data]);
+
+  const topViewsQuery = useQuery({
+    queryKey: ["autopost-page-top-views", pageId, limit, period],
+    queryFn: () => fetchPageTopViews(pageId, { limit, period }),
+    enabled: !isDirectContentMode,
+  });
+
+  const pageTarget = useMemo(
+    () => targetsQuery.data?.pages.find((p) => p.id === pageId) ?? null,
+    [targetsQuery.data, pageId],
+  );
+
+  const selectedReel: PageTopViewItem | null = useMemo(() => {
+    if (isDirectContentMode) return null;
+    const items = topViewsQuery.data?.items ?? [];
+    if (selectedReelId !== null) {
+      const exact = items.find((i) => i.reel_id === selectedReelId);
+      if (exact) return exact;
+    }
+    return items[0] ?? null;
+  }, [isDirectContentMode, topViewsQuery.data, selectedReelId]);
+
+  useEffect(() => {
+    if (isDirectContentMode && initialContentItem) {
+      setCaptionOverride(initialContentItem.caption || "");
+      setChapterUrlOverride(initialContentItem.first_chapter_url || "");
+    } else if (selectedReel) {
+      setSelectedReelId(selectedReel.reel_id);
+      setCaptionOverride(selectedReel.caption || selectedReel.description || "");
+      setChapterUrlOverride(selectedReel.first_chapter_url || "");
+    }
+  }, [isDirectContentMode, initialContentItem, selectedReel?.reel_id, selectedReel?.has_local_content]);
+
+  const invalidateAll = () => {
+    void queryClient.invalidateQueries({ queryKey: ["autopost-page-top-views", pageId] });
+    void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
+    void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-page-detail"] });
+    void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+  };
+
+  const importMutation = useMutation({
+    mutationFn: (args: { reelId: number; manualPath?: string | null }) =>
+      importTopViewToLocal(args.reelId, {
+        manual_video_path: args.manualPath ?? null,
+        caption: captionOverride || null,
+        first_chapter_url: chapterUrlOverride || null,
+      }),
+    onSuccess: (res) => {
+      setFeedback({ tone: "ok", text: res.message });
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setFeedback({ tone: "error", text: err.message });
+    },
+  });
+
+  const unlockMutation = useMutation({
+    mutationFn: () => unlockPage(pageId),
+    onSuccess: () => {
+      setFeedback({ tone: "ok", text: "Đã mở khóa Page thành công!" });
+      invalidateAll();
+    },
+    onError: (err: Error) => setFeedback({ tone: "error", text: err.message }),
+  });
+
+  const verifyUnlockMutation = useMutation({
+    mutationFn: () => verifyUnlockPage(pageId),
+    onSuccess: (res) => {
+      setFeedback({
+        tone: res.unlocked ? "ok" : "error",
+        text: res.message,
+      });
+      invalidateAll();
+    },
+    onError: (err: Error) => setFeedback({ tone: "error", text: err.message }),
+  });
+
+  const repostMutation = useMutation({
+    mutationFn: () => {
+      if (!selectedTokenGroupId) {
+        throw new Error("Vui lòng chọn Nhóm Token trước khi đăng lại.");
+      }
+      const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
+      return createSingleRepost({
+        page_id: pageId,
+        token_group_id: selectedTokenGroupId,
+        content_item_id: isDirectContentMode
+          ? initialContentItem?.id ?? null
+          : selectedReel?.content_item_id ?? null,
+        reel_id: isDirectContentMode ? null : selectedReel?.reel_id ?? null,
+        caption_override: captionOverride,
+        first_chapter_url_override: chapterUrlOverride,
+        comment_enabled: commentEnabled,
+        comment_prefix: commentPrefix.trim() || "FULL STORY",
+        scheduled_at: scheduledIso,
+      });
+    },
+    onSuccess: (camp) => {
+      invalidateAll();
+      onPublished?.(camp.id);
+      onClose();
+    },
+    onError: (err: Error) => {
+      setFeedback({ tone: "error", text: err.message });
+    },
+  });
+
+  const handleAttachManualVideo = async (reelId: number) => {
+    if (!window.desktopApi?.selectVideoFiles) {
+      setFeedback({
+        tone: "error",
+        text: "Chỉ hỗ trợ chọn file video trực tiếp trong ứng dụng Electron Desktop.",
+      });
+      return;
+    }
+    const picked = await window.desktopApi.selectVideoFiles();
+    if (!picked || picked.length === 0) return;
+    importMutation.mutate({ reelId, manualPath: picked[0] });
+  };
+
+  const commentPreview =
+    commentEnabled && chapterUrlOverride.trim()
+      ? `${(commentPrefix.trim() || "FULL STORY").replace(/:+$/, "")}: ${chapterUrlOverride.trim()}`
+      : null;
+
+  const hasLocalVideoReady = isDirectContentMode
+    ? Boolean(initialContentItem?.id)
+    : Boolean(selectedReel?.has_local_content && selectedReel?.video_exists);
+
+  const pageBlocked =
+    pageTarget &&
+    (pageTarget.effective_status === "locked_manual" ||
+      pageTarget.effective_status === "locked_post_cooldown" ||
+      pageTarget.effective_status === "locked_post_error");
+
+  const canSubmit =
+    Boolean(selectedTokenGroupId) &&
+    hasLocalVideoReady &&
+    !pageBlocked &&
+    !(pageTarget && pageTarget.ineligible_reason) &&
+    !repostMutation.isPending;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+              {isDirectContentMode ? (
+                <RefreshCw className="h-5 w-5" />
+              ) : (
+                <Trophy className="h-5 w-5" />
+              )}
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                {isDirectContentMode
+                  ? `Đăng lại bài viết lên ${pageName}`
+                  : `Đăng lại bài Top View — ${pageName}`}
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Đăng lại trực tiếp dưới dạng Facebook Reels trên chính Fanpage này (Quy tắc 1 Video = 1 Page).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 space-y-5 overflow-y-auto p-5">
+          {feedback && (
+            <div
+              className={`flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                feedback.tone === "ok"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+              }`}
+            >
+              {feedback.tone === "ok" ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
+          {/* Page Lock Alert (if any) */}
+          {pageBlocked && pageTarget && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <div>
+                  <div className="font-medium text-amber-100">
+                    Page đang bị khóa: {pageTarget.effective_label}
+                    {pageTarget.remaining_minutes
+                      ? ` (còn ~${pageTarget.remaining_minutes} phút)`
+                      : ""}
+                  </div>
+                  {pageTarget.lock_reason && (
+                    <div className="mt-0.5 text-amber-300/80">{pageTarget.lock_reason}</div>
+                  )}
+                </div>
+              </div>
+              {pageTarget.effective_status === "locked_post_error" ? (
+                <button
+                  type="button"
+                  onClick={() => verifyUnlockMutation.mutate()}
+                  disabled={verifyUnlockMutation.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {verifyUnlockMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                  )}
+                  Kiểm tra lại &amp; Mở khóa
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => unlockMutation.mutate()}
+                  disabled={unlockMutation.isPending}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {unlockMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Unlock className="h-3.5 w-3.5" />
+                  )}
+                  Mở khóa thủ công
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Top Views Selector (when not Direct Content Mode) */}
+          {!isDirectContentMode && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                  1. Chọn bài Top View của Fanpage ({topViewsQuery.data?.items.length ?? 0} bài)
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
+                    {[3, 5, 10].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setLimit(n)}
+                        className={`rounded-md px-2.5 py-1 transition ${
+                          limit === n
+                            ? "bg-indigo-600 font-medium text-white"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        Top {n}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={period}
+                    onChange={(e) => setPeriod(e.target.value as "all" | "30d" | "7d")}
+                    className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 outline-none focus:border-indigo-500"
+                  >
+                    <option value="all">Toàn thời gian</option>
+                    <option value="30d">30 ngày gần đây</option>
+                    <option value="7d">7 ngày gần đây</option>
+                  </select>
+                </div>
+              </div>
+
+              {topViewsQuery.isLoading ? (
+                <div className="flex items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/40 py-10 text-sm text-zinc-400">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Đang tải Top View của Fanpage...
+                </div>
+              ) : (topViewsQuery.data?.items.length ?? 0) === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-6 text-center text-sm text-zinc-400">
+                  Fanpage này chưa có dữ liệu Reels. Hãy đồng bộ ở tab{" "}
+                  <strong className="text-zinc-200">Fanpage Analytics</strong> trước.
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  {topViewsQuery.data!.items.map((item, idx) => {
+                    const isSelected = selectedReel?.reel_id === item.reel_id;
+                    return (
+                      <div
+                        key={item.reel_id}
+                        onClick={() => setSelectedReelId(item.reel_id)}
+                        className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                          isSelected
+                            ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/40"
+                            : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-300">
+                            <Trophy className="h-3 w-3" /> #{idx + 1}
+                          </span>
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                            <Eye className="h-3.5 w-3.5 text-sky-400" />
+                            {formatCompactNumber(item.views)}
+                            {item.views_delta_24h > 0 && (
+                              <span className="text-[10px] text-emerald-400">
+                                +{formatCompactNumber(item.views_delta_24h)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="mt-2 line-clamp-3 min-h-[3.25rem] text-xs text-zinc-300">
+                          {item.caption || item.description || "(Không có caption)"}
+                        </p>
+
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/80 pt-2.5 text-[11px]">
+                          {item.has_local_content && item.video_exists ? (
+                            <span className="inline-flex items-center gap-1 text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Đã có video trên máy
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-amber-400">
+                              <Flame className="h-3.5 w-3.5" /> Chưa có file local
+                            </span>
+                          )}
+                          {item.permalink_url && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openUrlInApp(item.permalink_url!, `Reel #${idx + 1} · ${pageName}`);
+                              }}
+                              className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                            >
+                              Xem <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+
+                        {(!item.has_local_content || !item.video_exists) && isSelected && (
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                importMutation.mutate({ reelId: item.reel_id });
+                              }}
+                              disabled={importMutation.isPending}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                            >
+                              {importMutation.isPending ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3" />
+                              )}
+                              Tải video về máy
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleAttachManualVideo(item.reel_id);
+                              }}
+                              disabled={importMutation.isPending}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                              title="Chọn file MP4 có sẵn trên ổ đĩa"
+                            >
+                              <FolderOpen className="h-3 w-3" /> File
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Direct Content summary banner */}
+          {isDirectContentMode && initialContentItem && (
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-white">
+                  <Film className="h-4 w-4 text-indigo-400" />
+                  {initialContentItem.title}
+                </div>
+                <span className="rounded-md bg-indigo-500/20 px-2 py-0.5 text-[11px] text-indigo-200">
+                  Đã đăng {initialContentItem.posted_count} lần trên Page này
+                </span>
+              </div>
+              <div className="mt-1 truncate text-[11px] text-zinc-400">
+                File: {initialContentItem.video_path}
+              </div>
+            </div>
+          )}
+
+          {/* Repost Configuration */}
+          <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
+            {/* Token Group */}
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                Nhóm Token thực hiện đăng
+              </label>
+              <select
+                value={selectedTokenGroupId ?? ""}
+                onChange={(e) => setSelectedTokenGroupId(Number(e.target.value) || null)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              >
+                <option value="">-- Chọn Nhóm Token --</option>
+                {(targetsQuery.data?.token_groups ?? []).map((tg) => (
+                  <option key={tg.id} value={tg.id}>
+                    {tg.name} ({tg.active_token_count} hoạt động · {tg.unique_page_count} Page)
+                  </option>
+                ))}
+              </select>
+              {pageTarget?.ineligible_reason && !pageBlocked && (
+                <p className="text-[11px] text-rose-400">{pageTarget.ineligible_reason}</p>
+              )}
+              {pageTarget?.token_name_for_group && !pageTarget.token_locked_for_group && (
+                <p className="text-[11px] text-emerald-400">
+                  Sẽ dùng Token: <strong>{pageTarget.token_name_for_group}</strong>
+                </p>
+              )}
+            </div>
+
+            {/* Optional Schedule */}
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                <CalendarClock className="h-3.5 w-3.5 text-sky-400" />
+                Hẹn giờ đăng (để trống = Đăng ngay)
+              </label>
+              <input
+                type="datetime-local"
+                value={scheduledLocal}
+                onChange={(e) => setScheduledLocal(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            {/* Caption override */}
+            <div className="space-y-1.5 md:col-span-2">
+              <label className="text-xs font-medium text-zinc-300">
+                Caption Reels (đã kèm sẵn Link Chương 1 ở cuối nếu có)
+              </label>
+              <textarea
+                rows={3}
+                value={captionOverride}
+                onChange={(e) => setCaptionOverride(e.target.value)}
+                placeholder="Nhập caption đăng Reels..."
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            {/* First Comment config */}
+            <div className="space-y-2 md:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={commentEnabled}
+                    onChange={(e) => setCommentEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
+                  />
+                  <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
+                  Tự động bình luận đầu tiên kèm Link Chương 1
+                </label>
+              </div>
+              {commentEnabled && (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">
+                      Tiền tố (tùy chỉnh)
+                    </label>
+                    <input
+                      type="text"
+                      value={commentPrefix}
+                      onChange={(e) => setCommentPrefix(e.target.value)}
+                      placeholder="FULL STORY"
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] text-zinc-400">
+                      Link Chương 1
+                    </label>
+                    <input
+                      type="text"
+                      value={chapterUrlOverride}
+                      onChange={(e) => setChapterUrlOverride(e.target.value)}
+                      placeholder="https://..."
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+              )}
+              {commentPreview && (
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-1.5 text-[11px] text-emerald-300">
+                  Xem trước bình luận: <span className="font-mono">{commentPreview}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-between gap-3 border-t border-zinc-800 bg-zinc-900/70 px-5 py-3.5">
+          <span className="text-xs text-zinc-400">
+            Sau khi đăng thành công, Page sẽ tự động nghỉ giãn cách{" "}
+            <strong className="text-zinc-200">
+              {settingsQuery.data?.default_cooldown_hours ?? 5} giờ
+            </strong>
+            .
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+            >
+              Đóng
+            </button>
+            <button
+              type="button"
+              onClick={() => repostMutation.mutate()}
+              disabled={!canSubmit}
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {repostMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {scheduledLocal ? `Hẹn giờ đăng lại lên ${pageName}` : `Đăng lại Reels lên ${pageName}`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

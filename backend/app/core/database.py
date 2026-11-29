@@ -13,7 +13,9 @@ class Base(DeclarativeBase):
 def _build_engine() -> Engine:
     settings = get_settings()
     db_url = settings.resolved_database_url
-    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    connect_args = (
+        {"check_same_thread": False, "timeout": 30} if db_url.startswith("sqlite") else {}
+    )
     eng = create_engine(db_url, connect_args=connect_args, future=True)
 
     if db_url.startswith("sqlite"):
@@ -22,7 +24,7 @@ def _build_engine() -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA foreign_keys=ON;")
-            cursor.execute("PRAGMA busy_timeout=5000;")
+            cursor.execute("PRAGMA busy_timeout=30000;")
             cursor.close()
 
     return eng

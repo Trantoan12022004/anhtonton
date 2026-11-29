@@ -1,0 +1,1581 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import random
+import re
+from typing import Any
+from fastapi import HTTPException, status
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session, selectinload, sessionmaker
+
+from app.core.config import get_settings
+from app.core.database import SessionLocal
+from app.core.security import decrypt_secret
+from app.modules.analytics import service as analytics_service
+from app.modules.analytics.models import FbPageGroup, FbPageState, FbReel
+from app.modules.autopost.models import AutoPostCampaign, AutoPostItem, AutoPostSettings
+from app.modules.autopost.publisher import (
+    MetaReelsPublisher,
+    classify_publish_error,
+    get_reels_publisher,
+)
+from app.modules.autopost.schemas import (
+    AutoPostCampaignCreateRequest,
+    AutoPostCampaignOut,
+    AutoPostItemOut,
+    AutoPostPageGroupOut,
+    AutoPostPreviewRequest,
+    AutoPostPreviewResponse,
+    AutoPostPreviewRowOut,
+    AutoPostSettingsOut,
+    AutoPostSettingsUpdate,
+    AutoPostSingleRepostRequest,
+    AutoPostTargetPageOut,
+    AutoPostTargetsResponse,
+    AutoPostTokenGroupOut,
+    ImportTopViewLocalRequest,
+    ImportTopViewLocalResponse,
+    PageTopViewItemOut,
+    PageTopViewsResponse,
+)
+from app.modules.content import service as content_service
+from app.modules.content.models import ContentItem
+from app.modules.content.schemas import ContentItemCreate
+from app.modules.facebook.graph_client import MetaGraphError
+from app.modules.facebook.models import FbPage, FbToken, FbTokenGroup, FbTokenPage
+from app.modules.media.downloader import VideoDownloadError, VideoDownloader, get_video_downloader
+
+_running_campaign_tasks: dict[int, asyncio.Task] = {}
+_URL_RE = re.compile(r"https?://[^\s<>'\"()\[\]]+", re.IGNORECASE)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _build_first_comment(
+    enabled: bool, prefix: str, first_chapter_url: str | None
+) -> str | None:
+    if not enabled:
+        return None
+    link = (first_chapter_url or "").strip()
+    if not link:
+        return None
+    clean_prefix = (prefix or "FULL STORY").strip().rstrip(":").strip() or "FULL STORY"
+    return f"{clean_prefix}: {link}"
+
+
+def _extract_first_url(text: str | None) -> str:
+    if not text:
+        return ""
+    m = _URL_RE.search(text)
+    return m.group(0).rstrip(".,;:!?…\"'”’)") if m else ""
+
+
+# --- Settings ---
+
+
+def get_or_create_settings(db: Session) -> AutoPostSettings:
+    row = db.get(AutoPostSettings, 1)
+    if row is None:
+        row = AutoPostSettings(
+            id=1,
+            default_cooldown_hours=5.0,
+            default_top_views_limit=3,
+            default_comment_enabled=True,
+            default_comment_prefix="FULL STORY",
+            delay_min_seconds=20,
+            delay_max_seconds=45,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+    return row
+
+
+def get_settings_out(db: Session) -> AutoPostSettingsOut:
+    s = get_or_create_settings(db)
+    return AutoPostSettingsOut(
+        default_cooldown_hours=s.default_cooldown_hours,
+        default_top_views_limit=s.default_top_views_limit,
+        default_comment_enabled=s.default_comment_enabled,
+        default_comment_prefix=s.default_comment_prefix,
+        delay_min_seconds=s.delay_min_seconds,
+        delay_max_seconds=s.delay_max_seconds,
+        updated_at=s.updated_at,
+    )
+
+
+def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSettingsOut:
+    s = get_or_create_settings(db)
+    if payload.default_cooldown_hours is not None:
+        s.default_cooldown_hours = payload.default_cooldown_hours
+    if payload.default_top_views_limit is not None:
+        s.default_top_views_limit = payload.default_top_views_limit
+    if payload.default_comment_enabled is not None:
+        s.default_comment_enabled = payload.default_comment_enabled
+    if payload.default_comment_prefix is not None:
+        s.default_comment_prefix = payload.default_comment_prefix.strip() or "FULL STORY"
+    if payload.delay_min_seconds is not None:
+        s.delay_min_seconds = payload.delay_min_seconds
+    if payload.delay_max_seconds is not None:
+        s.delay_max_seconds = payload.delay_max_seconds
+    if s.delay_max_seconds < s.delay_min_seconds:
+        s.delay_max_seconds = s.delay_min_seconds
+    s.updated_at = _utcnow()
+    db.commit()
+    db.refresh(s)
+    return get_settings_out(db)
+
+
+# --- Token Selection Helpers ---
+
+
+def _pick_token_link_for_page_in_group(
+    page: FbPage, token_group_id: int
+) -> tuple[FbTokenPage | None, str | None]:
+    """Find an enabled, unlocked token link for `page` inside `token_group_id`."""
+    links_in_group = [
+        lnk
+        for lnk in (page.token_links or [])
+        if lnk.is_enabled and lnk.token is not None and lnk.token.group_id == token_group_id
+    ]
+    if not links_in_group:
+        return None, "Page không thuộc Nhóm Token đang chọn."
+    active = [lnk for lnk in links_in_group if not lnk.token.is_locked]
+    if not active:
+        names = ", ".join(lnk.token.name for lnk in links_in_group if lnk.token)
+        return links_in_group[0], f"Token trong nhóm này đang bị khóa ({names})."
+    return active[0], None
+
+
+def _load_pages_with_links(db: Session, page_ids: list[int] | None = None) -> list[FbPage]:
+    stmt = select(FbPage).options(
+        selectinload(FbPage.token_links)
+        .selectinload(FbTokenPage.token)
+        .selectinload(FbToken.group)
+    )
+    if page_ids is not None:
+        if not page_ids:
+            return []
+        stmt = stmt.where(FbPage.id.in_(page_ids))
+    return list(db.execute(stmt.order_by(FbPage.name.asc())).scalars().all())
+
+
+# --- Targets Overview ---
+
+
+def get_autopost_targets(
+    db: Session, *, token_group_id: int | None = None
+) -> AutoPostTargetsResponse:
+    groups = (
+        db.execute(
+            select(FbTokenGroup)
+            .options(selectinload(FbTokenGroup.tokens).selectinload(FbToken.page_links))
+            .order_by(FbTokenGroup.sort_order.asc(), FbTokenGroup.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    tg_outs: list[AutoPostTokenGroupOut] = []
+    for g in groups:
+        toks = g.tokens or []
+        active_c = sum(1 for t in toks if not t.is_locked)
+        locked_c = sum(1 for t in toks if t.is_locked)
+        unique_pids = {lnk.page_id for t in toks for lnk in (t.page_links or []) if lnk.is_enabled}
+        tg_outs.append(
+            AutoPostTokenGroupOut(
+                id=g.id,
+                name=g.name,
+                color=g.color,
+                token_count=len(toks),
+                active_token_count=active_c,
+                locked_token_count=locked_c,
+                unique_page_count=len(unique_pids),
+            )
+        )
+
+    selected_tg_id = token_group_id
+    if selected_tg_id is None and tg_outs:
+        selected_tg_id = tg_outs[0].id
+
+    page_groups = (
+        db.execute(select(FbPageGroup).order_by(FbPageGroup.sort_order.asc(), FbPageGroup.id.asc()))
+        .scalars()
+        .all()
+    )
+    states = (
+        db.execute(select(FbPageState).options(selectinload(FbPageState.page_group)))
+        .scalars()
+        .all()
+    )
+    state_by_page = {s.page_id: s for s in states}
+    pg_counts: dict[int, int] = {}
+    for s in states:
+        if s.page_group_id is not None:
+            pg_counts[s.page_group_id] = pg_counts.get(s.page_group_id, 0) + 1
+
+    pg_outs = [
+        AutoPostPageGroupOut(
+            id=pg.id,
+            name=pg.name,
+            color=pg.color,
+            page_count=pg_counts.get(pg.id, 0),
+        )
+        for pg in page_groups
+    ]
+
+    # Count owned ContentItems per Page (for Repost overview)
+    owned_rows = db.execute(
+        select(ContentItem.owner_page_id).where(ContentItem.owner_page_id.is_not(None))
+    ).scalars().all()
+    owned_counts: dict[int, int] = {}
+    for pid in owned_rows:
+        owned_counts[int(pid)] = owned_counts.get(int(pid), 0) + 1
+
+    pages = _load_pages_with_links(db)
+    page_outs: list[AutoPostTargetPageOut] = []
+    for p in pages:
+        st = state_by_page.get(p.id)
+        eff = analytics_service.compute_page_effective_status(db, p, st)
+        tok_id: int | None = None
+        tok_name: str | None = None
+        tok_locked = False
+        eligible = True
+        reason: str | None = None
+
+        if selected_tg_id is not None:
+            lnk, grp_err = _pick_token_link_for_page_in_group(p, selected_tg_id)
+            if lnk is not None and lnk.token is not None:
+                tok_id = lnk.token.id
+                tok_name = lnk.token.name
+                tok_locked = bool(lnk.token.is_locked)
+            if grp_err:
+                eligible = False
+                reason = grp_err
+
+        if eff.status in ("locked_manual", "locked_post_cooldown", "locked_post_error"):
+            eligible = False
+            reason = eff.lock_reason or eff.label
+        elif eff.status in ("locked_by_token", "unavailable") and eligible:
+            eligible = False
+            reason = eff.lock_reason or eff.label
+
+        page_outs.append(
+            AutoPostTargetPageOut(
+                id=p.id,
+                fb_page_id=p.fb_page_id,
+                name=p.name,
+                avatar_url=p.avatar_url,
+                page_group_id=st.page_group_id if st else None,
+                page_group_name=st.page_group.name if (st and st.page_group) else None,
+                page_group_color=st.page_group.color if (st and st.page_group) else None,
+                effective_status=eff.status,
+                effective_label=eff.label,
+                can_manual_unlock=eff.can_manual_unlock,
+                remaining_minutes=eff.remaining_minutes,
+                lock_reason=eff.lock_reason,
+                token_id_for_group=tok_id,
+                token_name_for_group=tok_name,
+                token_locked_for_group=tok_locked,
+                eligible_for_post=eligible,
+                ineligible_reason=reason,
+                reels_count=st.reels_count if st else 0,
+                total_reel_views=st.total_reel_views if st else 0,
+                owned_content_count=owned_counts.get(p.id, 0),
+            )
+        )
+    db.commit()
+
+    return AutoPostTargetsResponse(
+        token_groups=tg_outs,
+        page_groups=pg_outs,
+        selected_token_group_id=selected_tg_id,
+        pages=page_outs,
+    )
+
+
+# --- Per-Page Top N Views (for Page's "Đăng lại Top View" Popup) ---
+
+
+def _find_local_content_for_reel(
+    db: Session, page_id: int, reel: FbReel
+) -> ContentItem | None:
+    # 1. Exact link via AutoPostItem history (published fb_reel_id or reel_id)
+    ap = db.execute(
+        select(AutoPostItem)
+        .where(
+            AutoPostItem.page_id == page_id,
+            AutoPostItem.content_item_id.is_not(None),
+            (AutoPostItem.fb_reel_id == reel.fb_reel_id) | (AutoPostItem.reel_id == reel.id),
+        )
+        .order_by(desc(AutoPostItem.id))
+        .limit(1)
+    ).scalar_one_or_none()
+    if ap is not None and ap.content_item_id is not None:
+        ci = db.get(ContentItem, ap.content_item_id)
+        if ci is not None and (ci.owner_page_id is None or ci.owner_page_id == page_id):
+            return ci
+
+    # 2. Match ContentItem owned by this Page whose source_reels_url contains fb_reel_id
+    candidates = (
+        db.execute(
+            select(ContentItem)
+            .where(ContentItem.owner_page_id == page_id)
+            .order_by(desc(ContentItem.id))
+        )
+        .scalars()
+        .all()
+    )
+    for ci in candidates:
+        if ci.source_reels_url and reel.fb_reel_id in ci.source_reels_url:
+            return ci
+    return None
+
+
+def get_page_top_views(
+    db: Session,
+    page_id: int,
+    *,
+    limit: int | None = None,
+    period: str = "all",
+) -> PageTopViewsResponse:
+    pages = _load_pages_with_links(db, [page_id])
+    if not pages:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+    page = pages[0]
+    st = db.execute(
+        select(FbPageState).options(selectinload(FbPageState.page_group)).where(FbPageState.page_id == page_id)
+    ).scalar_one_or_none()
+    eff = analytics_service.compute_page_effective_status(db, page, st)
+    db.commit()
+
+    settings = get_or_create_settings(db)
+    eff_limit = max(1, min(limit if limit is not None else settings.default_top_views_limit, 50))
+
+    stmt = select(FbReel).where(FbReel.page_id == page_id)
+    now = _utcnow()
+    if period == "7d":
+        stmt = stmt.where(FbReel.published_at >= now - timedelta(days=7))
+    elif period == "30d":
+        stmt = stmt.where(FbReel.published_at >= now - timedelta(days=30))
+
+    reels = (
+        db.execute(
+            stmt.order_by(desc(FbReel.views), desc(FbReel.views_delta_24h)).limit(eff_limit)
+        )
+        .scalars()
+        .all()
+    )
+
+    items: list[PageTopViewItemOut] = []
+    for r in reels:
+        ci = _find_local_content_for_reel(db, page_id, r)
+        vpath = ci.video_path if ci else None
+        vexists = bool(vpath and Path(vpath).is_file())
+        items.append(
+            PageTopViewItemOut(
+                reel_id=r.id,
+                fb_reel_id=r.fb_reel_id,
+                page_id=page.id,
+                page_name=page.name,
+                description=r.description,
+                permalink_url=r.permalink_url or f"https://www.facebook.com/reel/{r.fb_reel_id}",
+                thumbnail_url=r.thumbnail_url,
+                views=int(r.views or 0),
+                views_delta_24h=int(r.views_delta_24h or 0),
+                likes=int(r.likes or 0),
+                comments=int(r.comments or 0),
+                shares=int(r.shares or 0),
+                published_at=_ensure_utc(r.published_at),
+                is_viral=bool(r.is_viral),
+                has_local_content=bool(ci is not None and vexists),
+                content_item_id=ci.id if ci else None,
+                video_path=vpath,
+                video_exists=vexists,
+                caption=(ci.caption if ci else (r.description or "")),
+                first_chapter_url=(
+                    ci.first_chapter_url if ci else _extract_first_url(r.description)
+                ),
+                posted_count=int(ci.posted_count or 0) if ci else 1,
+                last_posted_at=_ensure_utc(ci.last_posted_at) if ci else _ensure_utc(r.published_at),
+            )
+        )
+
+    return PageTopViewsResponse(
+        page_id=page.id,
+        page_name=page.name,
+        fb_page_id=page.fb_page_id,
+        effective_status=eff.status,
+        effective_label=eff.label,
+        remaining_minutes=eff.remaining_minutes,
+        limit=eff_limit,
+        period=period,
+        items=items,
+    )
+
+
+async def import_top_view_to_local_content(
+    db: Session,
+    reel_id: int,
+    payload: ImportTopViewLocalRequest,
+    downloader: VideoDownloader | None = None,
+) -> ImportTopViewLocalResponse:
+    """Download an existing Page Reel (or attach a manual file) and bind it exclusively to `reel.page_id`."""
+    reel = db.get(FbReel, reel_id)
+    if reel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bài Reel.")
+    page = db.get(FbPage, reel.page_id)
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    reel_url = (reel.permalink_url or f"https://www.facebook.com/reel/{reel.fb_reel_id}").strip()
+    caption_val = (
+        payload.caption
+        if payload.caption is not None
+        else (reel.description or "")
+    )
+    ch1_url = (
+        payload.first_chapter_url.strip()
+        if payload.first_chapter_url is not None
+        else _extract_first_url(caption_val)
+    )
+
+    if payload.manual_video_path and payload.manual_video_path.strip():
+        local_path = Path(payload.manual_video_path.strip()).resolve()
+        if not local_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Không tìm thấy file video tại đường dẫn: {local_path}",
+            )
+    else:
+        dl = downloader or get_video_downloader()
+        out_dir = (get_settings().resolved_media_dir / "repost_imports" / f"page_{page.id}").resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            res = await dl.download_highest_quality(
+                url=reel_url,
+                output_dir=out_dir,
+                stem_name=f"reel_{reel.fb_reel_id}",
+            )
+            local_path = res.saved_path.resolve()
+            if not caption_val and res.caption:
+                caption_val = res.caption
+                if not ch1_url:
+                    ch1_url = _extract_first_url(caption_val)
+        except (VideoDownloadError, Exception) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Không tải được video từ link Reel: {exc}",
+            ) from exc
+
+    title_line = (caption_val.splitlines()[0] if caption_val else f"Top Reel #{reel.fb_reel_id[-6:]}")[:180]
+    ci = content_service.create_content_record(
+        db,
+        ContentItemCreate(
+            owner_page_id=page.id,
+            title=title_line or f"Top Reel {reel.fb_reel_id}",
+            video_path=str(local_path),
+            caption=caption_val,
+            first_chapter_url=ch1_url,
+            source_reels_url=reel_url,
+            origin_mode="manual",
+            status="used",
+        ),
+        commit=True,
+    )
+    ci.posted_count = max(1, int(ci.posted_count or 0))
+    ci.last_posted_at = reel.published_at or _utcnow()
+    db.commit()
+
+    return ImportTopViewLocalResponse(
+        reel_id=reel.id,
+        content_item_id=ci.id,
+        video_path=ci.video_path,
+        caption=ci.caption,
+        first_chapter_url=ci.first_chapter_url,
+        message=f"Đã tải và gắn bài Top View vào Kho Content của Page '{page.name}' — sẵn sàng Đăng lại!",
+    )
+
+
+# --- Preview & Campaign Creation (Enforcing 1 Video = 1 Page) ---
+
+
+def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPreviewResponse:
+    tg = db.get(FbTokenGroup, payload.token_group_id)
+    if tg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Token.")
+
+    # Resolve target pages (from page_group_ids + explicit page_ids + explicit_pairs)
+    target_page_ids: list[int] = list(payload.page_ids)
+    if payload.page_group_ids:
+        pg_page_ids = list(
+            db.execute(
+                select(FbPageState.page_id).where(
+                    FbPageState.page_group_id.in_(payload.page_group_ids)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        target_page_ids.extend(pg_page_ids)
+    for ep in payload.explicit_pairs:
+        target_page_ids.append(ep.page_id)
+    target_page_ids = list(dict.fromkeys(target_page_ids))
+
+    pages = _load_pages_with_links(db, target_page_ids)
+    pages_by_id = {p.id: p for p in pages}
+    states = (
+        db.execute(
+            select(FbPageState)
+            .options(selectinload(FbPageState.page_group))
+            .where(FbPageState.page_id.in_(target_page_ids))
+        )
+        .scalars()
+        .all()
+        if target_page_ids
+        else []
+    )
+    state_by_page = {s.page_id: s for s in states}
+
+    # Build pairs: either explicit_pairs OR Smart 1-to-1 pairing of eligible Pages x unassigned ContentItems
+    rows: list[AutoPostPreviewRowOut] = []
+    used_content_ids: set[int] = set()
+    used_source_per_page: set[tuple[int, int]] = set()
+    ready_c = 0
+    blocked_c = 0
+    unmatched_c = 0
+
+    def _build_row(page: FbPage, ci: ContentItem | None, cap_ov: str | None = None, ch1_ov: str | None = None) -> AutoPostPreviewRowOut:
+        nonlocal ready_c, blocked_c, unmatched_c
+        st = state_by_page.get(page.id)
+        eff = analytics_service.compute_page_effective_status(db, page, st)
+        lnk, grp_err = _pick_token_link_for_page_in_group(page, tg.id)
+        tok_id = lnk.token.id if (lnk and lnk.token) else None
+        tok_name = lnk.token.name if (lnk and lnk.token) else None
+
+        warnings: list[str] = []
+        if grp_err:
+            warnings.append(grp_err)
+        if eff.status in ("locked_manual", "locked_post_cooldown", "locked_post_error"):
+            warnings.append(eff.lock_reason or eff.label)
+
+        if ci is None:
+            unmatched_c += 1
+            return AutoPostPreviewRowOut(
+                page_id=page.id,
+                page_name=page.name,
+                page_group_name=st.page_group.name if (st and st.page_group) else None,
+                token_id=tok_id,
+                token_name=tok_name,
+                ready=False,
+                warning="Không đủ video chưa gán Page để ghép cho Page này.",
+            )
+
+        # Enforce strict 1 Video = 1 Page rule
+        if ci.owner_page_id is not None and ci.owner_page_id != page.id:
+            warnings.append("Video này đã thuộc Page khác (quy tắc 1 Video = 1 Page).")
+        if ci.id in used_content_ids:
+            warnings.append("Video bị chọn trùng cho ≥ 2 Page trong cùng đợt (cấm đăng trùng).")
+        if not Path(ci.video_path).is_file():
+            warnings.append("Không tìm thấy file video trên ổ đĩa.")
+        if ci.source_id is not None and (page.id, ci.source_id) in used_source_per_page:
+            warnings.append("Trùng cùng Gói Nguồn/Truyện trên cùng 1 Page trong đợt này.")
+
+        used_content_ids.add(ci.id)
+        if ci.source_id is not None:
+            used_source_per_page.add((page.id, ci.source_id))
+
+        cap = cap_ov if cap_ov is not None else (ci.caption or "")
+        ch1 = ch1_ov if ch1_ov is not None else (ci.first_chapter_url or "")
+        comment_prev = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
+        is_ready = len(warnings) == 0
+        if is_ready:
+            ready_c += 1
+        else:
+            blocked_c += 1
+
+        return AutoPostPreviewRowOut(
+            page_id=page.id,
+            page_name=page.name,
+            page_group_name=st.page_group.name if (st and st.page_group) else None,
+            token_id=tok_id,
+            token_name=tok_name,
+            content_item_id=ci.id,
+            content_title=ci.title,
+            source_id=ci.source_id,
+            video_filename=Path(ci.video_path).name,
+            caption_preview=cap,
+            comment_preview=comment_prev,
+            ready=is_ready,
+            warning=" · ".join(warnings) if warnings else None,
+        )
+
+    if payload.explicit_pairs:
+        cids = list({ep.content_item_id for ep in payload.explicit_pairs})
+        ci_map = {
+            c.id: c
+            for c in db.execute(select(ContentItem).where(ContentItem.id.in_(cids))).scalars().all()
+        }
+        for ep in payload.explicit_pairs:
+            p = pages_by_id.get(ep.page_id)
+            if p is None:
+                continue
+            rows.append(
+                _build_row(
+                    p,
+                    ci_map.get(ep.content_item_id),
+                    ep.caption_override,
+                    ep.first_chapter_url_override,
+                )
+            )
+    else:
+        # Smart 1-to-1 pairing: only pick unassigned content items (owner_page_id IS NULL)
+        if payload.content_item_ids:
+            ci_rows = (
+                db.execute(
+                    select(ContentItem).where(ContentItem.id.in_(payload.content_item_ids))
+                )
+                .scalars()
+                .all()
+            )
+            ci_by_id = {c.id: c for c in ci_rows}
+            available_items = [
+                ci_by_id[cid]
+                for cid in payload.content_item_ids
+                if cid in ci_by_id and ci_by_id[cid].owner_page_id is None
+            ]
+        else:
+            available_items = list(
+                db.execute(
+                    select(ContentItem)
+                    .where(ContentItem.status == "ready", ContentItem.owner_page_id.is_(None))
+                    .order_by(ContentItem.created_at.asc(), ContentItem.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+
+        # Pair eligible pages first so blocked pages don't waste ready videos!
+        ordered_pages = [pages_by_id[pid] for pid in target_page_ids if pid in pages_by_id]
+        eligible_pages: list[FbPage] = []
+        ineligible_pages: list[FbPage] = []
+        for p in ordered_pages:
+            st = state_by_page.get(p.id)
+            eff = analytics_service.compute_page_effective_status(db, p, st)
+            _lnk, grp_err = _pick_token_link_for_page_in_group(p, tg.id)
+            if grp_err or eff.status in ("locked_manual", "locked_post_cooldown", "locked_post_error"):
+                ineligible_pages.append(p)
+            else:
+                eligible_pages.append(p)
+
+        pool = list(available_items)
+        for p in eligible_pages:
+            ci = pool.pop(0) if pool else None
+            rows.append(_build_row(p, ci))
+        for p in ineligible_pages:
+            rows.append(_build_row(p, None))
+
+    db.commit()
+    return AutoPostPreviewResponse(
+        token_group_id=tg.id,
+        token_group_name=tg.name,
+        ready_count=ready_c,
+        blocked_count=blocked_c,
+        unmatched_pages_count=unmatched_c,
+        rows=rows,
+    )
+
+
+def _serialize_campaign(db: Session, camp: AutoPostCampaign) -> AutoPostCampaignOut:
+    items_rows = (
+        db.execute(
+            select(AutoPostItem)
+            .where(AutoPostItem.campaign_id == camp.id)
+            .order_by(AutoPostItem.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    page_ids = {i.page_id for i in items_rows}
+    token_ids = {i.token_id for i in items_rows if i.token_id is not None}
+    ci_ids = {i.content_item_id for i in items_rows if i.content_item_id is not None}
+
+    pages_map = (
+        {p.id: p for p in db.execute(select(FbPage).where(FbPage.id.in_(page_ids))).scalars().all()}
+        if page_ids
+        else {}
+    )
+    tokens_map = (
+        {t.id: t for t in db.execute(select(FbToken).where(FbToken.id.in_(token_ids))).scalars().all()}
+        if token_ids
+        else {}
+    )
+    cis_map = (
+        {c.id: c for c in db.execute(select(ContentItem).where(ContentItem.id.in_(ci_ids))).scalars().all()}
+        if ci_ids
+        else {}
+    )
+    tg = db.get(FbTokenGroup, camp.token_group_id) if camp.token_group_id else None
+
+    out_items: list[AutoPostItemOut] = []
+    for it in items_rows:
+        p = pages_map.get(it.page_id)
+        t = tokens_map.get(it.token_id) if it.token_id else None
+        ci = cis_map.get(it.content_item_id) if it.content_item_id else None
+        out_items.append(
+            AutoPostItemOut(
+                id=it.id,
+                campaign_id=it.campaign_id,
+                page_id=it.page_id,
+                page_name=p.name if p else f"Page #{it.page_id}",
+                fb_page_id=p.fb_page_id if p else "",
+                token_id=it.token_id,
+                token_name=t.name if t else None,
+                content_item_id=it.content_item_id,
+                content_title=ci.title if ci else None,
+                source_id=it.source_id,
+                reel_id=it.reel_id,
+                video_path=it.video_path,
+                video_filename=Path(it.video_path).name if it.video_path else "",
+                caption_used=it.caption_used,
+                first_chapter_url=it.first_chapter_url,
+                comment_text=it.comment_text,
+                is_repost=bool(it.is_repost),
+                status=it.status,  # type: ignore[arg-type]
+                fb_reel_id=it.fb_reel_id,
+                permalink_url=it.permalink_url,
+                comment_id=it.comment_id,
+                comment_error=it.comment_error,
+                error_type=it.error_type,  # type: ignore[arg-type]
+                error_message=it.error_message,
+                published_at=_ensure_utc(it.published_at),
+                created_at=_ensure_utc(it.created_at) or _utcnow(),
+            )
+        )
+
+    return AutoPostCampaignOut(
+        id=camp.id,
+        name=camp.name,
+        mode=camp.mode,  # type: ignore[arg-type]
+        token_group_id=camp.token_group_id,
+        token_group_name=tg.name if tg else None,
+        cooldown_hours=camp.cooldown_hours,
+        comment_enabled=bool(camp.comment_enabled),
+        comment_prefix=camp.comment_prefix,
+        delay_min_seconds=camp.delay_min_seconds,
+        delay_max_seconds=camp.delay_max_seconds,
+        scheduled_at=_ensure_utc(camp.scheduled_at),
+        status=camp.status,  # type: ignore[arg-type]
+        total_items=camp.total_items,
+        succeeded_items=camp.succeeded_items,
+        failed_items=camp.failed_items,
+        skipped_items=camp.skipped_items,
+        started_at=_ensure_utc(camp.started_at),
+        finished_at=_ensure_utc(camp.finished_at),
+        created_at=_ensure_utc(camp.created_at) or _utcnow(),
+        updated_at=_ensure_utc(camp.updated_at) or _utcnow(),
+        items=out_items,
+    )
+
+
+def _refresh_campaign_counters(db: Session, campaign_id: int, *, force_done: bool = False) -> None:
+    camp = db.get(AutoPostCampaign, campaign_id)
+    if camp is None:
+        return
+    items = (
+        db.execute(select(AutoPostItem).where(AutoPostItem.campaign_id == campaign_id))
+        .scalars()
+        .all()
+    )
+    ok_c = sum(1 for i in items if i.status == "published")
+    fail_c = sum(1 for i in items if i.status == "failed")
+    skip_c = sum(1 for i in items if i.status == "skipped")
+    active_c = sum(1 for i in items if i.status in ("pending", "uploading"))
+
+    camp.total_items = len(items)
+    camp.succeeded_items = ok_c
+    camp.failed_items = fail_c
+    camp.skipped_items = skip_c
+
+    if camp.status == "cancelled":
+        if camp.finished_at is None:
+            camp.finished_at = _utcnow()
+    elif active_c == 0 or force_done:
+        if ok_c == len(items) and len(items) > 0:
+            camp.status = "completed"
+        elif ok_c > 0:
+            camp.status = "partial"
+        else:
+            camp.status = "failed"
+        camp.finished_at = _utcnow()
+    camp.updated_at = _utcnow()
+    db.commit()
+
+
+# --- Execution Worker (Always releases SQLite write locks BEFORE Meta HTTP awaits) ---
+
+
+async def run_campaign_by_id(
+    campaign_id: int,
+    publisher: MetaReelsPublisher | None = None,
+    *,
+    session_factory: sessionmaker = SessionLocal,
+    skip_delays: bool = False,
+) -> None:
+    pub = publisher or get_reels_publisher()
+    try:
+        with session_factory() as db:
+            camp = db.get(AutoPostCampaign, campaign_id)
+            if camp is None or camp.status in ("cancelled", "completed"):
+                return
+            camp.status = "running"
+            camp.started_at = camp.started_at or _utcnow()
+            camp.finished_at = None
+            camp.updated_at = _utcnow()
+            token_group_id = camp.token_group_id
+            cooldown_hours = float(camp.cooldown_hours)
+            delay_min = max(0, int(camp.delay_min_seconds))
+            delay_max = max(delay_min, int(camp.delay_max_seconds))
+            item_ids = list(
+                db.execute(
+                    select(AutoPostItem.id)
+                    .where(
+                        AutoPostItem.campaign_id == campaign_id,
+                        AutoPostItem.status == "pending",
+                    )
+                    .order_by(AutoPostItem.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            db.commit()
+
+        locked_token_ids_this_run: set[int] = set()
+
+        for idx, item_id in enumerate(item_ids):
+            # Jitter delay between pages (skip before first item or in inline test mode)
+            if idx > 0 and not skip_delays and delay_max > 0:
+                wait_s = random.uniform(delay_min, delay_max)
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+
+            # Check cancellation & prepare item credentials in a short DB session (commit BEFORE HTTP!)
+            with session_factory() as db:
+                camp = db.get(AutoPostCampaign, campaign_id)
+                if camp is None or camp.status == "cancelled":
+                    return
+                it = db.get(AutoPostItem, item_id)
+                if it is None or it.status != "pending":
+                    continue
+
+                pages = _load_pages_with_links(db, [it.page_id])
+                if not pages:
+                    it.status = "skipped"
+                    it.error_message = "Fanpage không còn tồn tại trong hệ thống."
+                    db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                    continue
+                page = pages[0]
+                st = db.execute(
+                    select(FbPageState).where(FbPageState.page_id == page.id)
+                ).scalar_one_or_none()
+                eff = analytics_service.compute_page_effective_status(db, page, st)
+                if eff.status in ("locked_manual", "locked_post_cooldown", "locked_post_error"):
+                    it.status = "skipped"
+                    it.error_message = eff.lock_reason or f"Page đang ở trạng thái: {eff.label}."
+                    db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                    continue
+
+                if token_group_id is None:
+                    it.status = "failed"
+                    it.error_type = "token_error"
+                    it.error_message = "Chiến dịch chưa chọn Nhóm Token."
+                    db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                    continue
+
+                lnk, grp_err = _pick_token_link_for_page_in_group(page, token_group_id)
+                if lnk is None or lnk.token is None or grp_err or lnk.token.id in locked_token_ids_this_run:
+                    it.status = "failed"
+                    it.error_type = "token_error"
+                    it.error_message = grp_err or "Token trong Nhóm này đã bị khóa lỗi."
+                    db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                    continue
+
+                page_token = decrypt_secret(lnk.encrypted_page_access_token)
+                token_id = lnk.token.id
+                fb_page_id = page.fb_page_id
+                page_id = page.id
+                video_path = Path(it.video_path)
+                caption_used = it.caption_used
+                comment_text = it.comment_text
+                content_item_id = it.content_item_id
+
+                it.token_id = token_id
+                it.status = "uploading"
+                it.error_type = "none"
+                it.error_message = None
+                it.updated_at = _utcnow()
+                db.commit()
+
+            # ---- HTTP Upload & Publish Reel (NO open DB transaction!) ----
+            try:
+                pub_res = await pub.publish_reel(
+                    page_token, fb_page_id, video_path, caption_used
+                )
+            except MetaGraphError as exc:
+                err_kind = classify_publish_error(exc)
+                err_short = exc.format_short()
+                with session_factory() as db:
+                    it = db.get(AutoPostItem, item_id)
+                    if it is not None:
+                        it.status = "failed"
+                        it.error_type = err_kind
+                        it.error_message = err_short
+                        it.updated_at = _utcnow()
+                    if err_kind == "token_error":
+                        tok = db.get(FbToken, token_id)
+                        if tok is not None:
+                            tok.is_locked = True
+                            tok.status = "locked"
+                            tok.locked_at = _utcnow()
+                            tok.lock_source = "autopost"
+                            tok.lock_reason = f"Lỗi đăng Reels: {err_short}"
+                            tok.last_error = err_short
+                        locked_token_ids_this_run.add(token_id)
+                        db.commit()
+                    elif err_kind == "page_error":
+                        db.commit()
+                        analytics_service.apply_post_error_lock(
+                            db, page_id, f"Lỗi đăng Reels trên Page: {err_short}"
+                        )
+                    else:
+                        db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                continue
+            except Exception as exc:
+                with session_factory() as db:
+                    it = db.get(AutoPostItem, item_id)
+                    if it is not None:
+                        it.status = "failed"
+                        it.error_type = "transient"
+                        it.error_message = str(exc)
+                        it.updated_at = _utcnow()
+                        db.commit()
+                    _refresh_campaign_counters(db, campaign_id)
+                continue
+
+            # ---- Optional First Comment (e.g. "FULL STORY: <first_chapter_url>") ----
+            comment_id: str | None = None
+            comment_err: str | None = None
+            if comment_text and comment_text.strip():
+                try:
+                    comment_id = await pub.post_first_comment(
+                        page_token, pub_res.fb_reel_id, comment_text.strip()
+                    )
+                except MetaGraphError as exc:
+                    comment_err = exc.format_short()
+                except Exception as exc:
+                    comment_err = str(exc)
+
+            # ---- Persist Publish Success + 1-Video-1-Page Ownership + 5h Page Cooldown ----
+            now = _utcnow()
+            with session_factory() as db:
+                it = db.get(AutoPostItem, item_id)
+                if it is not None:
+                    it.status = "published"
+                    it.fb_reel_id = pub_res.fb_reel_id
+                    it.permalink_url = pub_res.permalink_url
+                    it.comment_id = comment_id
+                    it.comment_error = comment_err
+                    it.published_at = now
+                    it.updated_at = now
+
+                if content_item_id is not None:
+                    ci = db.get(ContentItem, content_item_id)
+                    if ci is not None:
+                        if ci.owner_page_id is None:
+                            ci.owner_page_id = page_id
+                        ci.status = "used"
+                        ci.posted_count = int(ci.posted_count or 0) + 1
+                        ci.last_posted_at = now
+                        ci.updated_at = now
+                        content_service.sync_source_status(db, ci.source_id)
+
+                db.commit()
+
+                if cooldown_hours > 0:
+                    analytics_service.apply_post_cooldown_lock(
+                        db,
+                        page_id,
+                        cooldown_hours,
+                        reason=f"Nghỉ giãn cách {cooldown_hours:g}h sau khi đăng Reels.",
+                    )
+
+                _refresh_campaign_counters(db, campaign_id)
+
+        with session_factory() as db:
+            _refresh_campaign_counters(db, campaign_id, force_done=True)
+    finally:
+        _running_campaign_tasks.pop(campaign_id, None)
+        aclose = getattr(pub, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+
+def _launch_campaign_task(campaign_id: int, publisher: MetaReelsPublisher | None = None) -> None:
+    task = asyncio.create_task(run_campaign_by_id(campaign_id, publisher=publisher))
+    _running_campaign_tasks[campaign_id] = task
+
+
+async def create_campaign(
+    db: Session,
+    payload: AutoPostCampaignCreateRequest,
+    *,
+    inline: bool = False,
+    publisher: MetaReelsPublisher | None = None,
+) -> AutoPostCampaignOut:
+    tg = db.get(FbTokenGroup, payload.token_group_id)
+    if tg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Token.")
+
+    settings = get_or_create_settings(db)
+    cooldown_h = (
+        payload.cooldown_hours
+        if payload.cooldown_hours is not None
+        else settings.default_cooldown_hours
+    )
+    d_min = (
+        payload.delay_min_seconds
+        if payload.delay_min_seconds is not None
+        else settings.delay_min_seconds
+    )
+    d_max = (
+        payload.delay_max_seconds
+        if payload.delay_max_seconds is not None
+        else settings.delay_max_seconds
+    )
+    if d_max < d_min:
+        d_max = d_min
+
+    # Validate strict 1 Video = 1 Page rule across all pairs BEFORE creating campaign!
+    seen_cids: set[int] = set()
+    seen_page_source: set[tuple[int, int]] = set()
+    resolved_items: list[tuple[FbPage, ContentItem, str, str, bool]] = []
+
+    page_ids = list({p.page_id for p in payload.pairs})
+    pages_by_id = {p.id: p for p in _load_pages_with_links(db, page_ids)}
+    ci_ids = list({p.content_item_id for p in payload.pairs})
+    ci_by_id = {
+        c.id: c
+        for c in db.execute(select(ContentItem).where(ContentItem.id.in_(ci_ids))).scalars().all()
+    }
+
+    for pair in payload.pairs:
+        page = pages_by_id.get(pair.page_id)
+        if page is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Không tìm thấy Fanpage #{pair.page_id}.",
+            )
+        ci = ci_by_id.get(pair.content_item_id)
+        if ci is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Không tìm thấy Content #{pair.content_item_id}.",
+            )
+        if ci.id in seen_cids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Video '{ci.title}' bị chọn trùng cho nhiều Page (quy tắc 1 Video = 1 Page).",
+            )
+        if ci.owner_page_id is not None and ci.owner_page_id != page.id:
+            owner_p = db.get(FbPage, ci.owner_page_id)
+            owner_name = owner_p.name if owner_p else f"Page #{ci.owner_page_id}"
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Video '{ci.title}' đã thuộc Page '{owner_name}', không được đăng sang Page '{page.name}' (quy tắc 1 Video = 1 Page).",
+            )
+        if ci.source_id is not None and (page.id, ci.source_id) in seen_page_source:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Không thể đăng 2 video cùng 1 nguồn truyện lên cùng Page '{page.name}' trong 1 đợt.",
+            )
+        if not Path(ci.video_path).is_file():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Không tìm thấy file video của '{ci.title}' trên ổ đĩa.",
+            )
+
+        seen_cids.add(ci.id)
+        if ci.source_id is not None:
+            seen_page_source.add((page.id, ci.source_id))
+        cap = pair.caption_override if pair.caption_override is not None else (ci.caption or "")
+        ch1 = (
+            pair.first_chapter_url_override
+            if pair.first_chapter_url_override is not None
+            else (ci.first_chapter_url or "")
+        )
+        is_repost = ci.owner_page_id == page.id
+        resolved_items.append((page, ci, cap, ch1, is_repost))
+
+    now = _utcnow()
+    sched = _ensure_utc(payload.scheduled_at)
+    is_scheduled = bool(sched is not None and sched > now)
+    camp_name = (payload.name or "").strip() or (
+        f"Auto Post · {tg.name} · {len(resolved_items)} Page ({datetime.now().strftime('%H:%M %d/%m')})"
+    )
+
+    camp = AutoPostCampaign(
+        name=camp_name[:200],
+        mode="normal",
+        token_group_id=tg.id,
+        cooldown_hours=cooldown_h,
+        comment_enabled=payload.comment_enabled,
+        comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        delay_min_seconds=d_min,
+        delay_max_seconds=d_max,
+        scheduled_at=sched if is_scheduled else None,
+        status="scheduled" if is_scheduled else "running",
+        total_items=len(resolved_items),
+        started_at=None if is_scheduled else now,
+    )
+    db.add(camp)
+    db.flush()
+
+    for page, ci, cap, ch1, is_rep in resolved_items:
+        lnk, _ = _pick_token_link_for_page_in_group(page, tg.id)
+        comment_text = _build_first_comment(
+            camp.comment_enabled, camp.comment_prefix, ch1
+        )
+        db.add(
+            AutoPostItem(
+                campaign_id=camp.id,
+                page_id=page.id,
+                token_id=lnk.token.id if (lnk and lnk.token) else None,
+                content_item_id=ci.id,
+                source_id=ci.source_id,
+                video_path=ci.video_path,
+                caption_used=cap,
+                first_chapter_url=ch1,
+                comment_text=comment_text,
+                is_repost=is_rep,
+                status="pending",
+            )
+        )
+
+    db.commit()
+    camp_id = camp.id
+
+    if not is_scheduled:
+        if inline:
+            inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            await run_campaign_by_id(
+                camp_id, publisher=publisher, session_factory=inline_factory, skip_delays=True
+            )
+            db.expire_all()
+        else:
+            _launch_campaign_task(camp_id, publisher=publisher)
+
+    loaded = db.get(AutoPostCampaign, camp_id)
+    assert loaded is not None
+    return _serialize_campaign(db, loaded)
+
+
+async def create_single_repost(
+    db: Session,
+    payload: AutoPostSingleRepostRequest,
+    *,
+    inline: bool = False,
+    publisher: MetaReelsPublisher | None = None,
+) -> AutoPostCampaignOut:
+    """Repost a previously published article or Top View Reel onto the EXACT SAME Fanpage."""
+    tg = db.get(FbTokenGroup, payload.token_group_id)
+    if tg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Token.")
+
+    pages = _load_pages_with_links(db, [payload.page_id])
+    if not pages:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+    page = pages[0]
+
+    ci: ContentItem | None = None
+    reel: FbReel | None = None
+
+    if payload.reel_id is not None:
+        reel = db.get(FbReel, payload.reel_id)
+        if reel is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy bài Reel.")
+        if reel.page_id != page.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Bài Reel này thuộc Fanpage khác. Chế độ Đăng lại chỉ cho phép đăng lại trên chính Fanpage đó.",
+            )
+        ci = _find_local_content_for_reel(db, page.id, reel)
+
+    if payload.content_item_id is not None:
+        ci = db.get(ContentItem, payload.content_item_id)
+        if ci is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Content.")
+
+    if ci is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bài viết này chưa có file video trên máy. Hãy bấm 'Tải video về Kho Content' trước khi đăng lại.",
+        )
+
+    # Strict 1 Video = 1 Page check!
+    if ci.owner_page_id is not None and ci.owner_page_id != page.id:
+        owner_p = db.get(FbPage, ci.owner_page_id)
+        owner_name = owner_p.name if owner_p else f"Page #{ci.owner_page_id}"
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Video này thuộc Page '{owner_name}', không được đăng lại sang Page '{page.name}' (quy tắc 1 Video = 1 Page).",
+        )
+    if not Path(ci.video_path).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không tìm thấy file video trên ổ đĩa để đăng lại.",
+        )
+
+    settings = get_or_create_settings(db)
+    cooldown_h = (
+        payload.cooldown_hours
+        if payload.cooldown_hours is not None
+        else settings.default_cooldown_hours
+    )
+    cap = payload.caption_override if payload.caption_override is not None else (ci.caption or "")
+    ch1 = (
+        payload.first_chapter_url_override
+        if payload.first_chapter_url_override is not None
+        else (ci.first_chapter_url or _extract_first_url(cap))
+    )
+    comment_text = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
+    lnk, _ = _pick_token_link_for_page_in_group(page, tg.id)
+
+    now = _utcnow()
+    sched = _ensure_utc(payload.scheduled_at)
+    is_scheduled = bool(sched is not None and sched > now)
+    mode_val = "top_views" if reel is not None else "repost"
+
+    camp = AutoPostCampaign(
+        name=f"Đăng lại · {page.name} · {ci.title[:80]}"[:200],
+        mode=mode_val,
+        token_group_id=tg.id,
+        cooldown_hours=cooldown_h,
+        comment_enabled=payload.comment_enabled,
+        comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        delay_min_seconds=0,
+        delay_max_seconds=0,
+        scheduled_at=sched if is_scheduled else None,
+        status="scheduled" if is_scheduled else "running",
+        total_items=1,
+        started_at=None if is_scheduled else now,
+    )
+    db.add(camp)
+    db.flush()
+
+    db.add(
+        AutoPostItem(
+            campaign_id=camp.id,
+            page_id=page.id,
+            token_id=lnk.token.id if (lnk and lnk.token) else None,
+            content_item_id=ci.id,
+            source_id=ci.source_id,
+            reel_id=reel.id if reel else None,
+            video_path=ci.video_path,
+            caption_used=cap,
+            first_chapter_url=ch1,
+            comment_text=comment_text,
+            is_repost=True,
+            status="pending",
+        )
+    )
+    db.commit()
+    camp_id = camp.id
+
+    if not is_scheduled:
+        if inline:
+            inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            await run_campaign_by_id(
+                camp_id, publisher=publisher, session_factory=inline_factory, skip_delays=True
+            )
+            db.expire_all()
+        else:
+            _launch_campaign_task(camp_id, publisher=publisher)
+
+    loaded = db.get(AutoPostCampaign, camp_id)
+    assert loaded is not None
+    return _serialize_campaign(db, loaded)
+
+
+def list_campaigns(db: Session, *, limit: int = 30) -> list[AutoPostCampaignOut]:
+    rows = (
+        db.execute(
+            select(AutoPostCampaign)
+            .order_by(desc(AutoPostCampaign.created_at), desc(AutoPostCampaign.id))
+            .limit(max(1, min(limit, 100)))
+        )
+        .scalars()
+        .all()
+    )
+    return [_serialize_campaign(db, r) for r in rows]
+
+
+def get_campaign(db: Session, campaign_id: int) -> AutoPostCampaignOut:
+    camp = db.get(AutoPostCampaign, campaign_id)
+    if camp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy chiến dịch.")
+    return _serialize_campaign(db, camp)
+
+
+def cancel_campaign(db: Session, campaign_id: int) -> AutoPostCampaignOut:
+    camp = db.get(AutoPostCampaign, campaign_id)
+    if camp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy chiến dịch.")
+    if camp.status in ("completed", "failed", "cancelled"):
+        return _serialize_campaign(db, camp)
+    camp.status = "cancelled"
+    camp.finished_at = _utcnow()
+    pending_items = (
+        db.execute(
+            select(AutoPostItem).where(
+                AutoPostItem.campaign_id == campaign_id,
+                AutoPostItem.status == "pending",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for it in pending_items:
+        it.status = "skipped"
+        it.error_message = "Chiến dịch đã bị hủy bởi người dùng."
+    db.commit()
+    task = _running_campaign_tasks.get(campaign_id)
+    if task is not None and not task.done():
+        task.cancel()
+    return _serialize_campaign(db, camp)
+
+
+async def retry_failed_items(
+    db: Session,
+    campaign_id: int,
+    *,
+    token_group_id: int | None = None,
+    inline: bool = False,
+    publisher: MetaReelsPublisher | None = None,
+) -> AutoPostCampaignOut:
+    camp = db.get(AutoPostCampaign, campaign_id)
+    if camp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy chiến dịch.")
+    if camp.status == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Chiến dịch đang chạy, vui lòng chờ hoàn tất trước khi thử lại.",
+        )
+    if token_group_id is not None:
+        if db.get(FbTokenGroup, token_group_id) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Token.")
+        camp.token_group_id = token_group_id
+
+    failed_items = (
+        db.execute(
+            select(AutoPostItem).where(
+                AutoPostItem.campaign_id == campaign_id,
+                AutoPostItem.status.in_(["failed", "skipped"]),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not failed_items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không có bài lỗi hoặc bị bỏ qua nào để thử lại.",
+        )
+    for it in failed_items:
+        it.status = "pending"
+        it.error_type = "none"
+        it.error_message = None
+    camp.status = "running"
+    camp.finished_at = None
+    db.commit()
+
+    if inline:
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await run_campaign_by_id(
+            campaign_id, publisher=publisher, session_factory=inline_factory, skip_delays=True
+        )
+        db.expire_all()
+    else:
+        _launch_campaign_task(campaign_id, publisher=publisher)
+
+    loaded = db.get(AutoPostCampaign, campaign_id)
+    assert loaded is not None
+    return _serialize_campaign(db, loaded)
+
+
+async def retry_item_comment(
+    db: Session,
+    item_id: int,
+    publisher: MetaReelsPublisher | None = None,
+) -> AutoPostItemOut:
+    it = db.get(AutoPostItem, item_id)
+    if it is None or not it.fb_reel_id or not it.comment_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bài đăng này chưa xuất bản hoặc không có nội dung bình luận.",
+        )
+    camp = db.get(AutoPostCampaign, it.campaign_id)
+    pages = _load_pages_with_links(db, [it.page_id])
+    if not pages or camp is None or camp.token_group_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage/Nhóm Token.")
+    lnk, err = _pick_token_link_for_page_in_group(pages[0], camp.token_group_id)
+    if lnk is None or err:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err or "Không có Token hợp lệ.")
+
+    page_token = decrypt_secret(lnk.encrypted_page_access_token)
+    pub = publisher or get_reels_publisher()
+    try:
+        cid = await pub.post_first_comment(page_token, it.fb_reel_id, it.comment_text)
+        it.comment_id = cid
+        it.comment_error = None
+        db.commit()
+    except MetaGraphError as exc:
+        it.comment_error = exc.format_short()
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Thử comment lại thất bại: {exc.format_short()}",
+        ) from exc
+    finally:
+        aclose = getattr(pub, "aclose", None)
+        if callable(aclose):
+            await aclose()
+
+    camp_out = _serialize_campaign(db, camp)
+    for item_out in camp_out.items:
+        if item_out.id == it.id:
+            return item_out
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy item.")
+
+
+def list_page_posted_history(db: Session, page_id: int, *, limit: int = 50) -> list[AutoPostItemOut]:
+    rows = (
+        db.execute(
+            select(AutoPostItem)
+            .where(AutoPostItem.page_id == page_id, AutoPostItem.status == "published")
+            .order_by(desc(AutoPostItem.published_at), desc(AutoPostItem.id))
+            .limit(max(1, min(limit, 200)))
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return []
+    page = db.get(FbPage, page_id)
+    token_ids = {r.token_id for r in rows if r.token_id}
+    ci_ids = {r.content_item_id for r in rows if r.content_item_id}
+    tokens_map = (
+        {t.id: t for t in db.execute(select(FbToken).where(FbToken.id.in_(token_ids))).scalars().all()}
+        if token_ids
+        else {}
+    )
+    cis_map = (
+        {c.id: c for c in db.execute(select(ContentItem).where(ContentItem.id.in_(ci_ids))).scalars().all()}
+        if ci_ids
+        else {}
+    )
+    return [
+        AutoPostItemOut(
+            id=it.id,
+            campaign_id=it.campaign_id,
+            page_id=it.page_id,
+            page_name=page.name if page else f"Page #{it.page_id}",
+            fb_page_id=page.fb_page_id if page else "",
+            token_id=it.token_id,
+            token_name=tokens_map[it.token_id].name if (it.token_id and it.token_id in tokens_map) else None,
+            content_item_id=it.content_item_id,
+            content_title=cis_map[it.content_item_id].title if (it.content_item_id and it.content_item_id in cis_map) else None,
+            source_id=it.source_id,
+            reel_id=it.reel_id,
+            video_path=it.video_path,
+            video_filename=Path(it.video_path).name if it.video_path else "",
+            caption_used=it.caption_used,
+            first_chapter_url=it.first_chapter_url,
+            comment_text=it.comment_text,
+            is_repost=bool(it.is_repost),
+            status=it.status,  # type: ignore[arg-type]
+            fb_reel_id=it.fb_reel_id,
+            permalink_url=it.permalink_url,
+            comment_id=it.comment_id,
+            comment_error=it.comment_error,
+            error_type=it.error_type,  # type: ignore[arg-type]
+            error_message=it.error_message,
+            published_at=_ensure_utc(it.published_at),
+            created_at=_ensure_utc(it.created_at) or _utcnow(),
+        )
+        for it in rows
+    ]
+
+
+def recover_orphaned_campaigns(db: Session) -> int:
+    running = (
+        db.execute(select(AutoPostCampaign).where(AutoPostCampaign.status == "running"))
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    for camp in running:
+        if camp.id in _running_campaign_tasks:
+            continue
+        pending = (
+            db.execute(
+                select(AutoPostItem).where(
+                    AutoPostItem.campaign_id == camp.id,
+                    AutoPostItem.status.in_(["pending", "uploading"]),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for it in pending:
+            it.status = "failed"
+            it.error_type = "transient"
+            it.error_message = "Bị gián đoạn do ứng dụng khởi động lại (bấm Thử lại để đăng tiếp)."
+        _refresh_campaign_counters(db, camp.id, force_done=True)
+        recovered += 1
+    return recovered
+
+
+async def dispatch_due_scheduled_campaigns() -> None:
+    now = _utcnow()
+    with SessionLocal() as db:
+        due_ids = list(
+            db.execute(
+                select(AutoPostCampaign.id).where(
+                    AutoPostCampaign.status == "scheduled",
+                    AutoPostCampaign.scheduled_at.is_not(None),
+                    AutoPostCampaign.scheduled_at <= now,
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for cid in due_ids:
+        if cid not in _running_campaign_tasks:
+            _launch_campaign_task(cid)
