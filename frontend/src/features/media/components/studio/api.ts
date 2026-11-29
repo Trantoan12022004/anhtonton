@@ -239,6 +239,7 @@ export function fetchAutoPipelineJobDetail(jobId: number): Promise<AutoPipelineJ
 export function startAutoPipelineJob(payload: {
   reels_urls: string[];
   preset_ids: number[];
+  pipeline_mode?: "render_with_presets" | "caption_only_wait_video";
   pause_before_scrape: boolean;
 }): Promise<AutoPipelineJob> {
   return apiPost<AutoPipelineJob>("/studio/jobs/auto-pipeline", payload);
