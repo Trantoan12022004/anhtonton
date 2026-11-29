@@ -316,9 +316,13 @@ AutoJobStatusLiteral = Literal[
 ]
 
 
+AutoPipelineModeLiteral = Literal["render_with_presets", "caption_only_wait_video"]
+
+
 class AutoPipelineCreateRequest(BaseModel):
     reels_urls: list[str] = Field(..., min_length=1)
-    preset_ids: list[int] = Field(..., min_length=1)
+    preset_ids: list[int] = Field(default_factory=list)
+    pipeline_mode: AutoPipelineModeLiteral = "render_with_presets"
     pause_before_scrape: bool = False
 
 

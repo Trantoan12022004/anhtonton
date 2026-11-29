@@ -314,5 +314,29 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
         assert final_job["waiting_items"] == 0
         assert final_job["failed_items"] == 1
 
+        # Verify Type 2 (caption_only_wait_video): downloads sample video, skips FFmpeg, creates ContentSource(waiting_video)
+        resp_t2 = client.post(
+            "/api/v1/studio/jobs/auto-pipeline?inline=true",
+            json={
+                "reels_urls": [reel_auto_ok],
+                "preset_ids": [],
+                "pipeline_mode": "caption_only_wait_video",
+                "pause_before_scrape": False,
+            },
+        )
+        assert resp_t2.status_code == 202, resp_t2.text
+        job_t2 = resp_t2.json()
+        assert job_t2["status"] == "completed"
+        assert job_t2["completed_items"] == 1
+        assert job_t2["items"][0]["rendered_outputs"] == []
+
+        sources_res = client.get("/api/v1/content/sources?status=waiting_video").json()
+        assert sources_res["summary"]["waiting_video_count"] >= 1
+        t2_src = sources_res["sources"][0]
+        assert t2_src["origin_mode"] == "type2_caption_only"
+        assert t2_src["sample_video_exists"] is True
+        assert t2_src["first_chapter_url"].startswith("https://cms.example.com/the-hidden-heir")
+        assert t2_src["video_count"] == 0
+
     engine.dispose()
     get_settings.cache_clear()

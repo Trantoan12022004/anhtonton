@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.modules.content import service as content_service
-from app.modules.content.schemas import ContentItemCreate
+from app.modules.content.schemas import ContentItemCreate, ContentSourceCreate
 from app.modules.media.downloader import (
     VideoDownloadError,
     VideoDownloader,
@@ -573,7 +573,7 @@ async def _run_item_from_stage(
 
             start_stage = "render"
 
-        # ---- STAGE 3: Render M Presets + Compose Caption + Save to Content Warehouse ----
+        # ---- STAGE 3: Create ContentSource (with sample reference video) + Optional Render M Presets ----
         if start_stage == "render":
             with session_factory() as db:
                 it = db.get(StudioAutoItem, item_id)
@@ -581,7 +581,7 @@ async def _run_item_from_stage(
                     return
                 src_video = Path(it.downloaded_video_path or "")
                 if not src_video.is_file():
-                    raise RuntimeError("Không tìm thấy file video Reels đã tải để render.")
+                    raise RuntimeError("Không tìm thấy file video Reels đã tải để xử lý.")
                 first_ch_url = (it.first_chapter_url or "").strip()
                 final_cap = compose_final_caption(it.reels_caption, first_ch_url)
                 story_title = it.story_title or it.reels_title or src_video.stem
@@ -589,12 +589,42 @@ async def _run_item_from_stage(
                 total_chapters = it.total_chapters
                 cover_image_url = it.cover_image_url
 
-                it.status = "rendering"
+                is_type2_caption_only = len(preset_ids) == 0
+                src_row = content_service.create_content_source_record(
+                    db,
+                    ContentSourceCreate(
+                        title=story_title[:255],
+                        caption=final_cap,
+                        first_chapter_url=first_ch_url,
+                        source_reels_url=reels_url,
+                        source_story_url=source_story_url,
+                        total_chapters=total_chapters,
+                        cover_image_url=cover_image_url,
+                        sample_video_path=str(src_video.resolve()),
+                        origin_mode="type2_caption_only" if is_type2_caption_only else "option2_auto",
+                        status="waiting_video",
+                    ),
+                    commit=False,
+                )
+                content_source_id = src_row.id
+
                 it.final_caption = final_cap
-                it.progress_percent = 58.0
-                it.progress_message = f"Đang render {len(preset_ids)} Preset..."
                 it.error_message = None
                 it.updated_at = _utcnow()
+
+                if is_type2_caption_only:
+                    it.status = "completed"
+                    it.progress_percent = 100.0
+                    it.progress_message = (
+                        "Hoàn thành Kiểu 2! Đã lưu Gói Nguồn (kèm Video mẫu đối chiếu) vào Tab Content — sẵn sàng gắn nhiều video."
+                    )
+                    db.commit()
+                    _refresh_job_status(db, job_id)
+                    return
+
+                it.status = "rendering"
+                it.progress_percent = 58.0
+                it.progress_message = f"Đang render {len(preset_ids)} Preset..."
                 db.commit()
                 _refresh_job_status(db, job_id)
 
@@ -661,11 +691,12 @@ async def _run_item_from_stage(
                         on_progress=_on_render_progress,
                     )
 
-                    # Save independent Content row in Tab Content
+                    # Save independent Content row linked to parent ContentSource in Tab Content
                     with session_factory() as db_save:
                         c_row = content_service.create_content_record(
                             db_save,
                             ContentItemCreate(
+                                source_id=content_source_id,
                                 title=f"{story_title} · {preset_name}"[:255],
                                 video_path=str(render_res.output_path.resolve()),
                                 caption=final_cap,
@@ -828,9 +859,17 @@ async def start_auto_pipeline_job(
             detail="Vui lòng nhập ít nhất 1 link Reels hợp lệ.",
         )
 
-    unique_preset_ids = list(dict.fromkeys(payload.preset_ids))
-    for pid in unique_preset_ids:
-        studio_service.get_preset_or_404(db, pid)
+    if payload.pipeline_mode == "caption_only_wait_video":
+        unique_preset_ids: list[int] = []
+    else:
+        unique_preset_ids = list(dict.fromkeys(payload.preset_ids))
+        if not unique_preset_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Kiểu 1 cần chọn ít nhất 1 Preset (hoặc chuyển sang Kiểu 2 nếu muốn chờ gắn video sau).",
+            )
+        for pid in unique_preset_ids:
+            studio_service.get_preset_or_404(db, pid)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_slug = f"auto-{stamp}-{uuid.uuid4().hex[:4]}"

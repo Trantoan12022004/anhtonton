@@ -64,6 +64,9 @@ export function AutoPipelineRunner({
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
 
   const [reelsText, setReelsText] = useState("");
+  const [pipelineMode, setPipelineMode] = useState<"render_with_presets" | "caption_only_wait_video">(
+    "render_with_presets",
+  );
   const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
   const [pauseBeforeScrape, setPauseBeforeScrape] = useState(false);
 
@@ -151,6 +154,7 @@ export function AutoPipelineRunner({
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
       if (activeJob.completed_items > 0) {
         void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+        void queryClient.invalidateQueries({ queryKey: ["content-sources"] });
       }
     }
   }, [
@@ -173,7 +177,8 @@ export function AutoPipelineRunner({
     mutationFn: () =>
       startAutoPipelineJob({
         reels_urls: parsedReelsUrls,
-        preset_ids: selectedPresetIds,
+        preset_ids: pipelineMode === "caption_only_wait_video" ? [] : selectedPresetIds,
+        pipeline_mode: pipelineMode,
         pause_before_scrape: pauseBeforeScrape,
       }),
     onSuccess: (created) => {
@@ -181,7 +186,10 @@ export function AutoPipelineRunner({
       setReelsText("");
       setBanner({
         tone: "ok",
-        text: `Đã khởi chạy Auto Pipeline '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
+        text:
+          pipelineMode === "caption_only_wait_video"
+            ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (tải Video mẫu + cào truyện + tạo Caption chờ gắn video)!`
+            : `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
     },
@@ -317,7 +325,10 @@ export function AutoPipelineRunner({
     window.setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const totalExpectedOutputs = parsedReelsUrls.length * selectedPresetIds.length;
+  const isType2 = pipelineMode === "caption_only_wait_video";
+  const totalExpectedOutputs = isType2
+    ? parsedReelsUrls.length
+    : parsedReelsUrls.length * selectedPresetIds.length;
 
   return (
     <div className="space-y-5">
@@ -326,16 +337,14 @@ export function AutoPipelineRunner({
         <div>
           <div className="flex items-center gap-2">
             <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
-              Option 2 · Full Auto
+              Auto Pipeline · Kiểu 1 &amp; Kiểu 2
             </span>
             <h2 className="text-lg font-semibold text-white">
-              Tự động hóa từ Link Reels → Cào Truyện → Render Preset → Tab Content
+              Tự động hóa từ Link Reels → Video mẫu đối chiếu → Cào Truyện → Tab Content
             </h2>
           </div>
           <p className="mt-1 text-xs text-zinc-400">
-            Nhập link Reels → tự tải video (lỗi tải thì dừng dòng đó) → trích link truyện từ caption (nhập tay nếu thiếu) → cào &amp; đăng lấy Link Chap 1 + số chương (nhập tay nếu lỗi) → render toàn bộ Preset đã chọn → ghép{" "}
-            <strong className="text-zinc-200">Caption Reels (đã bỏ link cũ) + Link Chap 1</strong> và lưu vào{" "}
-            <strong className="text-zinc-200">Tab Content</strong>.
+            Chọn <strong>Kiểu 1</strong> để render ngay qua 1..N Preset, hoặc <strong>Kiểu 2</strong> để chỉ tải Video mẫu đối chiếu + cào truyện + tạo Caption rồi lưu Gói Nguồn chờ bạn gắn nhiều video vào sau.
           </p>
         </div>
 
@@ -349,6 +358,53 @@ export function AutoPipelineRunner({
             Mở Tab Content
           </button>
         )}
+      </div>
+
+      {/* Mode Switcher: Kiểu 1 vs Kiểu 2 */}
+      <div className="grid gap-3 md:grid-cols-2">
+        <button
+          type="button"
+          onClick={() => setPipelineMode("render_with_presets")}
+          className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition ${
+            !isType2
+              ? "border-amber-500/70 bg-amber-500/10"
+              : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
+          }`}
+        >
+          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-xs font-bold text-amber-300">
+            1
+          </div>
+          <div>
+            <div className="text-xs font-semibold text-white">
+              Kiểu 1 · Chọn 1 hoặc nhiều Preset (Trả ra Video luôn)
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-400">
+              Tải video gốc làm Video mẫu đối chiếu + cào truyện + render FFmpeg ra M video sẵn sàng đăng ngay.
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setPipelineMode("caption_only_wait_video")}
+          className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition ${
+            isType2
+              ? "border-emerald-500/70 bg-emerald-500/10"
+              : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
+          }`}
+        >
+          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-xs font-bold text-emerald-300">
+            2
+          </div>
+          <div>
+            <div className="text-xs font-semibold text-white">
+              Kiểu 2 · Chỉ Cào truyện &amp; Tạo Caption (Chờ gắn nhiều Video sau)
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-400">
+              Không cần chọn Preset. Tải kèm Video mẫu đối chiếu + cào truyện + ghép Caption &amp; Link Ch1 → lưu vào <strong>Tab Content → Gói Nguồn</strong> để bạn gắn 1 hoặc nhiều video tự dựng.
+            </div>
+          </div>
+        </button>
       </div>
 
       {banner && (
@@ -454,7 +510,15 @@ export function AutoPipelineRunner({
           </div>
 
           <div className="max-h-[250px] flex-1 space-y-2 overflow-y-auto pr-1">
-            {presets.length === 0 ? (
+            {isType2 ? (
+              <div className="flex h-full min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-emerald-500/40 bg-emerald-950/15 p-6 text-center text-xs text-emerald-200">
+                <Film className="mb-2 h-7 w-7 text-emerald-400" />
+                <div className="font-semibold">Đang chọn Kiểu 2 · Không cần chọn Preset</div>
+                <p className="mt-1 max-w-sm text-[11px] text-zinc-300">
+                  Hệ thống sẽ tải Video mẫu của nguồn để bạn đối chiếu, cào truyện + ghép Caption chuẩn, rồi tạo <strong>Gói Nguồn (Chờ gắn Video)</strong> trong Tab Content để bạn gắn 1 hoặc nhiều video vào sau.
+                </p>
+              </div>
+            ) : presets.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-400">
                 <Sparkles className="mb-2 h-6 w-6 text-zinc-600" />
                 Chưa có Preset nào. Tạo Preset ở mục Canvas &amp; Preset Editor trước nhé!
@@ -520,8 +584,19 @@ export function AutoPipelineRunner({
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Wand2 className="h-4 w-4 text-amber-400" />
             <span>
-              {parsedReelsUrls.length} Reels × {selectedPresetIds.length} Preset ={" "}
-              <span className="text-amber-300">tối đa {totalExpectedOutputs} Content mới</span>
+              {isType2 ? (
+                <>
+                  Kiểu 2 · {parsedReelsUrls.length} nguồn →{" "}
+                  <span className="text-emerald-300">
+                    {parsedReelsUrls.length} Gói Nguồn (kèm Video mẫu đối chiếu) chờ gắn video
+                  </span>
+                </>
+              ) : (
+                <>
+                  {parsedReelsUrls.length} Reels × {selectedPresetIds.length} Preset ={" "}
+                  <span className="text-amber-300">tối đa {totalExpectedOutputs} Content mới</span>
+                </>
+              )}
             </span>
           </div>
           <p className="text-xs text-zinc-400">
