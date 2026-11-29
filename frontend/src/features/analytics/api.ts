@@ -11,6 +11,7 @@ import type {
   PageGroup,
   PageGroupPayload,
   PageGrowthResponse,
+  PageVerifyUnlockResponse,
   SyncJob,
   TopReelItem,
 } from "./types";
@@ -98,6 +99,10 @@ export function lockPageManual(
 
 export function unlockPage(pageId: number): Promise<AnalyticsPageSummary> {
   return apiPost<AnalyticsPageSummary>(`/analytics/pages/${pageId}/unlock`);
+}
+
+export function verifyUnlockPage(pageId: number): Promise<PageVerifyUnlockResponse> {
+  return apiPost<PageVerifyUnlockResponse>(`/analytics/pages/${pageId}/verify-unlock`);
 }
 
 export function bulkLockPages(

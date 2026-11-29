@@ -48,6 +48,7 @@ PageStatusLiteral = Literal[
     "locked_by_token",
     "locked_manual",
     "locked_post_cooldown",
+    "locked_post_error",
     "unavailable",
 ]
 
@@ -97,6 +98,14 @@ class BulkActionResponse(BaseModel):
     message: str
 
 
+class PageVerifyUnlockResponse(BaseModel):
+    page: "AnalyticsPageSummaryOut"
+    verified: bool
+    unlocked: bool
+    message: str
+    error: str | None = None
+
+
 # --- Analytics Page Summaries & Reels ---
 
 
@@ -129,6 +138,7 @@ class AnalyticsPagesListResponse(BaseModel):
     locked_by_token_count: int
     locked_manual_count: int
     locked_cooldown_count: int
+    locked_post_error_count: int = 0
     total_reel_views: int
     total_viral_reels: int
     pages: list[AnalyticsPageSummaryOut] = Field(default_factory=list)

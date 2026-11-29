@@ -4,6 +4,7 @@ export type PageStatusType =
   | "locked_by_token"
   | "locked_manual"
   | "locked_post_cooldown"
+  | "locked_post_error"
   | "unavailable";
 
 export interface PageGroup {
@@ -80,9 +81,18 @@ export interface AnalyticsPagesListResponse {
   locked_by_token_count: number;
   locked_manual_count: number;
   locked_cooldown_count: number;
+  locked_post_error_count?: number;
   total_reel_views: number;
   total_viral_reels: number;
   pages: AnalyticsPageSummary[];
+}
+
+export interface PageVerifyUnlockResponse {
+  page: AnalyticsPageSummary;
+  verified: boolean;
+  unlocked: boolean;
+  message: string;
+  error: string | null;
 }
 
 export interface ReelItem {

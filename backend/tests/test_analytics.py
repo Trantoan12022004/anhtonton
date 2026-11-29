@@ -490,3 +490,78 @@ def test_orphan_sync_job_recovery_cancel_and_nested_insights_skip():
             assert nested_client.insights_calls == 0
     finally:
         app.dependency_overrides.clear()
+
+
+def test_page_post_error_lock_and_verify_unlock() -> None:
+    from app.modules.analytics import service as analytics_service
+    from app.modules.facebook.graph_client import MetaGraphError
+
+    class VerifiableGraphClient(FakeGraphForSetup):
+        def __init__(self) -> None:
+            super().__init__()
+            self.should_fail = True
+            self.deleted: list[str] = []
+
+        async def publish_test_post(
+            self, page_access_token: str, fb_page_id: str, message: str, *, published: bool = False
+        ) -> str:
+            if self.should_fail:
+                raise MetaGraphError("Temporarily blocked from posting", code=368)
+            return f"{fb_page_id}_probe_post_1"
+
+        async def delete_post(self, page_access_token: str, post_id: str) -> bool:
+            self.deleted.append(post_id)
+            return True
+
+    vgraph = VerifiableGraphClient()
+    fake_an = FakeAnalyticsClient()
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_graph_client] = lambda: vgraph
+    app.dependency_overrides[get_analytics_client] = lambda: fake_an
+
+    try:
+        with TestClient(app) as client:
+            client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok Verify", "access_token": "EAA_verify_unlock_123456"},
+            )
+            pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            p1_id = pages[0]["id"]
+
+            # Lock page with post_error
+            with SessionLocal() as db:
+                analytics_service.apply_post_error_lock(db, p1_id, "Meta #368: Blocked")
+
+            locked_list = client.get("/api/v1/analytics/pages").json()
+            assert locked_list["locked_post_error_count"] == 1
+            p1_state = next(p for p in locked_list["pages"] if p["id"] == p1_id)
+            assert p1_state["effective_status"]["status"] == "locked_post_error"
+
+            # 1. Verify-unlock while still blocked -> stays locked with updated error
+            r_fail = client.post(f"/api/v1/analytics/pages/{p1_id}/verify-unlock")
+            assert r_fail.status_code == 200, r_fail.text
+            assert r_fail.json()["verified"] is False
+            assert r_fail.json()["unlocked"] is False
+            assert r_fail.json()["page"]["effective_status"]["status"] == "locked_post_error"
+
+            # 2. Once Page restriction clears, verify-unlock publishes+deletes probe and unlocks Page!
+            vgraph.should_fail = False
+            r_ok = client.post(f"/api/v1/analytics/pages/{p1_id}/verify-unlock")
+            assert r_ok.status_code == 200, r_ok.text
+            assert r_ok.json()["verified"] is True
+            assert r_ok.json()["unlocked"] is True
+            assert r_ok.json()["page"]["effective_status"]["status"] == "ready"
+            assert len(vgraph.deleted) == 1
+    finally:
+        app.dependency_overrides.clear()

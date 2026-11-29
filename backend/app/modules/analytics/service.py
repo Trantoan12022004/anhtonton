@@ -142,18 +142,29 @@ def compute_page_effective_status(
         else:
             active_count += 1
 
-    # 1. Explicit page-level lock (manual or post_cooldown)
-    if state is not None and state.lock_type in ("manual", "post_cooldown"):
+    # 1. Explicit page-level lock (manual, post_cooldown, or post_error)
+    if state is not None and state.lock_type in ("manual", "post_cooldown", "post_error"):
         until = _ensure_utc(state.locked_until)
         remaining_min = (
             max(1, int((until - now).total_seconds() // 60) + (1 if (until - now).total_seconds() % 60 > 0 else 0))
             if until is not None
             else None
         )
-        is_manual = state.lock_type == "manual"
+        if state.lock_type == "manual":
+            status_val = "locked_manual"
+            label_val = "Khóa thủ công"
+            default_reason = "Người dùng khóa thủ công."
+        elif state.lock_type == "post_error":
+            status_val = "locked_post_error"
+            label_val = "Khóa lỗi đăng bài"
+            default_reason = "Page gặp lỗi khi đăng bài (cần kiểm tra lại để mở khóa)."
+        else:
+            status_val = "locked_post_cooldown"
+            label_val = "Nghỉ sau đăng bài"
+            default_reason = "Nghỉ giãn cách sau đăng bài."
         return PageEffectiveStatusOut(
-            status="locked_manual" if is_manual else "locked_post_cooldown",
-            label="Khóa thủ công" if is_manual else "Nghỉ sau đăng bài",
+            status=status_val,  # type: ignore[arg-type]
+            label=label_val,
             can_manual_unlock=True,
             active_token_count=active_count,
             total_enabled_token_count=total_enabled,
@@ -162,7 +173,7 @@ def compute_page_effective_status(
             locked_at=_ensure_utc(state.locked_at),
             locked_until=until,
             remaining_minutes=remaining_min,
-            lock_reason=state.lock_reason or ("Người dùng khóa thủ công." if is_manual else "Nghỉ giãn cách sau đăng bài."),
+            lock_reason=state.lock_reason or default_reason,
         )
 
     # 2. No enabled tokens at all
@@ -453,6 +464,7 @@ def list_analytics_pages(
     tok_locked_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_by_token")
     manual_locked_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_manual")
     cooldown_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_post_cooldown")
+    post_error_count = sum(1 for s in all_summaries if s.effective_status.status == "locked_post_error")
     total_views = sum(s.total_reel_views for s in all_summaries)
     total_viral = sum(s.viral_reels_count for s in all_summaries)
 
@@ -467,7 +479,13 @@ def list_analytics_pages(
             s
             for s in filtered
             if s.effective_status.status
-            in ("locked_by_token", "locked_manual", "locked_post_cooldown", "partial_token_lock")
+            in (
+                "locked_by_token",
+                "locked_manual",
+                "locked_post_cooldown",
+                "locked_post_error",
+                "partial_token_lock",
+            )
         ]
     elif status_filter and status_filter != "all":
         filtered = [s for s in filtered if s.effective_status.status == status_filter]
@@ -490,6 +508,7 @@ def list_analytics_pages(
         locked_by_token_count=tok_locked_count,
         locked_manual_count=manual_locked_count,
         locked_cooldown_count=cooldown_count,
+        locked_post_error_count=post_error_count,
         total_reel_views=total_views,
         total_viral_reels=total_viral,
         pages=filtered,
@@ -588,6 +607,102 @@ def apply_post_cooldown_lock(
     return _serialize_page_summary(db, page, state)
 
 
+def apply_post_error_lock(
+    db: Session, page_id: int, reason: str
+) -> AnalyticsPageSummaryOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    state = _get_or_create_page_state(db, page_id)
+    state.lock_type = "post_error"
+    state.locked_at = _utcnow()
+    state.locked_until = None
+    state.lock_reason = (reason or "").strip() or "Lỗi đăng bài từ phía Fanpage."
+    db.commit()
+    db.refresh(state)
+    return _serialize_page_summary(db, page, state)
+
+
+async def verify_and_unlock_page(
+    db: Session,
+    page_id: int,
+    graph_client: Any,
+) -> Any:
+    """Test posting capability (unpublished test post + immediate delete) and unlock the Page if healthy."""
+    from app.modules.analytics.schemas import PageVerifyUnlockResponse
+    from app.modules.facebook.graph_client import MetaGraphError
+
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    candidates = _pick_candidate_page_tokens(page)
+    if not candidates:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Page chưa có Token nào đang hoạt động (hoặc tất cả Token đã bị khóa). Hãy kiểm tra bên tab Token trước.",
+        )
+
+    _link, page_token = candidates[0]
+    state = _get_or_create_page_state(db, page_id)
+    try:
+        post_id = await graph_client.publish_test_post(
+            page_token,
+            page.fb_page_id,
+            "[Anhtonton Studio] Kiểm tra mở khóa Page",
+            published=False,
+        )
+        try:
+            await graph_client.delete_post(page_token, post_id)
+        except Exception:
+            pass
+    except MetaGraphError as exc:
+        err_text = exc.format_short()
+        state.lock_type = "post_error"
+        state.locked_at = _utcnow()
+        state.locked_until = None
+        state.lock_reason = f"Kiểm tra lại vẫn lỗi: {err_text}"
+        db.commit()
+        db.refresh(state)
+        return PageVerifyUnlockResponse(
+            page=_serialize_page_summary(db, page, state),
+            verified=False,
+            unlocked=False,
+            message=f"Page '{page.name}' vẫn chưa đăng được: {err_text}",
+            error=err_text,
+        )
+
+    state.lock_type = "none"
+    state.locked_at = None
+    state.locked_until = None
+    state.lock_reason = None
+    db.commit()
+    db.refresh(state)
+    return PageVerifyUnlockResponse(
+        page=_serialize_page_summary(db, page, state),
+        verified=True,
+        unlocked=True,
+        message=f"Kiểm tra thành công! Đã mở khóa Fanpage '{page.name}'.",
+    )
+
+
 def unlock_page(db: Session, page_id: int) -> AnalyticsPageSummaryOut:
     page = db.execute(
         select(FbPage)
@@ -610,7 +725,7 @@ def unlock_page(db: Session, page_id: int) -> AnalyticsPageSummaryOut:
             detail="Page đang bị khóa do toàn bộ Token quản lý đều bị khóa. Hãy mở khóa Token bên tab Token để Page tự động mở.",
         )
 
-    if state.lock_type in ("manual", "post_cooldown"):
+    if state.lock_type in ("manual", "post_cooldown", "post_error"):
         state.lock_type = "none"
         state.locked_at = None
         state.locked_until = None
@@ -662,7 +777,7 @@ def bulk_unlock_pages(db: Session, page_ids: list[int]) -> BulkActionResponse:
     for p in pages:
         state = _get_or_create_page_state(db, p.id)
         eff = compute_page_effective_status(db, p, state)
-        if state.lock_type in ("manual", "post_cooldown"):
+        if state.lock_type in ("manual", "post_cooldown", "post_error"):
             state.lock_type = "none"
             state.locked_at = None
             state.locked_until = None
