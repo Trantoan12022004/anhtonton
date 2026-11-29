@@ -108,12 +108,24 @@ def get_allowed_roots(db: Session) -> list[Path]:
         if d:
             roots.append(Path(d))
     try:
-        from app.modules.content.models import ContentItem
+        from app.modules.content.models import ContentItem, ContentSource
 
         content_video_paths = db.execute(select(ContentItem.video_path).distinct()).scalars().all()
         for vp in content_video_paths:
             if vp:
                 roots.append(Path(vp).parent)
+        sample_video_paths = (
+            db.execute(
+                select(ContentSource.sample_video_path)
+                .where(ContentSource.sample_video_path.is_not(None))
+                .distinct()
+            )
+            .scalars()
+            .all()
+        )
+        for sp in sample_video_paths:
+            if sp:
+                roots.append(Path(sp).parent)
     except Exception:
         pass
     return roots

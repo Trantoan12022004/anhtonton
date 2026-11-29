@@ -112,6 +112,22 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
+  ipcMain.handle("dialog:select-video-files", async () => {
+    if (!mainWindow) return [];
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openFile", "multiSelections"],
+      title: "Chọn 1 hoặc nhiều file video",
+      filters: [
+        { name: "Video Files", extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+    return result.filePaths;
+  });
+
   ipcMain.handle(
     "browser:open-in-app",
     (_event, rawUrl: string, options?: InAppBrowserOptions) =>

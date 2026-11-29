@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld("desktopApi", {
   getAppInfo: (): Promise<DesktopAppInfo> => ipcRenderer.invoke("app:get-info"),
   selectDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke("dialog:select-directory"),
+  selectVideoFiles: (): Promise<string[]> =>
+    ipcRenderer.invoke("dialog:select-video-files"),
   openInAppBrowser: (url: string, options?: InAppBrowserOptions): Promise<boolean> =>
     ipcRenderer.invoke("browser:open-in-app", url, options),
   openExternal: (url: string): Promise<boolean> =>
