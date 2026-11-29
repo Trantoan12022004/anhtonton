@@ -39,6 +39,7 @@ import {
 } from "./api";
 import { ContentCreateModal } from "./components/ContentCreateModal";
 import { ContentEditModal } from "./components/ContentEditModal";
+import { ContentSourcesView } from "./components/ContentSourcesView";
 import {
   contentItemToVideoFile,
   type ContentItem,
@@ -73,8 +74,12 @@ const ORIGIN_META: Record<ContentOriginMode, { label: string; badgeClass: string
     badgeClass: "border-fuchsia-500/35 bg-fuchsia-500/15 text-fuchsia-300",
   },
   option2_auto: {
-    label: "Option 2 · Auto Reels",
+    label: "Kiểu 1 · Auto Reels",
     badgeClass: "border-amber-500/35 bg-amber-500/15 text-amber-300",
+  },
+  type2_caption_only: {
+    label: "Kiểu 2 · Gắn Video",
+    badgeClass: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300",
   },
   manual: {
     label: "Thủ công",
@@ -85,6 +90,7 @@ const ORIGIN_META: Record<ContentOriginMode, { label: string; badgeClass: string
 export function ContentWarehouseModule() {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [activeSubTab, setActiveSubTab] = useState<"items" | "sources">("items");
 
   const [statusFilter, setStatusFilter] = useState<ContentStatus | "all">("all");
   const [originFilter, setOriginFilter] = useState<ContentOriginMode | "all">("all");
@@ -143,7 +149,9 @@ export function ContentWarehouseModule() {
     archived_count: 0,
     option1_count: 0,
     option2_count: 0,
+    type2_count: 0,
     manual_count: 0,
+    waiting_sources_count: 0,
   };
 
   // Keep selection aligned with currently visible items
@@ -294,40 +302,37 @@ export function ContentWarehouseModule() {
         </div>
       </div>
 
-      {/* KPI Summary Cards */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <SummaryCard
-          label="Tổng Content"
-          count={summary.total}
-          sub={`${summary.option2_count} Auto · ${summary.option1_count} Batch · ${summary.manual_count} Thủ công`}
-          active={statusFilter === "all"}
-          accent="indigo"
-          onClick={() => setStatusFilter("all")}
-        />
-        <SummaryCard
-          label="Sẵn sàng đăng"
-          count={summary.ready_count}
-          sub="Chưa sử dụng"
-          active={statusFilter === "ready"}
-          accent="emerald"
-          onClick={() => setStatusFilter(statusFilter === "ready" ? "all" : "ready")}
-        />
-        <SummaryCard
-          label="Đã sử dụng"
-          count={summary.used_count}
-          sub="Đã đăng / xuất bản"
-          active={statusFilter === "used"}
-          accent="sky"
-          onClick={() => setStatusFilter(statusFilter === "used" ? "all" : "used")}
-        />
-        <SummaryCard
-          label="Lưu trữ"
-          count={summary.archived_count}
-          sub="Đã cất kho"
-          active={statusFilter === "archived"}
-          accent="zinc"
-          onClick={() => setStatusFilter(statusFilter === "archived" ? "all" : "archived")}
-        />
+      {/* Sub-Tabs: Kho Video vs Gói Nguồn chờ gắn Video */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab("items")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2 text-xs font-semibold transition ${
+            activeSubTab === "items"
+              ? "border-indigo-500 text-indigo-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <Clapperboard className="h-3.5 w-3.5" />
+          Kho Video Content ({summary.total})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab("sources")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2 text-xs font-semibold transition ${
+            activeSubTab === "sources"
+              ? "border-amber-500 text-amber-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <Film className="h-3.5 w-3.5" />
+          Gói Nguồn &amp; Chờ gắn Video
+          {summary.waiting_sources_count > 0 && (
+            <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+              {summary.waiting_sources_count} chờ
+            </span>
+          )}
+        </button>
       </div>
 
       {/* Banner */}
@@ -350,6 +355,51 @@ export function ContentWarehouseModule() {
         </div>
       )}
 
+      {activeSubTab === "sources" ? (
+        <ContentSourcesView
+          backendBaseUrl={backendBaseUrl}
+          onPreviewVideo={(videos, index) => setPreviewState({ videos, index })}
+          onNotify={(tone, text) => setBanner({ tone, text })}
+          onDataChanged={() => void queryClient.invalidateQueries({ queryKey: ["content-items"] })}
+        />
+      ) : (
+        <>
+          {/* KPI Summary Cards */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <SummaryCard
+              label="Tổng Content"
+              count={summary.total}
+              sub={`${summary.option2_count} Kiểu 1 · ${summary.type2_count} Kiểu 2 · ${summary.option1_count} Batch`}
+              active={statusFilter === "all"}
+              accent="indigo"
+              onClick={() => setStatusFilter("all")}
+            />
+            <SummaryCard
+              label="Sẵn sàng đăng"
+              count={summary.ready_count}
+              sub="Chưa sử dụng"
+              active={statusFilter === "ready"}
+              accent="emerald"
+              onClick={() => setStatusFilter(statusFilter === "ready" ? "all" : "ready")}
+            />
+            <SummaryCard
+              label="Đã sử dụng"
+              count={summary.used_count}
+              sub="Đã đăng / xuất bản"
+              active={statusFilter === "used"}
+              accent="sky"
+              onClick={() => setStatusFilter(statusFilter === "used" ? "all" : "used")}
+            />
+            <SummaryCard
+              label="Lưu trữ"
+              count={summary.archived_count}
+              sub="Đã cất kho"
+              active={statusFilter === "archived"}
+              accent="zinc"
+              onClick={() => setStatusFilter(statusFilter === "archived" ? "all" : "archived")}
+            />
+          </div>
+
       {/* Filter & View Bar */}
       <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
         <div className="relative min-w-[220px] flex-1">
@@ -369,7 +419,8 @@ export function ContentWarehouseModule() {
           className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
         >
           <option value="all">Mọi nguồn</option>
-          <option value="option2_auto">Option 2 · Auto Reels</option>
+          <option value="option2_auto">Kiểu 1 · Auto Reels</option>
+          <option value="type2_caption_only">Kiểu 2 · Gắn Video</option>
           <option value="option1_batch">Option 1 · Batch Preset</option>
           <option value="manual">Thủ công</option>
         </select>
@@ -645,6 +696,11 @@ export function ContentWarehouseModule() {
                           <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-300">
                             <BookOpen className="h-2.5 w-2.5" />
                             {item.total_chapters} chương
+                          </span>
+                        )}
+                        {item.owner_page_name && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                            Page: {item.owner_page_name} ({item.posted_count}x)
                           </span>
                         )}
                       </div>
@@ -1007,6 +1063,8 @@ export function ContentWarehouseModule() {
             </tbody>
           </table>
         </div>
+      )}
+        </>
       )}
 
       {/* Modals */}

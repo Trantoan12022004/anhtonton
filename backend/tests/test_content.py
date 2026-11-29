@@ -185,3 +185,95 @@ def test_content_warehouse_crud_filtering_media_streaming_and_safe_file_delete(
 
     engine.dispose()
     get_settings.cache_clear()
+
+
+def test_content_source_with_sample_video_and_multi_video_attach(tmp_path, monkeypatch):
+    db_file = tmp_path / "content_sources_test.db"
+    media_dir = tmp_path / "media"
+    external_dir = tmp_path / "external_videos"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    sample_vid = external_dir / "sample_source_reel.mp4"
+    att1 = external_dir / "edit_variant_1.mp4"
+    att2 = external_dir / "edit_variant_2.mp4"
+    _make_sample_video(sample_vid)
+    _make_sample_video(att1)
+    _make_sample_video(att2)
+
+    with TestClient(app) as client:
+        # 1. Create Type 2 ContentSource waiting for videos, WITH sample reference video
+        src_resp = client.post(
+            "/api/v1/content/sources",
+            json={
+                "title": "Billionaire Comeback",
+                "caption": "She signed the divorce papers...\nhttps://story.example.com/billionaire/ch-1",
+                "first_chapter_url": "https://story.example.com/billionaire/ch-1",
+                "source_reels_url": "https://www.facebook.com/reel/99887766",
+                "total_chapters": 55,
+                "sample_video_path": str(sample_vid),
+                "origin_mode": "type2_caption_only",
+                "status": "waiting_video",
+            },
+        )
+        assert src_resp.status_code == 201, src_resp.text
+        src = src_resp.json()
+        assert src["status"] == "waiting_video"
+        assert src["sample_video_exists"] is True
+        assert src["sample_thumbnail_url"] is not None
+        assert src["sample_stream_url"] is not None
+        assert src["video_count"] == 0
+
+        # Sample reference video must be streamable & thumbnailable via media endpoint
+        assert client.get(src["sample_thumbnail_url"]).status_code == 200
+        assert client.get(src["sample_stream_url"], headers={"Range": "bytes=0-511"}).status_code == 206
+
+        # 2. Attach 2 videos at once -> creates 2 ready ContentItems inheriting caption & link, source turns 'ready'
+        att_resp = client.post(
+            f"/api/v1/content/sources/{src['id']}/attach-videos",
+            json={"video_paths": [str(att1), str(att2)], "preset_name": "CapCut Ngoài"},
+        )
+        assert att_resp.status_code == 200, att_resp.text
+        att_data = att_resp.json()
+        assert len(att_data["created_items"]) == 2
+        assert att_data["source"]["status"] == "ready"
+        assert att_data["source"]["video_count"] == 2
+        assert all(i["source_id"] == src["id"] for i in att_data["created_items"])
+        assert all(i["owner_page_id"] is None for i in att_data["created_items"])
+        assert all(
+            i["first_chapter_url"] == "https://story.example.com/billionaire/ch-1"
+            for i in att_data["created_items"]
+        )
+
+        # 3. Updating source caption syncs to attached children
+        upd = client.patch(
+            f"/api/v1/content/sources/{src['id']}",
+            json={"caption": "Updated master caption", "sync_children_caption": True},
+        )
+        assert upd.status_code == 200
+        assert all(i["caption"] == "Updated master caption" for i in upd.json()["items"])
+
+        # 4. List unassigned_only returns both newly attached videos
+        unassigned = client.get("/api/v1/content?unassigned_only=true").json()["items"]
+        assert len(unassigned) == 2
+
+    engine.dispose()
+    get_settings.cache_clear()
