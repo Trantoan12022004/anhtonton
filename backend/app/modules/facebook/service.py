@@ -2,10 +2,16 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
+from app.modules.analytics.models import (
+    FbPageSnapshot,
+    FbPageState,
+    FbReel,
+    FbReelSnapshot,
+)
 from app.modules.facebook.graph_client import MetaGraphClient, MetaGraphError
 from app.modules.facebook.models import FbPage, FbToken, FbTokenGroup, FbTokenPage
 from app.modules.facebook.schemas import (
@@ -253,6 +259,44 @@ def delete_group(db: Session, group_id: int) -> None:
     db.commit()
 
 
+def _purge_orphan_pages(db: Session, candidate_page_ids: list[int] | None = None) -> int:
+    """Remove any FbPage (and its Analytics rows) that is no longer linked to any Token."""
+    if candidate_page_ids is not None:
+        unique_candidates = list(dict.fromkeys(candidate_page_ids))
+        if not unique_candidates:
+            return 0
+        still_linked = set(
+            db.execute(
+                select(FbTokenPage.page_id)
+                .where(FbTokenPage.page_id.in_(unique_candidates))
+                .distinct()
+            )
+            .scalars()
+            .all()
+        )
+        orphan_ids = [pid for pid in unique_candidates if pid not in still_linked]
+    else:
+        linked_subq = select(FbTokenPage.page_id).distinct()
+        orphan_ids = list(
+            db.execute(select(FbPage.id).where(FbPage.id.not_in(linked_subq))).scalars().all()
+        )
+
+    if not orphan_ids:
+        return 0
+
+    reel_ids = list(
+        db.execute(select(FbReel.id).where(FbReel.page_id.in_(orphan_ids))).scalars().all()
+    )
+    if reel_ids:
+        db.execute(delete(FbReelSnapshot).where(FbReelSnapshot.reel_id.in_(reel_ids)))
+        db.execute(delete(FbReel).where(FbReel.id.in_(reel_ids)))
+    db.execute(delete(FbPageSnapshot).where(FbPageSnapshot.page_id.in_(orphan_ids)))
+    db.execute(delete(FbPageState).where(FbPageState.page_id.in_(orphan_ids)))
+    db.execute(delete(FbPage).where(FbPage.id.in_(orphan_ids)))
+    db.flush()
+    return len(orphan_ids)
+
+
 # --- Tokens & Page Sync ---
 
 
@@ -332,10 +376,16 @@ async def _apply_page_sync(
             existing_link.last_synced_at = now
 
     removed_count = 0
+    removed_page_ids: list[int] = []
     for fb_page_id, stale_link in existing_links.items():
         if fb_page_id not in seen_fb_page_ids:
+            removed_page_ids.append(stale_link.page_id)
             db.delete(stale_link)
             removed_count += 1
+
+    if removed_page_ids:
+        db.flush()
+        _purge_orphan_pages(db, removed_page_ids)
 
     warning = None
     if len(remote_pages) == 0:
@@ -489,15 +539,8 @@ def delete_token(db: Session, token_id: int) -> None:
     db.delete(token)
     db.flush()
 
-    # Clean up orphan pages no longer managed by any remaining token
-    for pid in page_ids:
-        remaining = db.execute(
-            select(FbTokenPage.id).where(FbTokenPage.page_id == pid).limit(1)
-        ).scalar_one_or_none()
-        if remaining is None:
-            orphan = db.execute(select(FbPage).where(FbPage.id == pid)).scalar_one_or_none()
-            if orphan is not None:
-                db.delete(orphan)
+    # Clean up orphan pages (and their analytics data) no longer managed by any remaining token
+    _purge_orphan_pages(db, page_ids)
     db.commit()
 
 
@@ -988,6 +1031,9 @@ def list_pages_overview(
     coverage: str = "all",
     search: str | None = None,
 ) -> PagesOverviewResponse:
+    if _purge_orphan_pages(db) > 0:
+        db.commit()
+
     expected = max(1, expected_tokens)
     all_groups = (
         db.execute(select(FbTokenGroup).order_by(FbTokenGroup.sort_order.asc(), FbTokenGroup.id.asc()))
