@@ -330,7 +330,16 @@ def test_bm_admin_business_id_url_extraction_and_wrong_id_errors():
         assert "không phải là ID Business Manager hợp lệ" in node_err.json()["detail"]
 
         # 3. Pasting a full Business Settings URL extracts ?business_id=... cleanly
+        # Also verify app-scoped /me ID (122098...) matches BM-scoped system_users ID (su_admin) via unique name!
         fake_bm.business_id = "123456789012345"
+        orig_fetch_me = fake_bm.fetch_me
+
+        async def fetch_me_app_scoped(token: str) -> tuple[str, str]:
+            if token == fake_bm.admin_token:
+                return "122098966839567498", "Admin Master"
+            return await orig_fetch_me(token)
+
+        fake_bm.fetch_me = fetch_me_app_scoped  # type: ignore[method-assign]
         ok = client.post(
             "/api/v1/facebook/bm/connections",
             json={
@@ -341,5 +350,6 @@ def test_bm_admin_business_id_url_extraction_and_wrong_id_errors():
         )
         assert ok.status_code == 201, ok.text
         assert ok.json()["connection"]["business_id"] == "123456789012345"
+        assert ok.json()["connection"]["admin_fb_user_id"] == "su_admin"
     finally:
         app.dependency_overrides.clear()

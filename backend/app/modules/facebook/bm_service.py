@@ -196,6 +196,15 @@ async def _validate_admin_token_and_resolve_bm(
         sys_users = await bm_client.fetch_system_users(raw_token, bid)
     except MetaGraphError as exc:
         if "system_users" in exc.message or exc.code == 100:
+            if bname.strip().lower() == uname.strip().lower():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"ID '{bid}' chính là ID của System User '{uname}', KHÔNG phải ID Business Manager (BM). "
+                        "Hãy mở Cài đặt doanh nghiệp -> Thông tin doanh nghiệp (Business Info) để lấy 'ID Business Manager', "
+                        "hoặc copy dãy số sau '?business_id=...' trên thanh địa chỉ URL trình duyệt."
+                    ),
+                ) from exc
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
@@ -210,6 +219,16 @@ async def _validate_admin_token_and_resolve_bm(
         ) from exc
 
     matched_su = next((su for su in sys_users if su.fb_system_user_id == uid), None)
+    if matched_su is None:
+        # /me returns the app-scoped System User ID (e.g. 122098...), whereas /{business_id}/system_users
+        # may return the business-scoped System User ID (e.g. 615970...). Fall back to unique exact name match.
+        name_matches = [
+            su for su in sys_users if su.name.strip().lower() == uname.strip().lower()
+        ]
+        if len(name_matches) == 1:
+            matched_su = name_matches[0]
+            uid = matched_su.fb_system_user_id
+
     if matched_su is None or matched_su.role.upper() != "ADMIN":
         detected_role = matched_su.role if matched_su else "UNKNOWN"
         raise HTTPException(
