@@ -447,6 +447,62 @@ def split_single_page_parts(
     return chapters if len(chapters) >= 2 else None
 
 
+def _extract_story_path_prefix(url: str) -> str:
+    """Return story path prefix before a trailing chapter/part/numeric segment, or empty string."""
+    parsed = urlparse(url)
+    path = parsed.path
+    stripped = re.sub(r"/(?:chapter|chap|part)[-_]?\d+/?$", "", path, flags=re.IGNORECASE)
+    if stripped != path:
+        return stripped.rstrip("/")
+    m_st = STORY_ID_CH_RE.search(path)
+    if m_st:
+        return path[: m_st.start("num")].rstrip("/")
+    stripped_num = re.sub(r"/\d+/?$", "", path)
+    if stripped_num != path:
+        return stripped_num.rstrip("/")
+    return ""
+
+
+def _is_inside_related_widget(tag: Tag) -> bool:
+    for parent in tag.parents:
+        if not isinstance(parent, Tag):
+            continue
+        if (
+            parent.has_attr("data-may-you-like")
+            or parent.has_attr("data-related")
+            or parent.has_attr("data-recommend")
+            or parent.has_attr("data-clone-skip")
+        ):
+            return True
+        cls = " ".join(parent.get("class") or []).lower()
+        if any(
+            kw in cls
+            for kw in (
+                "may-you-like",
+                "you-may-like",
+                "related-stories",
+                "related-posts",
+                "related-articles",
+                "more-stories",
+                "recommended",
+            )
+        ):
+            return True
+    return False
+
+
+def _is_same_story_chapter_url(candidate_url: str, base_url: str, story_prefix: str) -> bool:
+    p_base = urlparse(base_url)
+    p_cand = urlparse(candidate_url)
+    if p_cand.scheme != p_base.scheme or p_cand.netloc.lower() != p_base.netloc.lower():
+        return False
+    if not story_prefix:
+        return True
+    cand_path = p_cand.path.rstrip("/")
+    # Must stay strictly under the same story prefix (and not jump to a different /blog/<other-story>)
+    return cand_path.startswith(story_prefix + "/")
+
+
 def _find_next_prev_links(
     soup: BeautifulSoup,
     base_url: str,
@@ -458,6 +514,7 @@ def _find_next_prev_links(
     next_url: str | None = None
     prev_url: str | None = None
     next_disabled = False
+    story_prefix = _extract_story_path_prefix(base_url)
 
     if next_disabled_selector:
         try:
@@ -486,40 +543,55 @@ def _find_next_prev_links(
         except Exception:
             pass
 
+    next_label_re = re.compile(
+        r"^(?:next(?:\s+(?:chapter|part|page|episode))?|chương\s+(?:sau|tiếp(?:\s+theo)?)|"
+        r"tiếp\s+theo|siguiente)(?:\s*[→»>›]+)?$"
+        r"|\bnext\s+(?:chapter|part|page|episode)\b",
+        re.IGNORECASE,
+    )
+    prev_label_re = re.compile(
+        r"^(?:[←«<‹]+\s*)?(?:prev(?:ious)?(?:\s+(?:chapter|part|page|episode))?|"
+        r"chương\s+trước|quay\s+lại|trước)$"
+        r"|\bprev(?:ious)?\s+(?:chapter|part|page|episode)\b",
+        re.IGNORECASE,
+    )
+
     if next_url is None and not next_disabled:
         for a in soup.find_all("a"):
-            if not isinstance(a, Tag):
+            if not isinstance(a, Tag) or _is_inside_related_widget(a):
                 continue
             rel = " ".join(a.get("rel") or []).lower()
             label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
             classes = " ".join(a.get("class") or []).lower()
-            if (
+            is_next_match = (
                 "next" in rel
-                or re.search(r"\b(next|chương sau|chương tiếp|tiếp theo|siguiente)\b", label)
                 or "next-chapter" in classes
-            ):
+                or (len(label) <= 50 and bool(next_label_re.search(label)))
+            )
+            if is_next_match:
                 if a.has_attr("disabled") or a.get("aria-disabled") == "true" or "disabled" in classes:
                     next_disabled = True
                     break
                 cand = normalize_url(base_url, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand != base_url:
+                if cand and cand != base_url and _is_same_story_chapter_url(cand, base_url, story_prefix):
                     next_url = cand
                     break
 
     if prev_url is None:
         for a in soup.find_all("a"):
-            if not isinstance(a, Tag):
+            if not isinstance(a, Tag) or _is_inside_related_widget(a):
                 continue
             rel = " ".join(a.get("rel") or []).lower()
             label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
             classes = " ".join(a.get("class") or []).lower()
-            if (
+            is_prev_match = (
                 "prev" in rel
-                or re.search(r"\b(prev|previous|chương trước|trước)\b", label)
                 or "prev-chapter" in classes
-            ):
+                or (len(label) <= 50 and bool(prev_label_re.search(label)))
+            )
+            if is_prev_match:
                 cand = normalize_url(base_url, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand != base_url:
+                if cand and cand != base_url and _is_same_story_chapter_url(cand, base_url, story_prefix):
                     prev_url = cand
                     break
 
@@ -557,7 +629,10 @@ def _collect_chapter_links(
         candidates = [a for a in soup.find_all("a", href=True) if isinstance(a, Tag)]
 
     by_num: dict[int, str] = {}
+    url_matched_nums: set[int] = set()
     for a in candidates:
+        if not link_selector and _is_inside_related_widget(a):
+            continue
         href = a.get("href")
         if not isinstance(href, str):
             continue
@@ -565,24 +640,40 @@ def _collect_chapter_links(
         if not full or not full.startswith(origin):
             continue
         p = urlparse(full)
-        if base_path and not p.path.startswith(base_path):
-            continue
+        cand_path = p.path.rstrip("/")
 
-        m_ch = CHAPTER_NUM_IN_URL_RE.search(p.path)
+        if base_path:
+            # Never treat the bare story root link (e.g. breadcrumb whose title contains "Part 2") as a chapter!
+            if cand_path == base_path:
+                continue
+            if not cand_path.startswith(base_path + "/"):
+                continue
+
+        # Search only the suffix after base_path so slugs like "/blog/part-2-the-maid-..." never false-match!
+        rel_path = cand_path[len(base_path) :] if (base_path and cand_path.startswith(base_path)) else cand_path
+        m_ch = CHAPTER_NUM_IN_URL_RE.search(rel_path)
         m_st = STORY_ID_CH_RE.search(p.path)
         num: int | None = None
+        matched_from_url = False
         if m_ch:
             num = int(m_ch.group("num"))
+            matched_from_url = True
         elif m_st:
             num = int(m_st.group("num"))
+            matched_from_url = True
         else:
             label = a.get_text(" ", strip=True)
             m_lbl = re.search(r"(?:chapter|part|chương)\s*(\d+)", label, re.IGNORECASE)
             if m_lbl:
                 num = int(m_lbl.group(1))
 
-        if num is not None and num >= 1 and num not in by_num:
-            by_num[num] = full
+        if num is not None and num >= 1:
+            if matched_from_url:
+                if num not in url_matched_nums:
+                    by_num[num] = full
+                    url_matched_nums.add(num)
+            elif num not in by_num:
+                by_num[num] = full
 
     return sorted(by_num.items(), key=lambda x: x[0])
 
