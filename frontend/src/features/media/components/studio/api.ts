@@ -241,6 +241,7 @@ export function startAutoPipelineJob(payload: {
   preset_ids: number[];
   pipeline_mode?: "render_with_presets" | "caption_only_wait_video";
   pause_before_scrape: boolean;
+  translate_to_en?: boolean | null;
 }): Promise<AutoPipelineJob> {
   return apiPost<AutoPipelineJob>("/studio/jobs/auto-pipeline", payload);
 }
@@ -253,6 +254,7 @@ export function resumeAutoPipelineItem(
     total_chapters?: number;
     story_title?: string;
     skip_scrape?: boolean;
+    translate_to_en?: boolean | null;
   },
 ): Promise<AutoPipelineItem> {
   return apiPost<AutoPipelineItem>(`/studio/jobs/auto-pipeline/items/${itemId}/resume`, payload);

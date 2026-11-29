@@ -324,6 +324,10 @@ class AutoPipelineCreateRequest(BaseModel):
     preset_ids: list[int] = Field(default_factory=list)
     pipeline_mode: AutoPipelineModeLiteral = "render_with_presets"
     pause_before_scrape: bool = False
+    translate_to_en: bool | None = Field(
+        default=None,
+        description="Bật/tắt tự dịch truyện sang tiếng Anh (false = giữ ngôn ngữ gốc, null = theo cấu hình Cào truyện).",
+    )
 
 
 class AutoPipelineResumeRequest(BaseModel):
@@ -332,6 +336,7 @@ class AutoPipelineResumeRequest(BaseModel):
     total_chapters: int | None = Field(default=None, ge=0)
     story_title: str | None = None
     skip_scrape: bool = False
+    translate_to_en: bool | None = None
 
 
 class AutoRenderedOutputOut(BaseModel):
@@ -386,6 +391,7 @@ class AutoPipelineJobOut(BaseModel):
     preset_ids: list[int] = Field(default_factory=list)
     preset_names: list[str] = Field(default_factory=list)
     pause_before_scrape: bool = False
+    translate_to_en: bool | None = None
     total_items: int
     completed_items: int
     waiting_items: int

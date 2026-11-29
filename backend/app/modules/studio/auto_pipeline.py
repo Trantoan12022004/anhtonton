@@ -290,6 +290,7 @@ def _serialize_auto_job(db: Session, job: StudioAutoJob) -> AutoPipelineJobOut:
         preset_ids=preset_ids,
         preset_names=preset_names,
         pause_before_scrape=bool(job.pause_before_scrape),
+        translate_to_en=job.translate_to_en,
         total_items=job.total_items,
         completed_items=job.completed_items,
         waiting_items=job.waiting_items,
@@ -390,6 +391,7 @@ async def _run_item_from_stage(
     agy_helper: AgyCliHelper,
     cms_client: CmsApiClient,
     session_factory: sessionmaker,
+    translate_to_en_override: bool | None = None,
 ) -> None:
     """Execute one Reels item through: download -> extract_link -> scrape -> render_presets -> save_content."""
     cfg = get_settings()
@@ -407,6 +409,11 @@ async def _run_item_from_stage(
             batch_slug = job.batch_slug
             out_dir = Path(job.output_dir)
             pause_before_scrape = bool(job.pause_before_scrape)
+            effective_translate_to_en = (
+                translate_to_en_override
+                if translate_to_en_override is not None
+                else job.translate_to_en
+            )
             preset_ids = [int(x) for x in json.loads(job.preset_ids_json or "[]") if str(x).isdigit()]
             reels_url = item.reels_url
             idx_num = item.index_number
@@ -518,11 +525,17 @@ async def _run_item_from_stage(
             try:
                 with session_factory() as db_cms:
                     stories_service.require_cms_token_configured(db_cms)
-                    scrape_req = StoryScrapeRequest(url=target_story_url)
+                    scrape_req = StoryScrapeRequest(
+                        url=target_story_url,
+                        translate_to_en=effective_translate_to_en,
+                    )
                     story_row = stories_service.create_scrape_record(db_cms, scrape_req)
                     story_id = story_row.id
 
-                sp_payload = StoryScrapeAndPublishRequest(url=target_story_url)
+                sp_payload = StoryScrapeAndPublishRequest(
+                    url=target_story_url,
+                    translate_to_en=effective_translate_to_en,
+                )
                 sp_res = await stories_service.run_scrape_and_publish_job_by_id(
                     story_id,
                     sp_payload,
@@ -881,6 +894,7 @@ async def start_auto_pipeline_job(
         status="queued",
         preset_ids_json=json.dumps(unique_preset_ids),
         pause_before_scrape=bool(payload.pause_before_scrape),
+        translate_to_en=payload.translate_to_en,
         total_items=len(cleaned_urls),
         completed_items=0,
         waiting_items=0,
@@ -1014,6 +1028,7 @@ async def resume_auto_pipeline_item(
             agy_helper=ag,
             cms_client=cm,
             session_factory=inline_factory,
+            translate_to_en_override=payload.translate_to_en,
         )
         db.expire_all()
         updated = db.get(StudioAutoItem, item_id)
@@ -1029,6 +1044,7 @@ async def resume_auto_pipeline_item(
             agy_helper=ag,
             cms_client=cm,
             session_factory=SessionLocal,
+            translate_to_en_override=payload.translate_to_en,
         )
     )
     _auto_tasks.add(task)
