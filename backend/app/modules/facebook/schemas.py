@@ -273,7 +273,7 @@ class PagesOverviewResponse(BaseModel):
 class BmConnectionCreate(BaseModel):
     name: str | None = Field(default=None, max_length=150)
     access_token: str = Field(..., min_length=10)
-    business_id: str | None = Field(default=None, max_length=64)
+    business_id: str | None = Field(default=None, max_length=512)
 
 
 class BmConnectionUpdate(BaseModel):

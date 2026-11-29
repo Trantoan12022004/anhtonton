@@ -12,6 +12,14 @@ interface AddBmConnectionModalProps {
   }) => void;
 }
 
+function normalizeBusinessIdInput(raw: string): string {
+  const match = raw.match(/[?&#]business_id=(\d+)/i);
+  if (match?.[1]) {
+    return match[1];
+  }
+  return raw;
+}
+
 export function AddBmConnectionModal({
   isSubmitting,
   error,
@@ -28,7 +36,7 @@ export function AddBmConnectionModal({
     onSubmit({
       name: name.trim() || null,
       access_token: accessToken.trim(),
-      business_id: businessId.trim() || null,
+      business_id: normalizeBusinessIdInput(businessId).trim() || null,
     });
   };
 
@@ -73,15 +81,18 @@ export function AddBmConnectionModal({
 
             <div>
               <label className="block text-xs font-medium text-zinc-300">
-                Business ID (trống = tự dò)
+                Business ID (hoặc dán link URL Business Settings)
               </label>
               <input
                 type="text"
                 value={businessId}
-                onChange={(e) => setBusinessId(e.target.value)}
+                onChange={(e) => setBusinessId(normalizeBusinessIdInput(e.target.value))}
                 placeholder="VD: 123456789012345"
                 className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
               />
+              <p className="mt-1 text-[11px] text-zinc-400">
+                Lấy số sau <code className="text-zinc-300">?business_id=...</code> trên URL Cài đặt doanh nghiệp (<strong>không phải ID System User</strong>).
+              </p>
             </div>
           </div>
 

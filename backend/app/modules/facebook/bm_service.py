@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import random
+import re
 from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy import select
@@ -111,6 +112,19 @@ def _serialize_connection(db: Session, conn: FbBmConnection) -> BmConnectionOut:
     )
 
 
+def _extract_business_id(raw_value: str | None) -> str | None:
+    raw = (raw_value or "").strip()
+    if not raw:
+        return None
+    # Support pasting a full Meta Business Suite / Business Settings URL containing ?business_id=...
+    match = re.search(r"[?&#]business_id=(\d+)", raw, flags=re.IGNORECASE)
+    if match:
+        return match.group(1)
+    if raw.isdigit():
+        return raw
+    return raw
+
+
 async def _validate_admin_token_and_resolve_bm(
     raw_token: str,
     bm_client: MetaBmClient,
@@ -132,7 +146,17 @@ async def _validate_admin_token_and_resolve_bm(
             detail="Token thiếu quyền 'business_management'. Vui lòng tạo lại Token có quyền quản lý Business Manager.",
         )
 
-    bid = (requested_business_id or "").strip() or None
+    bid = _extract_business_id(requested_business_id)
+    if bid and bid == uid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"ID '{bid}' bạn nhập là ID của Người dùng hệ thống ('{uname}'), KHÔNG phải Business ID của BM. "
+                "Vui lòng mở Cài đặt doanh nghiệp (Business Settings) trên Meta và copy dãy số sau '?business_id=...' "
+                "trên thanh địa chỉ trình duyệt (hoặc dán nguyên link URL đó vào ô Business ID)."
+            ),
+        )
+
     bname = ""
     if bid:
         try:
@@ -144,16 +168,26 @@ async def _validate_admin_token_and_resolve_bm(
             ) from exc
     else:
         try:
-            businesses = await bm_client.fetch_businesses(raw_token)
+            businesses = [
+                (b_id, b_name)
+                for b_id, b_name in await bm_client.fetch_businesses(raw_token)
+                if b_id != uid
+            ]
         except MetaGraphError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Không đọc được danh sách BM từ token: {exc.format_short()}. Bạn có thể nhập Business ID thủ công.",
+                detail=(
+                    f"Không tự dò được BM từ token: {exc.format_short()}. "
+                    "Vui lòng nhập Business ID lấy từ '?business_id=...' trên URL Business Settings."
+                ),
             ) from exc
         if not businesses:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Meta không trả về BM nào cho Token này. Vui lòng nhập Business ID thủ công.",
+                detail=(
+                    "Meta không trả về Business ID qua /me/businesses cho System User Token này. "
+                    "Vui lòng mở Business Settings trên Meta, copy dãy số sau '?business_id=...' trên URL (hoặc dán nguyên URL vào ô Business ID)."
+                ),
             )
         bid, bname = businesses[0]
 
@@ -161,6 +195,15 @@ async def _validate_admin_token_and_resolve_bm(
     try:
         sys_users = await bm_client.fetch_system_users(raw_token, bid)
     except MetaGraphError as exc:
+        if "system_users" in exc.message or exc.code == 100:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"ID '{bid}' ('{bname}') không phải là ID Business Manager hợp lệ "
+                    "(Meta từ chối trường system_users — rất có thể đây là ID System User, App hoặc Fanpage). "
+                    "Vui lòng kiểm tra lại và lấy đúng dãy số sau '?business_id=...' trên URL Business Settings."
+                ),
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Không truy cập được danh sách Người dùng hệ thống của BM '{bname}': {exc.format_short()}",

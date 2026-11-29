@@ -82,9 +82,16 @@ class FakeBmClient:
         return [(self.business_id, self.business_name)]
 
     async def fetch_business_detail(self, token: str, business_id: str) -> tuple[str, str]:
+        if business_id == "wrong_page_id":
+            return business_id, "Some Other Node"
         return business_id, self.business_name
 
     async def fetch_system_users(self, token: str, business_id: str) -> list[MetaBmSystemUserItem]:
+        if business_id != self.business_id:
+            raise MetaGraphError(
+                "(#100) Tried accessing nonexisting field (system_users)",
+                code=100,
+            )
         return list(self.system_users)
 
     async def create_system_user(self, token: str, business_id: str, name: str, role: str = "EMPLOYEE"):
@@ -289,5 +296,50 @@ def test_bm_admin_independent_flow_exclude_gen_token_and_368_stop():
         bot2 = next(s for s in sus if s["fb_system_user_id"] == "su_bot2")
         assert [p["fb_page_id"] for p in bot2["pages"]] == ["pg_2"]
         assert [a["fb_app_id"] for a in bot2["apps"]] == ["app_1001"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_bm_admin_business_id_url_extraction_and_wrong_id_errors():
+    fake_bm = FakeBmClient()
+    client, _ = _build_client(fake_bm)
+    try:
+        # 1. Passing System User ID as Business ID returns explicit guidance
+        su_err = client.post(
+            "/api/v1/facebook/bm/connections",
+            json={
+                "name": "Wrong SU ID",
+                "access_token": fake_bm.admin_token,
+                "business_id": "su_admin",
+            },
+        )
+        assert su_err.status_code == 400
+        assert "Người dùng hệ thống" in su_err.json()["detail"]
+        assert "business_id=" in su_err.json()["detail"]
+
+        # 2. Passing another non-BM node ID that triggers Meta #100 system_users explains clearly
+        node_err = client.post(
+            "/api/v1/facebook/bm/connections",
+            json={
+                "name": "Wrong Node ID",
+                "access_token": fake_bm.admin_token,
+                "business_id": "wrong_page_id",
+            },
+        )
+        assert node_err.status_code == 400
+        assert "không phải là ID Business Manager hợp lệ" in node_err.json()["detail"]
+
+        # 3. Pasting a full Business Settings URL extracts ?business_id=... cleanly
+        fake_bm.business_id = "123456789012345"
+        ok = client.post(
+            "/api/v1/facebook/bm/connections",
+            json={
+                "name": "Via URL",
+                "access_token": fake_bm.admin_token,
+                "business_id": "https://business.facebook.com/settings/system-users?business_id=123456789012345&nav_ref=foo",
+            },
+        )
+        assert ok.status_code == 201, ok.text
+        assert ok.json()["connection"]["business_id"] == "123456789012345"
     finally:
         app.dependency_overrides.clear()
