@@ -16,6 +16,7 @@ PAGE_ERROR_CODES = {368, 1346001, 1363030, 1363047, 1373001, 2069019}
 class PublishedReelResult:
     fb_reel_id: str
     permalink_url: str
+    fb_post_id: str | None = None
 
 
 def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_error", "transient"]:
@@ -175,10 +176,20 @@ class MetaReelsPublisher:
             raise MetaGraphError(f"Lỗi mạng khi xuất bản Reels: {exc}") from exc
 
         finish_data = self._parse(r_finish)
-        final_id = str(finish_data.get("video_id") or finish_data.get("post_id") or video_id)
+        # IMPORTANT: Always keep the real Reel video_id (from Phase 1 / finish.video_id).
+        # Meta's finish endpoint often returns only {"success": true, "post_id": "<short_id>"}:
+        # calling /{short_post_id}/comments fails with (#12) deprecated singular statuses API,
+        # whereas /{video_id}/comments and /{fb_page_id}_{post_id}/comments both work!
+        final_video_id = str(finish_data.get("video_id") or video_id).strip()
+        raw_post_id = str(finish_data.get("post_id") or "").strip()
+        full_post_id: str | None = None
+        if raw_post_id:
+            full_post_id = raw_post_id if "_" in raw_post_id else f"{fb_page_id}_{raw_post_id}"
+
         return PublishedReelResult(
-            fb_reel_id=final_id,
-            permalink_url=f"https://www.facebook.com/reel/{final_id}",
+            fb_reel_id=final_video_id,
+            permalink_url=f"https://www.facebook.com/reel/{final_video_id}",
+            fb_post_id=full_post_id,
         )
 
     async def post_first_comment(
@@ -186,33 +197,60 @@ class MetaReelsPublisher:
         page_access_token: str,
         fb_video_id: str,
         message: str,
+        *,
+        fb_page_id: str | None = None,
+        fb_post_id: str | None = None,
     ) -> str:
-        """Post the first comment (e.g. 'FULL STORY: <link>') with brief retries while Reel finalizes."""
+        """Post the first comment (e.g. 'FULL STORY: <link>') with retries & Page Post ID fallback."""
         client = self._get_client()
         auth_headers = {"Authorization": f"Bearer {page_access_token}"}
         last_exc: Exception | None = None
 
+        # Candidate target IDs:
+        # 1) Real video_id (works for Reels directly)
+        # 2) Full Page Post ID ({fb_page_id}_{post_id}) if provided by finish response
+        # 3) Legacy fallback: if fb_video_id was actually a bare post_id (causes Meta #12), try {fb_page_id}_{fb_video_id}
+        targets: list[str] = []
+        if fb_video_id and fb_video_id.strip():
+            targets.append(fb_video_id.strip())
+        if fb_post_id and fb_post_id.strip():
+            norm_post = (
+                fb_post_id.strip()
+                if ("_" in fb_post_id or not fb_page_id)
+                else f"{fb_page_id}_{fb_post_id.strip()}"
+            )
+            if norm_post not in targets:
+                targets.append(norm_post)
+        if fb_page_id and fb_video_id and "_" not in fb_video_id:
+            composite = f"{fb_page_id}_{fb_video_id.strip()}"
+            if composite not in targets:
+                targets.append(composite)
+
         for attempt in range(3):
             if attempt > 0:
                 await asyncio.sleep(3.0 * attempt)
-            try:
-                resp = await client.post(
-                    f"{self.base_url}/{fb_video_id}/comments",
-                    headers=auth_headers,
-                    data={"message": message},
-                )
-                data = self._parse(resp)
-                cid = str(data.get("id") or "")
-                if cid:
-                    return cid
-                return "ok"
-            except MetaGraphError as exc:
-                last_exc = exc
-                # Don't retry hard auth errors
-                if exc.code in {190, 102, 200, 10, 368}:
-                    raise
-            except httpx.HTTPError as exc:
-                last_exc = MetaGraphError(f"Lỗi mạng khi gửi bình luận đầu tiên: {exc}")
+            for target_id in targets:
+                try:
+                    resp = await client.post(
+                        f"{self.base_url}/{target_id}/comments",
+                        headers=auth_headers,
+                        data={"message": message},
+                    )
+                    data = self._parse(resp)
+                    cid = str(data.get("id") or "")
+                    return cid or "ok"
+                except MetaGraphError as exc:
+                    last_exc = exc
+                    # Code #12 means bare post_id hit deprecated statuses API -> immediately try next target ({page_id}_{post_id})
+                    if exc.code == 12:
+                        continue
+                    # Don't retry hard auth/restriction errors
+                    if exc.code in {190, 102, 200, 10, 368}:
+                        raise
+                    # For other transient/processing errors (e.g. Reel still finalizing), try next target then backoff
+                    continue
+                except httpx.HTTPError as exc:
+                    last_exc = MetaGraphError(f"Lỗi mạng khi gửi bình luận đầu tiên: {exc}")
 
         if isinstance(last_exc, MetaGraphError):
             raise last_exc

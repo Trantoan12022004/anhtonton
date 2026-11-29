@@ -108,6 +108,9 @@ class FakeReelsPublisher:
         page_access_token: str,
         fb_video_id: str,
         message: str,
+        *,
+        fb_page_id: str | None = None,
+        fb_post_id: str | None = None,
     ) -> str:
         if self.fail_comment_once:
             self.fail_comment_once = False
@@ -548,3 +551,68 @@ def test_default_reels_publisher_uses_meta_graph_api_version():
     assert pub.graph_version.startswith("v")
     assert f"graph.facebook.com/{pub.graph_version}" in pub.base_url
     assert f"rupload.facebook.com/video-upload/{pub.graph_version}" in pub.rupload_base
+
+
+def test_reels_publisher_keeps_video_id_and_falls_back_on_error_12(tmp_path: Path):
+    import asyncio
+    import httpx
+    from app.modules.autopost.publisher import MetaReelsPublisher
+
+    video = tmp_path / "sample.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42sample")
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url.endswith("/1384650821408369/video_reels"):
+            body = request.content.decode("utf-8", errors="ignore")
+            if "upload_phase=start" in body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "video_id": "2149829775626621",
+                        "upload_url": "https://rupload.facebook.com/video-upload/v21.0/2149829775626621",
+                    },
+                )
+            # Meta finish often returns ONLY post_id (without video_id)
+            return httpx.Response(200, json={"success": True, "post_id": "122096280741570547"})
+        if "rupload.facebook.com" in url:
+            return httpx.Response(200, json={"success": True})
+        if url.endswith("/122096280741570547/comments"):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "(#12) singular statuses API is deprecated for versions v2.4 and higher",
+                        "type": "OAuthException",
+                        "code": 12,
+                    }
+                },
+            )
+        if url.endswith("/1384650821408369_122096280741570547/comments"):
+            return httpx.Response(200, json={"id": "cmt_fallback_ok_999"})
+        return httpx.Response(404, json={"error": {"message": f"Unexpected URL {url}", "code": 404}})
+
+    async def run():
+        pub = MetaReelsPublisher(graph_version="v21.0")
+        pub._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            res = await pub.publish_reel("ptok", "1384650821408369", video, "Test caption")
+            assert res.fb_reel_id == "2149829775626621"
+            assert res.permalink_url == "https://www.facebook.com/reel/2149829775626621"
+            assert res.fb_post_id == "1384650821408369_122096280741570547"
+
+            # Legacy bare post_id triggers #12 -> falls back to {page_id}_{post_id}/comments!
+            cid = await pub.post_first_comment(
+                "ptok",
+                "122096280741570547",
+                "FULL STORY: https://example.com/ch1",
+                fb_page_id="1384650821408369",
+            )
+            assert cid == "cmt_fallback_ok_999"
+        finally:
+            await pub.aclose()
+
+    asyncio.run(run())
