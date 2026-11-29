@@ -982,7 +982,11 @@ async def run_campaign_by_id(
             if comment_text and comment_text.strip():
                 try:
                     comment_id = await pub.post_first_comment(
-                        page_token, pub_res.fb_reel_id, comment_text.strip()
+                        page_token,
+                        pub_res.fb_reel_id,
+                        comment_text.strip(),
+                        fb_page_id=fb_page_id,
+                        fb_post_id=pub_res.fb_post_id,
                     )
                 except MetaGraphError as exc:
                     comment_err = exc.format_short()
@@ -1451,7 +1455,12 @@ async def retry_item_comment(
     page_token = decrypt_secret(lnk.encrypted_page_access_token)
     pub = publisher or get_reels_publisher()
     try:
-        cid = await pub.post_first_comment(page_token, it.fb_reel_id, it.comment_text)
+        cid = await pub.post_first_comment(
+            page_token,
+            it.fb_reel_id,
+            it.comment_text,
+            fb_page_id=pages[0].fb_page_id,
+        )
         it.comment_id = cid
         it.comment_error = None
         db.commit()
