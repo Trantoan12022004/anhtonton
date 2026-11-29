@@ -61,7 +61,7 @@ class MetaReelsPublisher:
 
     def __init__(self, graph_version: str | None = None, timeout: float = 120.0) -> None:
         settings = get_settings()
-        self.graph_version = (graph_version or settings.meta_graph_version).strip()
+        self.graph_version = (graph_version or settings.meta_graph_api_version).strip()
         self.base_url = f"https://graph.facebook.com/{self.graph_version}"
         self.rupload_base = f"https://rupload.facebook.com/video-upload/{self.graph_version}"
         self.timeout = timeout

@@ -541,3 +541,10 @@ def test_error_classification_locks_token_or_page_and_retry_comment(tmp_path: Pa
         assert retry_cmt.json()["comment_error"] is None
     finally:
         app.dependency_overrides.clear()
+
+
+def test_default_reels_publisher_uses_meta_graph_api_version():
+    pub = get_reels_publisher()
+    assert pub.graph_version.startswith("v")
+    assert f"graph.facebook.com/{pub.graph_version}" in pub.base_url
+    assert f"rupload.facebook.com/video-upload/{pub.graph_version}" in pub.rupload_base
