@@ -6,14 +6,17 @@ import httpx
 from app.core.config import get_settings
 from app.modules.facebook.graph_client import MetaGraphError
 
+# Valid Reels video_insights metrics (post_impressions_unique was deprecated by Meta and caused 400 fallback loops)
 REEL_INSIGHTS_METRICS = [
     "fb_reels_total_plays",
     "blue_reels_play_count",
     "fb_reels_replay_count",
-    "post_impressions_unique",
     "post_video_avg_time_watched",
     "post_video_social_actions",
 ]
+
+# Process-level cache of any metric Meta rejects with code 100 so we never re-probe it on every reel
+_UNSUPPORTED_METRICS: set[str] = set()
 
 
 @dataclass
@@ -42,6 +45,7 @@ class RemoteReelItem:
     replays: int = 0
     reach: int = 0
     avg_watch_time_ms: int = 0
+    insights_loaded: bool = False
 
 
 def _parse_meta_datetime(raw: str | None) -> datetime | None:
@@ -82,12 +86,78 @@ def _extract_thumbnail(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _parse_insights_list(data_items: Any) -> dict[str, int]:
+    metrics_map: dict[str, Any] = {}
+    if isinstance(data_items, list):
+        for item in data_items:
+            if isinstance(item, dict) and item.get("name"):
+                values = item.get("values") or []
+                latest = values[-1] if values and isinstance(values[-1], dict) else {}
+                metrics_map[str(item["name"])] = latest.get("value")
+
+    def _int_metric(key: str) -> int:
+        val = metrics_map.get(key)
+        if isinstance(val, (int, float)):
+            return max(0, int(val))
+        return 0
+
+    plays = _int_metric("blue_reels_play_count")
+    total_plays = _int_metric("fb_reels_total_plays")
+    views = max(total_plays, plays)
+    replays = _int_metric("fb_reels_replay_count")
+    reach = _int_metric("post_impressions_unique")
+    avg_watch = _int_metric("post_video_avg_time_watched")
+
+    social = metrics_map.get("post_video_social_actions")
+    shares = 0
+    likes_insight = 0
+    comments_insight = 0
+    if isinstance(social, dict):
+        shares = int(social.get("SHARE") or social.get("share") or 0)
+        likes_insight = int(social.get("LIKE") or social.get("like") or 0)
+        comments_insight = int(social.get("COMMENT") or social.get("comment") or 0)
+
+    return {
+        "views": views,
+        "plays": plays or views,
+        "replays": replays,
+        "reach": reach,
+        "avg_watch_time_ms": avg_watch,
+        "shares": shares,
+        "likes": likes_insight,
+        "comments": comments_insight,
+    }
+
+
+def _active_insights_metrics() -> list[str]:
+    valid = [m for m in REEL_INSIGHTS_METRICS if m not in _UNSUPPORTED_METRICS]
+    return valid or list(REEL_INSIGHTS_METRICS)
+
+
 class MetaAnalyticsClient:
     def __init__(self, api_version: str | None = None, timeout: float | None = None) -> None:
         settings = get_settings()
         self.api_version = api_version or settings.meta_graph_api_version
         self.timeout = timeout or settings.meta_graph_timeout_seconds
         self.base_url = f"https://graph.facebook.com/{self.api_version}"
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout, connect=8.0),
+                limits=httpx.Limits(
+                    max_connections=30,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=30.0,
+                ),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     def _headers(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
@@ -126,9 +196,9 @@ class MetaAnalyticsClient:
         token: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        client = self._get_client()
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, headers=self._headers(token), params=params)
+            response = await client.get(url, headers=self._headers(token), params=params)
         except httpx.TimeoutException as exc:
             raise MetaGraphError("Hết thời gian kết nối tới Meta Graph API (timeout).") from exc
         except httpx.HTTPError as exc:
@@ -158,28 +228,42 @@ class MetaAnalyticsClient:
     async def fetch_page_reels(
         self, page_access_token: str, fb_page_id: str, limit: int = 30
     ) -> list[RemoteReelItem]:
-        fields = (
+        metrics_csv = ",".join(_active_insights_metrics())
+        base_fields = (
             "id,description,created_time,length,permalink_url,thumbnails,"
-            "likes.summary(true),comments.summary(true)"
+            "likes.summary(true).limit(0),comments.summary(true).limit(0)"
         )
+        nested_fields = f"{base_fields},video_insights.metric({metrics_csv})"
+
+        nested_ok = False
         try:
             payload = await self._get(
                 f"{self.base_url}/{fb_page_id}/video_reels",
                 page_access_token,
-                params={"fields": fields, "limit": limit},
+                params={"fields": nested_fields, "limit": limit},
             )
+            nested_ok = True
         except MetaGraphError as exc:
             if exc.is_auth_error:
                 raise
-            # Graceful fallback to /videos when /video_reels edge is unavailable on a Page
-            payload = await self._get(
-                f"{self.base_url}/{fb_page_id}/videos",
-                page_access_token,
-                params={
-                    "fields": "id,description,title,created_time,length,permalink_url,picture,likes.summary(true),comments.summary(true)",
-                    "limit": limit,
-                },
-            )
+            # Retry /video_reels without nested video_insights, then fall back to /videos
+            try:
+                payload = await self._get(
+                    f"{self.base_url}/{fb_page_id}/video_reels",
+                    page_access_token,
+                    params={"fields": base_fields, "limit": limit},
+                )
+            except MetaGraphError as exc2:
+                if exc2.is_auth_error:
+                    raise
+                payload = await self._get(
+                    f"{self.base_url}/{fb_page_id}/videos",
+                    page_access_token,
+                    params={
+                        "fields": "id,description,title,created_time,length,permalink_url,picture,likes.summary(true).limit(0),comments.summary(true).limit(0)",
+                        "limit": limit,
+                    },
+                )
 
         reels: list[RemoteReelItem] = []
         for item in payload.get("data", []):
@@ -192,40 +276,51 @@ class MetaAnalyticsClient:
             )
             raw_desc = item.get("description") or item.get("title")
             length_val = item.get("length")
-            reels.append(
-                RemoteReelItem(
-                    fb_reel_id=rid,
-                    description=str(raw_desc).strip() if raw_desc else None,
-                    permalink_url=_normalize_permalink(item.get("permalink_url"), rid),
-                    thumbnail_url=_extract_thumbnail(item),
-                    length_seconds=float(length_val) if length_val is not None else None,
-                    published_at=_parse_meta_datetime(item.get("created_time")),
-                    likes=likes_total,
-                    comments=comments_total,
-                )
+
+            reel_item = RemoteReelItem(
+                fb_reel_id=rid,
+                description=str(raw_desc).strip() if raw_desc else None,
+                permalink_url=_normalize_permalink(item.get("permalink_url"), rid),
+                thumbnail_url=_extract_thumbnail(item),
+                length_seconds=float(length_val) if length_val is not None else None,
+                published_at=_parse_meta_datetime(item.get("created_time")),
+                likes=likes_total,
+                comments=comments_total,
             )
+
+            nested_ins = item.get("video_insights")
+            if nested_ok and isinstance(nested_ins, dict) and isinstance(nested_ins.get("data"), list):
+                ins = _parse_insights_list(nested_ins.get("data"))
+                reel_item.views = max(reel_item.views, ins["views"])
+                reel_item.plays = max(reel_item.plays, ins["plays"])
+                reel_item.replays = max(reel_item.replays, ins["replays"])
+                reel_item.reach = max(reel_item.reach, ins["reach"])
+                reel_item.avg_watch_time_ms = max(reel_item.avg_watch_time_ms, ins["avg_watch_time_ms"])
+                reel_item.shares = max(reel_item.shares, ins["shares"])
+                reel_item.likes = max(reel_item.likes, ins["likes"])
+                reel_item.comments = max(reel_item.comments, ins["comments"])
+                reel_item.insights_loaded = True
+
+            reels.append(reel_item)
         return reels
 
     async def fetch_reel_insights(
         self, page_access_token: str, fb_reel_id: str
     ) -> dict[str, int]:
-        metrics_map: dict[str, Any] = {}
+        metrics = _active_insights_metrics()
         try:
             payload = await self._get(
                 f"{self.base_url}/{fb_reel_id}/video_insights",
                 page_access_token,
-                params={"metric": ",".join(REEL_INSIGHTS_METRICS)},
+                params={"metric": ",".join(metrics)},
             )
-            for item in payload.get("data", []):
-                if isinstance(item, dict) and item.get("name"):
-                    values = item.get("values") or []
-                    latest = values[-1] if values and isinstance(values[-1], dict) else {}
-                    metrics_map[str(item["name"])] = latest.get("value")
+            return _parse_insights_list(payload.get("data"))
         except MetaGraphError as exc:
             if exc.is_auth_error:
                 raise
-            # Probe metrics individually when batch contains an unsupported metric
-            for metric in REEL_INSIGHTS_METRICS:
+            # Probe metrics individually only once and cache unsupported metrics globally
+            collected: list[dict[str, Any]] = []
+            for metric in metrics:
                 try:
                     single = await self._get(
                         f"{self.base_url}/{fb_reel_id}/video_insights",
@@ -233,45 +328,13 @@ class MetaAnalyticsClient:
                         params={"metric": metric},
                     )
                     for item in single.get("data", []):
-                        if isinstance(item, dict) and item.get("name"):
-                            values = item.get("values") or []
-                            latest = values[-1] if values and isinstance(values[-1], dict) else {}
-                            metrics_map[str(item["name"])] = latest.get("value")
-                except MetaGraphError:
+                        if isinstance(item, dict):
+                            collected.append(item)
+                except MetaGraphError as single_exc:
+                    if single_exc.code == 100 and "valid insights metric" in single_exc.message.lower():
+                        _UNSUPPORTED_METRICS.add(metric)
                     continue
-
-        def _int_metric(key: str) -> int:
-            val = metrics_map.get(key)
-            if isinstance(val, (int, float)):
-                return max(0, int(val))
-            return 0
-
-        plays = _int_metric("blue_reels_play_count")
-        total_plays = _int_metric("fb_reels_total_plays")
-        views = max(total_plays, plays)
-        replays = _int_metric("fb_reels_replay_count")
-        reach = _int_metric("post_impressions_unique")
-        avg_watch = _int_metric("post_video_avg_time_watched")
-
-        social = metrics_map.get("post_video_social_actions")
-        shares = 0
-        likes_insight = 0
-        comments_insight = 0
-        if isinstance(social, dict):
-            shares = int(social.get("SHARE") or social.get("share") or 0)
-            likes_insight = int(social.get("LIKE") or social.get("like") or 0)
-            comments_insight = int(social.get("COMMENT") or social.get("comment") or 0)
-
-        return {
-            "views": views,
-            "plays": plays or views,
-            "replays": replays,
-            "reach": reach,
-            "avg_watch_time_ms": avg_watch,
-            "shares": shares,
-            "likes": likes_insight,
-            "comments": comments_insight,
-        }
+            return _parse_insights_list(collected)
 
 
 def get_analytics_client() -> MetaAnalyticsClient:

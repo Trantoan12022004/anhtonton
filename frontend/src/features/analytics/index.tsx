@@ -15,11 +15,13 @@ import {
   Trash2,
   Trophy,
   Unlock,
+  XCircle,
 } from "lucide-react";
 import {
   assignPagesGroup,
   bulkLockPages,
   bulkUnlockPages,
+  cancelAnalyticsSyncJob,
   createPageGroup,
   deletePageGroup,
   fetchAnalyticsPages,
@@ -120,7 +122,7 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
     if (
       prevJobStatusRef.current &&
       (prevJobStatusRef.current === "running" || prevJobStatusRef.current === "pending") &&
-      cur === "completed"
+      (cur === "completed" || cur === "failed")
     ) {
       invalidateAnalytics();
     }
@@ -162,6 +164,15 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
         text: `Đã bắt đầu làm mới số liệu (${job.scope_label} · ${job.total_pages} Page).`,
       });
       void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const cancelSyncMutation = useMutation({
+    mutationFn: cancelAnalyticsSyncJob,
+    onSuccess: () => {
+      setBanner({ tone: "warn", text: "Đã dừng tiến trình đồng bộ." });
+      invalidateAnalytics();
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -362,12 +373,25 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
                 </span>
               )}
             </div>
-            {settingsQuery.data?.next_auto_sync_at && (
-              <span className="text-[11px] opacity-80">
-                Lần auto kế tiếp:{" "}
-                {new Date(settingsQuery.data.next_auto_sync_at).toLocaleTimeString("vi-VN")}
-              </span>
-            )}
+            <div className="flex items-center gap-2.5">
+              {settingsQuery.data?.next_auto_sync_at && (
+                <span className="text-[11px] opacity-80">
+                  Lần auto kế tiếp:{" "}
+                  {new Date(settingsQuery.data.next_auto_sync_at).toLocaleTimeString("vi-VN")}
+                </span>
+              )}
+              {isJobRunning && (
+                <button
+                  type="button"
+                  disabled={cancelSyncMutation.isPending}
+                  onClick={() => cancelSyncMutation.mutate(latestJob.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  {cancelSyncMutation.isPending ? "Đang dừng..." : "Hủy đồng bộ"}
+                </button>
+              )}
+            </div>
           </div>
           {isJobRunning && latestJob.total_pages > 0 && (
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/40">

@@ -159,3 +159,7 @@ export function triggerAnalyticsSync(payload?: {
 export function fetchLatestSyncJob(): Promise<SyncJob | null> {
   return apiGet<SyncJob | null>("/analytics/sync/jobs/latest");
 }
+
+export function cancelAnalyticsSyncJob(jobId: number): Promise<SyncJob> {
+  return apiPost<SyncJob>(`/analytics/sync/jobs/${jobId}/cancel`);
+}

@@ -18,7 +18,7 @@ from app.modules.analytics.graph_analytics import (
     RemoteReelItem,
     get_analytics_client,
 )
-from app.modules.analytics.models import FbReelSnapshot
+from app.modules.analytics.models import AnalyticsSyncJob, FbReelSnapshot
 from app.modules.facebook.graph_client import (
     MetaManagedPage,
     MetaSystemUser,
@@ -391,5 +391,102 @@ def test_flexible_per_shift_page_locks_and_bulk_actions() -> None:
             ).json()
             assert bu["affected_count"] == 2
             assert bu["skipped_count"] == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_orphan_sync_job_recovery_cancel_and_nested_insights_skip():
+    fake_graph = FakeGraphForSetup()
+
+    class NestedOnlyAnalyticsClient:
+        def __init__(self) -> None:
+            self.insights_calls = 0
+
+        async def fetch_page_basic_stats(
+            self, page_access_token: str, fb_page_id: str
+        ) -> RemotePageStats:
+            return RemotePageStats(
+                fb_page_id=fb_page_id,
+                name=f"Page {fb_page_id}",
+                followers_count=1000,
+                fan_count=900,
+            )
+
+        async def fetch_page_reels(
+            self, page_access_token: str, fb_page_id: str, limit: int = 30
+        ) -> list[RemoteReelItem]:
+            return [
+                RemoteReelItem(
+                    fb_reel_id=f"nested_{fb_page_id}",
+                    description="Nested insight reel",
+                    views=5555,
+                    plays=5555,
+                    likes=100,
+                    comments=10,
+                    shares=5,
+                    insights_loaded=True,
+                )
+            ]
+
+        async def fetch_reel_insights(
+            self, page_access_token: str, fb_reel_id: str
+        ) -> dict[str, int]:
+            self.insights_calls += 1
+            return {"views": 0, "plays": 0, "replays": 0, "reach": 0, "avg_watch_time_ms": 0, "shares": 0, "likes": 0, "comments": 0}
+
+    nested_client = NestedOnlyAnalyticsClient()
+    client, SessionLocal = _build_client(fake_graph, nested_client)  # type: ignore[arg-type]
+
+    try:
+        with client:
+            client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok Nested", "access_token": "EAA_nested_token_99999"},
+            )
+
+            # 1. Insert a stale orphaned 'running' job (started 2 minutes ago, no active asyncio task)
+            with SessionLocal() as db:
+                stale = AnalyticsSyncJob(
+                    trigger_type="manual",
+                    scope_label="Tất cả Fanpage",
+                    status="running",
+                    total_pages=2,
+                    processed_pages=0,
+                    current_page_name="Page 1001",
+                    started_at=datetime.now(timezone.utc) - timedelta(minutes=2),
+                )
+                db.add(stale)
+                db.commit()
+                stale_id = stale.id
+
+            # get_latest_sync_job must auto-recover the orphaned job to failed
+            latest = client.get("/api/v1/analytics/sync/jobs/latest").json()
+            assert latest["id"] == stale_id
+            assert latest["status"] == "failed"
+            assert latest["current_page_name"] is None
+
+            # 2. Manual cancel endpoint must also mark an active/pending job as failed
+            with SessionLocal() as db:
+                fresh = AnalyticsSyncJob(
+                    trigger_type="manual",
+                    scope_label="Test Cancel",
+                    status="running",
+                    total_pages=2,
+                    processed_pages=0,
+                    started_at=datetime.now(timezone.utc),
+                )
+                db.add(fresh)
+                db.commit()
+                fresh_id = fresh.id
+
+            cancelled = client.post(f"/api/v1/analytics/sync/jobs/{fresh_id}/cancel").json()
+            assert cancelled["status"] == "failed"
+            assert "hủy" in (cancelled["error_summary"] or "").lower()
+
+            # 3. Sync with nested insights_loaded=True must skip redundant per-reel fetch_reel_insights calls
+            sync_res = client.post("/api/v1/analytics/sync?inline=true", json={}).json()
+            assert sync_res["status"] == "completed"
+            assert sync_res["succeeded_pages"] == 2
+            assert nested_client.insights_calls == 0
     finally:
         app.dependency_overrides.clear()

@@ -3,8 +3,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
-from app.core.database import init_db
+from app.core.database import SessionLocal, init_db
 from app.modules.analytics import models as _analytics_models  # noqa: F401
+from app.modules.analytics import service as analytics_service
 from app.modules.analytics.router import router as analytics_router
 from app.modules.analytics.scheduler import analytics_scheduler
 from app.modules.content import models as _content_models  # noqa: F401
@@ -25,6 +26,8 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     _ = settings.resolved_media_dir
     init_db()
+    with SessionLocal() as db:
+        analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
     analytics_scheduler.start()
     try:
         yield
