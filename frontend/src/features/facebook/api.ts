@@ -1,5 +1,12 @@
 import { apiDelete, apiGet, apiPatch, apiPost } from "../../shared/api/client";
 import type {
+  BmAppItem,
+  BmConnection,
+  BmGenTokenResponse,
+  BmPageItem,
+  BmPagesBatchResult,
+  BmSyncResponse,
+  BmSystemUser,
   FbTokenItem,
   GroupSyncResponse,
   PagesOverviewResponse,
@@ -138,4 +145,150 @@ export function fetchPagesOverview(params: {
     query.set("search", params.search.trim());
   }
   return apiGet<PagesOverviewResponse>(`/facebook/pages?${query.toString()}`);
+}
+
+// --- Business Manager Admin Center (Independent Tab) ---
+
+export function fetchBmConnections(): Promise<BmConnection[]> {
+  return apiGet<BmConnection[]>("/facebook/bm/connections");
+}
+
+export function createBmConnection(payload: {
+  name?: string | null;
+  access_token: string;
+  business_id?: string | null;
+}): Promise<BmSyncResponse> {
+  return apiPost<BmSyncResponse>("/facebook/bm/connections", payload);
+}
+
+export function deleteBmConnection(bmId: number): Promise<void> {
+  return apiDelete(`/facebook/bm/connections/${bmId}`);
+}
+
+export function syncBmConnection(bmId: number): Promise<BmSyncResponse> {
+  return apiPost<BmSyncResponse>(`/facebook/bm/connections/${bmId}/sync`);
+}
+
+export function fetchBmSystemUsers(bmId: number): Promise<BmSystemUser[]> {
+  return apiGet<BmSystemUser[]>(`/facebook/bm/connections/${bmId}/system-users`);
+}
+
+export function createBmSystemUser(
+  bmId: number,
+  payload: { name: string; role: "EMPLOYEE" | "ADMIN" },
+): Promise<BmSystemUser> {
+  return apiPost<BmSystemUser>(`/facebook/bm/connections/${bmId}/system-users`, payload);
+}
+
+export function generateBmSystemUserToken(
+  bmId: number,
+  fbSystemUserId: string,
+  payload: {
+    fb_app_id: string;
+    scopes: string[];
+    app_secret_override?: string | null;
+    expiring_token?: boolean;
+  },
+): Promise<BmGenTokenResponse> {
+  return apiPost<BmGenTokenResponse>(
+    `/facebook/bm/connections/${bmId}/system-users/${fbSystemUserId}/generate-token`,
+    payload,
+  );
+}
+
+export function fetchBmApps(bmId: number): Promise<BmAppItem[]> {
+  return apiGet<BmAppItem[]>(`/facebook/bm/connections/${bmId}/apps`);
+}
+
+export function addManualBmApp(bmId: number, fbAppId: string): Promise<BmAppItem> {
+  return apiPost<BmAppItem>(`/facebook/bm/connections/${bmId}/apps`, { fb_app_id: fbAppId });
+}
+
+export function saveBmAppSecret(
+  bmId: number,
+  fbAppId: string,
+  payload: { app_secret: string; verify_with_meta: boolean },
+): Promise<BmAppItem> {
+  return apiPost<BmAppItem>(`/facebook/bm/connections/${bmId}/apps/${fbAppId}/secret`, payload);
+}
+
+export function assignUserToBmApp(
+  bmId: number,
+  fbAppId: string,
+  payload: { fb_system_user_id: string; tasks?: string[] },
+): Promise<BmAppItem> {
+  return apiPost<BmAppItem>(`/facebook/bm/connections/${bmId}/apps/${fbAppId}/assign-user`, payload);
+}
+
+export function removeUserFromBmApp(
+  bmId: number,
+  fbAppId: string,
+  fbSystemUserId: string,
+): Promise<BmAppItem> {
+  return apiPost<BmAppItem>(`/facebook/bm/connections/${bmId}/apps/${fbAppId}/remove-user`, {
+    fb_system_user_id: fbSystemUserId,
+  });
+}
+
+export function fetchBmPages(
+  bmId: number,
+  params?: {
+    assignmentFilter?: "unassigned" | "assigned" | "excluded" | "active_all" | "all";
+    search?: string;
+    sortBy?: "followers_desc" | "followers_asc" | "name_asc";
+  },
+): Promise<BmPageItem[]> {
+  const qs = new URLSearchParams();
+  if (params?.assignmentFilter) qs.set("assignment_filter", params.assignmentFilter);
+  if (params?.search?.trim()) qs.set("search", params.search.trim());
+  if (params?.sortBy) qs.set("sort_by", params.sortBy);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiGet<BmPageItem[]>(`/facebook/bm/connections/${bmId}/pages${suffix}`);
+}
+
+export function setBmPageExcluded(
+  bmId: number,
+  fbPageId: string,
+  payload: { exclude: boolean; reason?: string | null },
+): Promise<BmPageItem> {
+  return apiPost<BmPageItem>(`/facebook/bm/connections/${bmId}/pages/${fbPageId}/exclude`, payload);
+}
+
+export function bulkSetBmPagesExcluded(
+  bmId: number,
+  payload: { fb_page_ids: string[]; exclude: boolean; reason?: string | null },
+): Promise<{ updated_count: number }> {
+  return apiPost<{ updated_count: number }>(
+    `/facebook/bm/connections/${bmId}/pages/bulk-exclude`,
+    payload,
+  );
+}
+
+export function bulkAssignBmPages(
+  bmId: number,
+  payload: {
+    fb_system_user_id: string;
+    fb_page_ids: string[];
+    tasks?: string[];
+    delay_seconds?: number;
+  },
+): Promise<BmPagesBatchResult> {
+  return apiPost<BmPagesBatchResult>(
+    `/facebook/bm/connections/${bmId}/pages/bulk-assign`,
+    payload,
+  );
+}
+
+export function bulkRemoveBmPages(
+  bmId: number,
+  payload: {
+    fb_system_user_id: string;
+    fb_page_ids: string[];
+    delay_seconds?: number;
+  },
+): Promise<BmPagesBatchResult> {
+  return apiPost<BmPagesBatchResult>(
+    `/facebook/bm/connections/${bmId}/pages/bulk-remove`,
+    payload,
+  );
 }

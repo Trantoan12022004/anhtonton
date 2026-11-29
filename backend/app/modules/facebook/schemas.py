@@ -265,3 +265,222 @@ class PagesOverviewResponse(BaseModel):
     excess_or_duplicate_count: int
     pages_with_locked_tokens: int
     pages: list[PageMasterOut] = Field(default_factory=list)
+
+
+# --- BM Admin Center (Independent Tab) ---
+
+
+class BmConnectionCreate(BaseModel):
+    name: str | None = Field(default=None, max_length=150)
+    access_token: str = Field(..., min_length=10)
+    business_id: str | None = Field(default=None, max_length=64)
+
+
+class BmConnectionUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    access_token: str | None = Field(default=None, min_length=10)
+
+
+class BmConnectionOut(BaseModel):
+    id: int
+    name: str
+    business_id: str
+    business_name: str
+    admin_fb_user_id: str
+    admin_fb_user_name: str
+    admin_role: str
+    primary_app_id: str | None = None
+    primary_app_name: str | None = None
+    masked_token: str
+    granted_scopes: list[str] = Field(default_factory=list)
+    status: str
+    is_locked: bool
+    lock_reason: str | None = None
+    last_error: str | None = None
+    last_synced_at: datetime | None = None
+    total_system_users: int = 0
+    total_apps: int = 0
+    total_pages: int = 0
+    unassigned_pages_count: int = 0
+    excluded_pages_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class BmSyncResponse(BaseModel):
+    connection: BmConnectionOut
+    system_users_count: int
+    apps_count: int
+    pages_count: int
+    unassigned_pages_count: int
+    excluded_pages_count: int
+    message: str
+
+
+class BmAppAssignedUserOut(BaseModel):
+    user_id: str
+    name: str
+    tasks: list[str] = Field(default_factory=list)
+
+
+class BmAppOut(BaseModel):
+    id: int
+    bm_id: int
+    fb_app_id: str
+    name: str
+    ownership_type: str
+    link: str | None = None
+    icon_url: str | None = None
+    is_primary_admin_app: bool = False
+    has_app_secret: bool = False
+    masked_app_secret: str | None = None
+    app_secret_verified: bool = False
+    assigned_users: list[BmAppAssignedUserOut] = Field(default_factory=list)
+    last_synced_at: datetime | None = None
+
+
+class BmAppCreateRequest(BaseModel):
+    fb_app_id: str = Field(..., min_length=3, max_length=64)
+
+
+class BmAppSecretSaveRequest(BaseModel):
+    app_secret: str = Field(..., min_length=8, max_length=256)
+    verify_with_meta: bool = True
+
+
+class BmAppUserActionRequest(BaseModel):
+    fb_system_user_id: str = Field(..., min_length=1, max_length=64)
+    tasks: list[str] = Field(default_factory=lambda: ["MANAGE"])
+
+
+class BmSystemUserPageAssetOut(BaseModel):
+    fb_page_id: str
+    name: str
+    followers_count: int = 0
+    ownership_type: str = "owned"
+    tasks: list[str] = Field(default_factory=list)
+    is_excluded: bool = False
+
+
+class BmSystemUserAppAssetOut(BaseModel):
+    fb_app_id: str
+    name: str
+    ownership_type: str = "owned"
+    tasks: list[str] = Field(default_factory=list)
+
+
+class BmSystemUserOut(BaseModel):
+    id: int
+    bm_id: int
+    fb_system_user_id: str
+    name: str
+    role: str
+    meta_created_time: str | None = None
+    pages_count: int = 0
+    apps_count: int = 0
+    pages: list[BmSystemUserPageAssetOut] = Field(default_factory=list)
+    apps: list[BmSystemUserAppAssetOut] = Field(default_factory=list)
+    last_synced_at: datetime | None = None
+
+
+class BmSystemUserCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=150)
+    role: Literal["EMPLOYEE", "ADMIN"] = "EMPLOYEE"
+
+
+class BmGenTokenRequest(BaseModel):
+    fb_app_id: str = Field(..., min_length=1, max_length=64)
+    scopes: list[str] = Field(
+        default_factory=lambda: [
+            "pages_show_list",
+            "pages_read_engagement",
+            "pages_manage_posts",
+            "pages_manage_metadata",
+            "read_insights",
+            "business_management",
+        ]
+    )
+    app_secret_override: str | None = None
+    expiring_token: bool = False
+
+
+class BmGenTokenResponse(BaseModel):
+    fb_system_user_id: str
+    system_user_name: str
+    fb_app_id: str
+    app_name: str
+    scopes: list[str]
+    access_token: str
+    masked_token: str
+
+
+class BmPageAssignedUserOut(BaseModel):
+    fb_system_user_id: str
+    name: str
+    role: str = "EMPLOYEE"
+    tasks: list[str] = Field(default_factory=list)
+
+
+class BmPageOut(BaseModel):
+    id: int
+    bm_id: int
+    fb_page_id: str
+    name: str
+    category: str | None = None
+    avatar_url: str | None = None
+    followers_count: int = 0
+    fan_count: int = 0
+    ownership_type: str
+    assigned_users: list[BmPageAssignedUserOut] = Field(default_factory=list)
+    assigned_count: int = 0
+    is_unassigned: bool = True
+    is_excluded: bool = False
+    excluded_at: datetime | None = None
+    excluded_reason: str | None = None
+    last_synced_at: datetime | None = None
+
+
+class BmPageExcludeRequest(BaseModel):
+    exclude: bool = True
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class BmPagesBulkExcludeRequest(BaseModel):
+    fb_page_ids: list[str] = Field(..., min_length=1)
+    exclude: bool = True
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class BmPagesBulkAssignRequest(BaseModel):
+    fb_system_user_id: str = Field(..., min_length=1, max_length=64)
+    fb_page_ids: list[str] = Field(..., min_length=1)
+    tasks: list[str] = Field(
+        default_factory=lambda: ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
+    )
+    delay_seconds: float = Field(default=2.5, ge=0.0, le=15.0)
+
+
+class BmPagesBulkRemoveRequest(BaseModel):
+    fb_system_user_id: str = Field(..., min_length=1, max_length=64)
+    fb_page_ids: list[str] = Field(..., min_length=1)
+    delay_seconds: float = Field(default=2.5, ge=0.0, le=15.0)
+
+
+class BmPageMutationItemResult(BaseModel):
+    fb_page_id: str
+    page_name: str
+    status: Literal["succeeded", "failed", "stopped"]
+    message: str
+
+
+class BmPagesBatchResultOut(BaseModel):
+    action: Literal["assign", "remove"]
+    fb_system_user_id: str
+    system_user_name: str
+    total_requested: int
+    succeeded_count: int
+    failed_count: int
+    stopped_count: int
+    stopped_due_to_block: bool = False
+    stop_reason: str | None = None
+    results: list[BmPageMutationItemResult] = Field(default_factory=list)
