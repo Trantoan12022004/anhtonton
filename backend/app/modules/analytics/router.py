@@ -21,10 +21,12 @@ from app.modules.analytics.schemas import (
     PageGroupUpdate,
     PageGrowthResponse,
     PageLockRequest,
+    PageVerifyUnlockResponse,
     SyncJobOut,
     SyncTriggerRequest,
     TopReelItemOut,
 )
+from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 
 router = APIRouter(prefix="/analytics", tags=["Fanpage Analytics"])
 
@@ -127,6 +129,15 @@ def post_lock_page(
 @router.post("/pages/{page_id}/unlock", response_model=AnalyticsPageSummaryOut)
 def post_unlock_page(page_id: int, db: Session = Depends(get_db)) -> AnalyticsPageSummaryOut:
     return service.unlock_page(db, page_id)
+
+
+@router.post("/pages/{page_id}/verify-unlock", response_model=PageVerifyUnlockResponse)
+async def post_verify_unlock_page(
+    page_id: int,
+    db: Session = Depends(get_db),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> PageVerifyUnlockResponse:
+    return await service.verify_and_unlock_page(db, page_id, graph_client)
 
 
 # --- Top Reels ---

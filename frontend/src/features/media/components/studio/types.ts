@@ -298,6 +298,7 @@ export interface AutoPipelineJob {
   preset_ids: number[];
   preset_names: string[];
   pause_before_scrape: boolean;
+  translate_to_en?: boolean | null;
   total_items: number;
   completed_items: number;
   waiting_items: number;

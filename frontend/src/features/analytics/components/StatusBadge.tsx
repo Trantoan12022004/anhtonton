@@ -100,6 +100,18 @@ export function PageStatusBadge({ status }: { status: PageEffectiveStatus }) {
     );
   }
 
+  if (s === "locked_post_error") {
+    return (
+      <span
+        title={status.lock_reason ?? undefined}
+        className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300"
+      >
+        <ShieldAlert className="h-3 w-3" />
+        Khóa lỗi đăng bài
+      </span>
+    );
+  }
+
   return (
     <span
       title={status.lock_reason ?? undefined}

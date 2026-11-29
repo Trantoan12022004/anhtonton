@@ -1,0 +1,99 @@
+import { apiGet, apiPost, apiPut } from "../../shared/api/client";
+import type {
+  AutoPostCampaign,
+  AutoPostCampaignCreatePayload,
+  AutoPostItem,
+  AutoPostPreviewPayload,
+  AutoPostPreviewResponse,
+  AutoPostSettings,
+  AutoPostSettingsUpdatePayload,
+  AutoPostSingleRepostPayload,
+  AutoPostTargetsResponse,
+  ImportTopViewLocalPayload,
+  ImportTopViewLocalResponse,
+  PageTopViewsResponse,
+} from "./types";
+
+export function fetchAutoPostSettings(): Promise<AutoPostSettings> {
+  return apiGet<AutoPostSettings>("/autopost/settings");
+}
+
+export function updateAutoPostSettings(
+  payload: AutoPostSettingsUpdatePayload,
+): Promise<AutoPostSettings> {
+  return apiPut<AutoPostSettings>("/autopost/settings", payload);
+}
+
+export function fetchAutoPostTargets(
+  tokenGroupId?: number | null,
+): Promise<AutoPostTargetsResponse> {
+  const qs = tokenGroupId ? `?token_group_id=${tokenGroupId}` : "";
+  return apiGet<AutoPostTargetsResponse>(`/autopost/targets${qs}`);
+}
+
+export function fetchPageTopViews(
+  pageId: number,
+  params?: { limit?: number; period?: "7d" | "30d" | "all" },
+): Promise<PageTopViewsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.period) qs.set("period", params.period);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiGet<PageTopViewsResponse>(`/autopost/pages/${pageId}/top-views${suffix}`);
+}
+
+export function fetchPagePostedHistory(
+  pageId: number,
+  limit = 50,
+): Promise<AutoPostItem[]> {
+  return apiGet<AutoPostItem[]>(`/autopost/pages/${pageId}/history?limit=${limit}`);
+}
+
+export function importTopViewToLocal(
+  reelId: number,
+  payload: ImportTopViewLocalPayload = {},
+): Promise<ImportTopViewLocalResponse> {
+  return apiPost<ImportTopViewLocalResponse>(`/autopost/top-views/${reelId}/import-local`, payload);
+}
+
+export function previewAutoPostCampaign(
+  payload: AutoPostPreviewPayload,
+): Promise<AutoPostPreviewResponse> {
+  return apiPost<AutoPostPreviewResponse>("/autopost/campaigns/preview", payload);
+}
+
+export function createAutoPostCampaign(
+  payload: AutoPostCampaignCreatePayload,
+): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>("/autopost/campaigns", payload);
+}
+
+export function createSingleRepost(
+  payload: AutoPostSingleRepostPayload,
+): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>("/autopost/repost/single", payload);
+}
+
+export function fetchAutoPostCampaigns(limit = 30): Promise<AutoPostCampaign[]> {
+  return apiGet<AutoPostCampaign[]>(`/autopost/campaigns?limit=${limit}`);
+}
+
+export function fetchAutoPostCampaignDetail(campaignId: number): Promise<AutoPostCampaign> {
+  return apiGet<AutoPostCampaign>(`/autopost/campaigns/${campaignId}`);
+}
+
+export function cancelAutoPostCampaign(campaignId: number): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/cancel`);
+}
+
+export function retryFailedCampaignItems(
+  campaignId: number,
+  tokenGroupId?: number | null,
+): Promise<AutoPostCampaign> {
+  const qs = tokenGroupId ? `?token_group_id=${tokenGroupId}` : "";
+  return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/retry-failed${qs}`);
+}
+
+export function retryAutoPostItemComment(itemId: number): Promise<AutoPostItem> {
+  return apiPost<AutoPostItem>(`/autopost/items/${itemId}/retry-comment`);
+}

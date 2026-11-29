@@ -12,8 +12,11 @@ import {
   Lock,
   MessageCircle,
   RefreshCw,
+  Repeat2,
   Share2,
+  ShieldCheck,
   TrendingUp,
+  Trophy,
   Unlock,
   Users,
 } from "lucide-react";
@@ -45,7 +48,11 @@ interface PageDetailViewProps {
   onSyncPage: (pageId: number) => void;
   onOpenLock: (pageId: number, pageName: string) => void;
   onUnlockPage: (pageId: number) => void;
+  onVerifyUnlockPage?: (pageId: number) => void;
+  onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
+  onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
   isSyncing: boolean;
+  isVerifyingUnlock?: boolean;
 }
 
 type ReelSortKey = "published_at" | "views" | "views_delta_24h" | "engagement_rate" | "avg_watch_time_ms";
@@ -57,7 +64,11 @@ export function PageDetailView({
   onSyncPage,
   onOpenLock,
   onUnlockPage,
+  onVerifyUnlockPage,
+  onOpenTopViewRepost,
+  onRepostReel,
   isSyncing,
+  isVerifyingUnlock = false,
 }: PageDetailViewProps) {
   const [growthMode, setGrowthMode] = useState<GrowthMode>("cumulative");
   const [growthRange, setGrowthRange] = useState<GrowthRange>("7d");
@@ -186,6 +197,29 @@ export function PageDetailView({
             <ExternalLink className="h-3.5 w-3.5" />
             Mở Page trong app
           </button>
+
+          {onOpenTopViewRepost && (
+            <button
+              type="button"
+              onClick={() => onOpenTopViewRepost(page.id, page.name)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              Đăng lại Top View
+            </button>
+          )}
+
+          {eff.status === "locked_post_error" && onVerifyUnlockPage && (
+            <button
+              type="button"
+              disabled={isVerifyingUnlock}
+              onClick={() => onVerifyUnlockPage(page.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {isVerifyingUnlock ? "Đang kiểm tra..." : "Kiểm tra lại & Mở khóa"}
+            </button>
+          )}
 
           {eff.can_manual_unlock ? (
             <button
@@ -602,16 +636,29 @@ export function PageDetailView({
                       </td>
                       <td className="px-3 py-2.5 text-zinc-300">{r.engagement_rate.toFixed(1)}%</td>
                       <td className="px-3 py-2.5 text-right">
-                        {r.permalink_url && (
-                          <button
-                            type="button"
-                            onClick={() => openUrlInApp(r.permalink_url!, `Reel — ${page.name}`)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
-                          >
-                            <ExternalLink className="h-3 w-3" />
-                            Xem
-                          </button>
-                        )}
+                        <div className="inline-flex items-center gap-1">
+                          {onRepostReel && (
+                            <button
+                              type="button"
+                              onClick={() => onRepostReel(page.id, page.name, r.id)}
+                              title="Đăng lại bài này lên chính Page này"
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                            >
+                              <Repeat2 className="h-3 w-3" />
+                              Đăng lại
+                            </button>
+                          )}
+                          {r.permalink_url && (
+                            <button
+                              type="button"
+                              onClick={() => openUrlInApp(r.permalink_url!, `Reel — ${page.name}`)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Xem
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

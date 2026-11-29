@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  ShieldCheck,
   Trash2,
   Trophy,
   Unlock,
@@ -33,6 +34,7 @@ import {
   unlockPage,
   updateAnalyticsSettings,
   updatePageGroup,
+  verifyUnlockPage,
 } from "./api";
 import { AutoSyncSettingsModal } from "./components/AutoSyncSettingsModal";
 import { PageDetailView } from "./components/PageDetailView";
@@ -44,6 +46,8 @@ import type { PageGroup } from "./types";
 
 interface FanpageAnalyticsModuleProps {
   onNavigateToTokens: () => void;
+  onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
+  onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
 }
 
 type SubTab = "pages" | "top_reels";
@@ -52,7 +56,11 @@ type GroupSidebarFilter =
   | { kind: "ungrouped" }
   | { kind: "group"; groupId: number };
 
-export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsModuleProps) {
+export function FanpageAnalyticsModule({
+  onNavigateToTokens,
+  onOpenTopViewRepost,
+  onRepostReel,
+}: FanpageAnalyticsModuleProps) {
   const queryClient = useQueryClient();
   const [subTab, setSubTab] = useState<SubTab>("pages");
   const [selectedPageId, setSelectedPageId] = useState<number | null>(null);
@@ -209,6 +217,15 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
 
+  const verifyUnlockMutation = useMutation({
+    mutationFn: verifyUnlockPage,
+    onSuccess: (res) => {
+      setBanner({ tone: res.unlocked ? "ok" : "error", text: res.message });
+      invalidateAnalytics();
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
   const bulkUnlockMutation = useMutation({
     mutationFn: bulkUnlockPages,
     onSuccess: (res) => {
@@ -268,7 +285,11 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
             setLockModalTarget({ kind: "single", pageId: pid, pageName: name })
           }
           onUnlockPage={(pid) => unlockOneMutation.mutate(pid)}
+          onVerifyUnlockPage={(pid) => verifyUnlockMutation.mutate(pid)}
+          onOpenTopViewRepost={onOpenTopViewRepost}
+          onRepostReel={onRepostReel}
           isSyncing={isJobRunning || syncMutation.isPending}
+          isVerifyingUnlock={verifyUnlockMutation.isPending}
         />
 
         {lockModalTarget && (
@@ -878,6 +899,29 @@ export function FanpageAnalyticsModule({ onNavigateToTokens }: FanpageAnalyticsM
                                   >
                                     <RefreshCw className="h-3.5 w-3.5" />
                                   </button>
+
+                                  {onOpenTopViewRepost && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenTopViewRepost(p.id, p.name)}
+                                      title="Đăng lại bài Top View của Page này"
+                                      className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-1.5 text-amber-300 hover:bg-amber-500/20"
+                                    >
+                                      <Trophy className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
+
+                                  {eff.status === "locked_post_error" && (
+                                    <button
+                                      type="button"
+                                      disabled={verifyUnlockMutation.isPending}
+                                      onClick={() => verifyUnlockMutation.mutate(p.id)}
+                                      title="Kiểm tra lại quyền đăng bài & mở khóa Page"
+                                      className="rounded-lg border border-rose-500/50 bg-rose-500/15 p-1.5 text-rose-300 hover:bg-rose-500/25 disabled:opacity-40"
+                                    >
+                                      <ShieldCheck className="h-3.5 w-3.5" />
+                                    </button>
+                                  )}
 
                                   {eff.can_manual_unlock ? (
                                     <button
