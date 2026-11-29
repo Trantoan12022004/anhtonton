@@ -520,3 +520,72 @@ def test_scrape_and_publish_all_in_one_api_returns_ch1_total_and_cover(tmp_path:
             assert poll.json()["cover_image_url"] == data["cover_image_url"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) -> None:
+    pages = {
+        "https://novel-vi.example/read/1": """
+            <html><body>
+              <div class="weird-story-title">Truyện Đêm Khuya</div>
+              <div class="weird-ch-title">Chương 1: Khởi Đầu</div>
+              <div class="weird-body">
+                <p>Mười năm trước, một cơn mưa lớn kéo dài suốt cả đêm đông lạnh giá.</p>
+                <p>Không ai biết người phụ nữ bí ẩn kia đã rời khỏi ngôi nhà bằng cách nào.</p>
+              </div>
+            </body></html>
+        """,
+    }
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "api_base_url": "https://vmteasyaz.feji.io/api",
+                    "website_domain": "vmteasyaz.feji.io",
+                    "api_token": "secret_cms_token_12345",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": True,
+                    "auto_translate_en": True,
+                    "auto_download_images": False,
+                },
+            )
+
+            # 1) POST /stories/scrape with translate_to_en=False overrides config=True -> keeps original VI!
+            r1 = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={
+                    "url": "https://novel-vi.example/read/1",
+                    "translate_to_en": False,
+                    "delay_seconds": 0.0,
+                },
+            )
+            assert r1.status_code == 202
+            d1 = r1.json()
+            assert d1["detected_language"] == "vi"
+            assert d1["was_translated"] is False
+            assert d1["title"] == "Truyện Đêm Khuya"
+            assert agy.translate_calls == 0
+
+            # 2) POST /stories/scrape-and-publish with translate_to_en=False -> keeps original VI!
+            r2 = client.post(
+                "/api/v1/stories/scrape-and-publish",
+                json={
+                    "url": "https://novel-vi.example/read/1",
+                    "translate_to_en": False,
+                    "delay_seconds": 0.0,
+                },
+            )
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["status"] == "published"
+            assert d2["detected_language"] == "vi"
+            assert d2["was_translated"] is False
+            assert d2["title"] == "Truyện Đêm Khuya"
+            assert agy.translate_calls == 0
+    finally:
+        app.dependency_overrides.clear()

@@ -99,11 +99,13 @@ const ENDPOINTS: EndpointDoc[] = [
         location: "body",
         type: "boolean | null",
         required: false,
-        description: "Tự dịch sang tiếng Anh nếu truyện gốc khác tiếng Anh (truyện EN giữ nguyên).",
+        description:
+          "Bật/tắt tự dịch sang tiếng Anh. Đặt false để giữ nguyên ngôn ngữ gốc (không dịch); để null/trống để lấy theo cài đặt mặc định.",
       },
     ],
     sampleRequest: {
       url: "https://corenews.treeiq.biz/blog/my-story-slug/chapter-2",
+      translate_to_en: false,
     },
     sampleResponse: {
       story_id: 12,
@@ -117,6 +119,8 @@ const ENDPOINTS: EndpointDoc[] = [
       series_id: 45,
       series_name: "My Birthday Cake Story",
       series_slug: "my-birthday-cake-story",
+      detected_language: "en",
+      was_translated: false,
       verified: true,
       progress_message: "Đã đăng & xác minh 10 chương thành công.",
       error_message: null,
@@ -186,6 +190,14 @@ const ENDPOINTS: EndpointDoc[] = [
         description: "Mặc định false (chạy nền). Đặt true để chờ cào xong mới trả về.",
       },
       {
+        name: "translate_to_en",
+        location: "body",
+        type: "boolean | null",
+        required: false,
+        description:
+          "Bật/tắt tự dịch sang tiếng Anh. Đặt false để tắt tự dịch (giữ nguyên ngôn ngữ gốc); để null/trống để lấy theo cài đặt mặc định.",
+      },
+      {
         name: "force_relearn",
         location: "body",
         type: "boolean",
@@ -195,6 +207,7 @@ const ENDPOINTS: EndpointDoc[] = [
     ],
     sampleRequest: {
       url: "https://corenews.treeiq.biz/blog/my-story-slug/chapter-2",
+      translate_to_en: false,
       force_relearn: false,
     },
     sampleResponse: {
@@ -446,6 +459,7 @@ export function MediaApiDocsView() {
 
   // Quick Try-It: Story scrape-and-publish
   const [tryStoryUrl, setTryStoryUrl] = useState("");
+  const [tryStoryTranslateEn, setTryStoryTranslateEn] = useState(true);
   const [tryStoryLoading, setTryStoryLoading] = useState(false);
   const [tryStoryOutput, setTryStoryOutput] = useState<string | null>(null);
   const [tryStoryError, setTryStoryError] = useState<string | null>(null);
@@ -483,7 +497,10 @@ export function MediaApiDocsView() {
     setTryStoryError(null);
     setTryStoryOutput(null);
     try {
-      const res = await scrapeAndPublishStory({ url: trimmed });
+      const res = await scrapeAndPublishStory({
+        url: trimmed,
+        translate_to_en: tryStoryTranslateEn,
+      });
       setTryStoryOutput(JSON.stringify(res, null, 2));
     } catch (err) {
       setTryStoryError(err instanceof Error ? err.message : String(err));
@@ -833,6 +850,20 @@ export function MediaApiDocsView() {
                           {tryStoryLoading ? "Đang cào & đăng..." : "Gọi thử API"}
                         </button>
                       </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-zinc-300">
+                        <input
+                          type="checkbox"
+                          checked={tryStoryTranslateEn}
+                          onChange={(e) => setTryStoryTranslateEn(e.target.checked)}
+                        />
+                        <span>
+                          Tự dịch sang Tiếng Anh (<code>translate_to_en</code>:{" "}
+                          <strong className="text-violet-300">
+                            {tryStoryTranslateEn ? "true" : "false"}
+                          </strong>
+                          )
+                        </span>
+                      </label>
                       {tryStoryError && (
                         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] text-rose-200">
                           {tryStoryError}

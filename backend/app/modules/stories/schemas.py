@@ -102,7 +102,10 @@ class StoryChapterOut(BaseModel):
 class StoryScrapeRequest(BaseModel):
     url: str = Field(..., min_length=8)
     download_images: bool | None = None
-    translate_to_en: bool | None = None
+    translate_to_en: bool | None = Field(
+        default=None,
+        description="Bật/tắt tự dịch sang tiếng Anh (false = giữ nguyên ngôn ngữ gốc, null = theo cấu hình mặc định).",
+    )
     use_ai: bool | None = None
     force_relearn: bool = False
     delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
@@ -173,7 +176,10 @@ class StoryScrapeAndPublishRequest(BaseModel):
     tag_ids: list[int] | None = None
     author: str | None = None
     download_images: bool | None = None
-    translate_to_en: bool | None = None
+    translate_to_en: bool | None = Field(
+        default=None,
+        description="Bật/tắt tự dịch sang tiếng Anh (false = giữ nguyên ngôn ngữ gốc, null = theo cấu hình mặc định).",
+    )
     use_ai: bool | None = None
     force_relearn: bool = False
     apply_image_to_all: bool = True
@@ -193,6 +199,8 @@ class StoryScrapeAndPublishOut(BaseModel):
     series_id: int | None = None
     series_name: str | None = None
     series_slug: str | None = None
+    detected_language: str | None = None
+    was_translated: bool = False
     verified: bool = False
     progress_message: str | None = None
     error_message: str | None = None
