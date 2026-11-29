@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
+import { fetchStoryConfig } from "../story/api";
 import {
   deleteAutoPipelineJob,
   fetchAutoPipelineJobDetail,
@@ -69,6 +70,8 @@ export function AutoPipelineRunner({
   );
   const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
   const [pauseBeforeScrape, setPauseBeforeScrape] = useState(false);
+  const [translateToEn, setTranslateToEn] = useState(true);
+  const [translateTouched, setTranslateTouched] = useState(false);
 
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [storyUrlDrafts, setStoryUrlDrafts] = useState<Record<number, string>>({});
@@ -86,6 +89,17 @@ export function AutoPipelineRunner({
   useEffect(() => {
     void getBackendBaseUrl().then(setBackendBaseUrl);
   }, []);
+
+  const storyConfigQuery = useQuery({
+    queryKey: ["story-config"],
+    queryFn: fetchStoryConfig,
+  });
+
+  useEffect(() => {
+    if (storyConfigQuery.data && !translateTouched) {
+      setTranslateToEn(storyConfigQuery.data.auto_translate_en);
+    }
+  }, [storyConfigQuery.data, translateTouched]);
 
   const presetsQuery = useQuery({
     queryKey: ["studio-presets"],
@@ -180,6 +194,7 @@ export function AutoPipelineRunner({
         preset_ids: pipelineMode === "caption_only_wait_video" ? [] : selectedPresetIds,
         pipeline_mode: pipelineMode,
         pause_before_scrape: pauseBeforeScrape,
+        translate_to_en: translateToEn,
       }),
     onSuccess: (created) => {
       setActiveJobId(created.id);
@@ -213,7 +228,10 @@ export function AutoPipelineRunner({
     }
     setResumingItemId(item.id);
     try {
-      await resumeAutoPipelineItem(item.id, { story_url: url });
+      await resumeAutoPipelineItem(item.id, {
+        story_url: url,
+        translate_to_en: translateToEn,
+      });
       setBanner({
         tone: "ok",
         text: `Đã gửi Link Truyện cho Reels #${item.index_number} — đang cào & render tiếp...`,
@@ -467,6 +485,26 @@ export function AutoPipelineRunner({
               <strong>Tạm dừng duyệt link truyện trước khi cào</strong>{" "}
               <span className="text-zinc-500">
                 (nếu bỏ tick: tự chạy liền mạch các dòng có link, chỉ dừng dòng thiếu link hoặc cào lỗi)
+              </span>
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={translateToEn}
+              onChange={(e) => {
+                setTranslateTouched(true);
+                setTranslateToEn(e.target.checked);
+              }}
+              className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-900 text-indigo-500"
+            />
+            <span>
+              <strong>Tự dịch truyện sang Tiếng Anh</strong>{" "}
+              <span className="text-zinc-500">
+                ({translateToEn
+                  ? "Đang bật · chỉ dịch khi truyện khác tiếng Anh"
+                  : "Đang tắt · giữ nguyên ngôn ngữ gốc của truyện"})
               </span>
             </span>
           </label>

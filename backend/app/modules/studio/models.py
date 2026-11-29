@@ -166,6 +166,7 @@ class StudioAutoJob(Base):
     status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False, index=True)
     preset_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     pause_before_scrape: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    translate_to_en: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     waiting_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

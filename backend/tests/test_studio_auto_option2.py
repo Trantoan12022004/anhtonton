@@ -314,7 +314,7 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
         assert final_job["waiting_items"] == 0
         assert final_job["failed_items"] == 1
 
-        # Verify Type 2 (caption_only_wait_video): downloads sample video, skips FFmpeg, creates ContentSource(waiting_video)
+        # Verify Type 2 (caption_only_wait_video) + translate_to_en=False persisted on job
         resp_t2 = client.post(
             "/api/v1/studio/jobs/auto-pipeline?inline=true",
             json={
@@ -322,11 +322,13 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
                 "preset_ids": [],
                 "pipeline_mode": "caption_only_wait_video",
                 "pause_before_scrape": False,
+                "translate_to_en": False,
             },
         )
         assert resp_t2.status_code == 202, resp_t2.text
         job_t2 = resp_t2.json()
         assert job_t2["status"] == "completed"
+        assert job_t2["translate_to_en"] is False
         assert job_t2["completed_items"] == 1
         assert job_t2["items"][0]["rendered_outputs"] == []
 
