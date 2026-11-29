@@ -357,11 +357,20 @@ async def scrape_full_story(
             chapters.append(parsed_ch)
             chapter_num += 1
 
-            # Decide next URL: prefer discovered TOC queue, else follow Next link
+            # Decide next URL: prefer discovered TOC queue, else follow verified same-story Next link
             idx_in_queue += 1
             if idx_in_queue < len(queue_urls):
                 next_url = queue_urls[idx_in_queue]
-            elif parsed_ch.next_url and not parsed_ch.next_disabled and parsed_ch.next_url not in visited_urls:
+            elif (
+                parsed_ch.next_url
+                and not parsed_ch.next_disabled
+                and parsed_ch.next_url not in visited_urls
+                and not (
+                    meta.parser_name in ("treeiq", "ahcms")
+                    and len(queue_urls) >= 2
+                    and not parsed_ch.next_url.startswith(meta.base_url.rstrip("/") + "/")
+                )
+            ):
                 next_url = parsed_ch.next_url
             else:
                 next_url = None

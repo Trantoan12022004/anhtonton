@@ -589,3 +589,67 @@ def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) ->
             assert agy.translate_calls == 0
     finally:
         app.dependency_overrides.clear()
+
+
+def test_treeiq_part2_slug_breadcrumb_and_related_next_morning_card_regressions(tmp_path: Path) -> None:
+    """Regression test for two real TreeIQ bugs:
+    1) Related story card whose title contains 'the next morning' must NOT trigger scraping an extra chapter from another story.
+    2) Story whose slug/breadcrumb starts with 'part-2-...' must NOT map the story root URL to chapter 2 (causing duplicate hash stop after chapter 1).
+    """
+    base = "https://inquest.treeiq.biz/blog/part-2-the-maid-was-hiding-bruises"
+    unrelated_story = "https://inquest.treeiq.biz/blog/i-told-my-wife-the-next-morning-she-was-gone"
+
+    toc_html = f"""
+      <nav aria-label="Breadcrumb">
+        <a href="/">Home</a>
+        <a href="{base}">PART 2: The Maid Was Hiding Bruises</a>
+      </nav>
+      <div class="chapters-nav">
+        <a href="{base}/chapter-1">1 Chapter 1</a>
+        <a href="{base}/chapter-2">2 Chapter 2</a>
+        <a href="{base}/chapter-3">3 Chapter 3</a>
+      </div>
+      <div class="recommendations">
+        <a href="{unrelated_story}">I Told My Wife Falling in Love Was a Mistake — The Next Morning She Was Gone</a>
+      </div>
+    """
+
+    pages = {
+        f"{base}": f"<html><body><h1>Chapter 1</h1><article><p>Unique opening line for chapter one.</p><p>Second paragraph of chapter one.</p></article>{toc_html}</body></html>",
+        f"{base}/chapter-1": f"<html><body><h1>Chapter 1</h1><article><p>Unique opening line for chapter one.</p><p>Second paragraph of chapter one.</p></article>{toc_html}</body></html>",
+        f"{base}/chapter-2": f"<html><body><h1>Chapter 2</h1><article><p>Completely distinct text for chapter two.</p><p>Second paragraph of chapter two.</p></article>{toc_html}</body></html>",
+        f"{base}/chapter-3": f"<html><body><h1>Chapter 3</h1><article><p>Grand finale text for chapter three.</p><p>Second paragraph of chapter three.</p></article>{toc_html}</body></html>",
+        unrelated_story: "<html><body><h1>Unrelated Story</h1><article><p>This must never be scraped as chapter 4!</p><p>Another story entirely.</p></article></body></html>",
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": f"{base}/chapter-1", "delay_seconds": 0.0},
+            )
+            assert res.status_code == 202
+            data = res.json()
+            assert data["status"] == "ready"
+            assert data["total_chapters"] == 3
+            assert [c["source_url"] for c in data["chapters"]] == [
+                f"{base}/chapter-1",
+                f"{base}/chapter-2",
+                f"{base}/chapter-3",
+            ]
+    finally:
+        app.dependency_overrides.clear()
