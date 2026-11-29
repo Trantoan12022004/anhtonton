@@ -13,6 +13,7 @@ import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
+import { AutoPostModule, TopViewRepostModal } from "../features/autopost";
 
 type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
 
@@ -58,7 +59,7 @@ const NAV_ITEMS: NavItem[] = [
     label: "Auto Post",
     branch: "feat/auto-post",
     icon: <CalendarClock className="h-4 w-4" />,
-    ready: false,
+    ready: true,
   },
   {
     id: "media",
@@ -71,7 +72,13 @@ const NAV_ITEMS: NavItem[] = [
 
 export function App() {
   const [activeNav, setActiveNav] = useState<NavItemId>("system");
-  const currentItem = NAV_ITEMS.find((item) => item.id === activeNav)!;
+  const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
+  const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
+  const [globalRepostModal, setGlobalRepostModal] = useState<{
+    pageId: number;
+    pageName: string;
+    initialReelId?: number | null;
+  } | null>(null);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
@@ -93,7 +100,13 @@ export function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveNav(item.id)}
+                onClick={() => {
+                  if (item.id === "autopost") {
+                    setAutopostInitialTab("compose");
+                    setAutopostHighlightId(null);
+                  }
+                  setActiveNav(item.id);
+                }}
                 className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm transition ${
                   selected
                     ? "bg-indigo-600/15 font-medium text-indigo-300"
@@ -128,29 +141,42 @@ export function App() {
         ) : activeNav === "facebook" ? (
           <FacebookPagesModule />
         ) : activeNav === "analytics" ? (
-          <FanpageAnalyticsModule onNavigateToTokens={() => setActiveNav("facebook")} />
+          <FanpageAnalyticsModule
+            onNavigateToTokens={() => setActiveNav("facebook")}
+            onOpenTopViewRepost={(pageId, pageName) =>
+              setGlobalRepostModal({ pageId, pageName, initialReelId: null })
+            }
+            onRepostReel={(pageId, pageName, reelId) =>
+              setGlobalRepostModal({ pageId, pageName, initialReelId: reelId })
+            }
+          />
         ) : activeNav === "content" ? (
           <ContentWarehouseModule />
-        ) : activeNav === "media" ? (
-          <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
+        ) : activeNav === "autopost" ? (
+          <AutoPostModule
+            key={`${autopostInitialTab}-${autopostHighlightId ?? "none"}`}
+            initialTab={autopostInitialTab}
+            initialHighlightCampaignId={autopostHighlightId}
+          />
         ) : (
-          <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center">
-            <div className="rounded-xl bg-zinc-900 p-3 text-indigo-400">
-              {currentItem.icon}
-            </div>
-            <h2 className="mt-4 text-lg font-semibold text-white">
-              Module {currentItem.label}
-            </h2>
-            <p className="mt-1 max-w-md text-sm text-zinc-400">
-              Tính năng này sẽ được triển khai ở nhánh{" "}
-              <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-indigo-300">
-                {currentItem.branch}
-              </code>{" "}
-              theo quy trình feature-branch trong AGENTS.md.
-            </p>
-          </div>
+          <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
         )}
       </main>
+
+      {globalRepostModal && (
+        <TopViewRepostModal
+          pageId={globalRepostModal.pageId}
+          pageName={globalRepostModal.pageName}
+          initialReelId={globalRepostModal.initialReelId}
+          onClose={() => setGlobalRepostModal(null)}
+          onPublished={(campaignId) => {
+            setGlobalRepostModal(null);
+            setAutopostHighlightId(campaignId);
+            setAutopostInitialTab("campaigns");
+            setActiveNav("autopost");
+          }}
+        />
+      )}
     </div>
   );
 }

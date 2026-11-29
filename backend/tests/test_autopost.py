@@ -1,0 +1,543 @@
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core.database import Base, get_db
+from app.main import app
+from app.modules.analytics.models import FbPageState, FbReel
+from app.modules.autopost.publisher import PublishedReelResult, get_reels_publisher
+from app.modules.content.models import ContentItem
+from app.modules.facebook.graph_client import (
+    MetaGraphError,
+    MetaManagedPage,
+    MetaSystemUser,
+    get_graph_client,
+)
+from app.modules.facebook.models import FbToken
+from app.modules.media.downloader import DownloadResult, get_video_downloader
+
+
+class FakeGraphForAutoPost:
+    def __init__(self) -> None:
+        self.pages = [
+            MetaManagedPage(
+                fb_page_id="2001",
+                name="Page Ngôn Tình A",
+                access_token="ptok_2001",
+                category="Entertainment",
+                followers_count=20000,
+                fan_count=19000,
+                tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+            ),
+            MetaManagedPage(
+                fb_page_id="2002",
+                name="Page Review Truyện B",
+                access_token="ptok_2002",
+                category="Media",
+                followers_count=12000,
+                fan_count=11500,
+                tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+            ),
+        ]
+
+    async def fetch_system_user(self, token: str) -> MetaSystemUser:
+        return MetaSystemUser(id=f"su_{token[-4:]}", name=f"SU {token[-4:]}")
+
+    async def fetch_permissions(self, token: str) -> list[str]:
+        return ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "read_insights"]
+
+    async def fetch_managed_pages(self, token: str) -> list[MetaManagedPage]:
+        return [
+            MetaManagedPage(
+                fb_page_id=p.fb_page_id,
+                name=p.name,
+                access_token=f"{token}_{p.fb_page_id}",
+                category=p.category,
+                followers_count=p.followers_count,
+                fan_count=p.fan_count,
+                tasks=p.tasks,
+            )
+            for p in self.pages
+        ]
+
+
+class FakeReelsPublisher:
+    def __init__(self) -> None:
+        self.counter = 0
+        self.published_calls: list[dict] = []
+        self.comment_calls: list[dict] = []
+        self.next_publish_error: MetaGraphError | None = None
+        self.fail_comment_once: bool = False
+
+    async def publish_reel(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        video_path: Path,
+        description: str,
+    ) -> PublishedReelResult:
+        if self.next_publish_error is not None:
+            err = self.next_publish_error
+            self.next_publish_error = None
+            raise err
+        self.counter += 1
+        reel_id = f"fb_reel_{fb_page_id}_{self.counter}"
+        self.published_calls.append(
+            {
+                "fb_page_id": fb_page_id,
+                "video_path": str(video_path),
+                "description": description,
+                "reel_id": reel_id,
+            }
+        )
+        return PublishedReelResult(
+            fb_reel_id=reel_id,
+            permalink_url=f"https://www.facebook.com/reel/{reel_id}",
+        )
+
+    async def post_first_comment(
+        self,
+        page_access_token: str,
+        fb_video_id: str,
+        message: str,
+    ) -> str:
+        if self.fail_comment_once:
+            self.fail_comment_once = False
+            raise MetaGraphError("Video still processing", code=100, status_code=400)
+        cid = f"cmt_{fb_video_id}_{len(self.comment_calls) + 1}"
+        self.comment_calls.append({"fb_video_id": fb_video_id, "message": message, "cid": cid})
+        return cid
+
+    async def aclose(self) -> None:
+        return None
+
+
+class FakeVideoDownloader:
+    def __init__(self, tmp_dir: Path) -> None:
+        self.tmp_dir = tmp_dir
+
+    async def download_highest_quality(
+        self,
+        url: str,
+        output_dir: Path,
+        stem_name: str,
+    ) -> DownloadResult:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out_file = output_dir / f"{stem_name}.mp4"
+        out_file.write_bytes(b"\x00\x00\x00\x18ftypmp42fakevideo")
+        return DownloadResult(
+            saved_path=out_file,
+            title="Top Viral Reel",
+            caption="Caption tải về từ Reel cũ\nhttps://cms.example.com/truyen-cu/ch-1",
+            source_id="legacy_viral_999",
+        )
+
+
+def _build_client(tmp_path: Path):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    fake_graph = FakeGraphForAutoPost()
+    fake_pub = FakeReelsPublisher()
+    fake_dl = FakeVideoDownloader(tmp_path)
+
+    def override_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_graph_client] = lambda: fake_graph
+    app.dependency_overrides[get_reels_publisher] = lambda: fake_pub
+    app.dependency_overrides[get_video_downloader] = lambda: fake_dl
+
+    client = TestClient(app)
+    return client, TestingSession, fake_pub
+
+
+def _seed_token_pages_and_content(client: TestClient, tmp_path: Path):
+    # 1. Create Token Group & Token (auto syncs 2 pages)
+    g_resp = client.post("/api/v1/facebook/groups", json={"name": "Ca Sáng", "color": "#10b981"})
+    assert g_resp.status_code == 201
+    tg_id = g_resp.json()["id"]
+
+    t_resp = client.post(
+        "/api/v1/facebook/tokens",
+        json={
+            "name": "SU Ca Sáng 01",
+            "group_id": tg_id,
+            "access_token": "EAAB_AUTOPOST_TEST_TOKEN_0001",
+        },
+    )
+    assert t_resp.status_code == 201
+    token_id = t_resp.json()["token"]["id"]
+
+    # 2. Fetch targets to get page IDs
+    targets = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+    pages = sorted(targets["pages"], key=lambda p: p["fb_page_id"])
+    assert len(pages) == 2
+    p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+
+    # 3. Create 2 local video files & 2 unassigned ContentItems
+    v1 = tmp_path / "video_1.mp4"
+    v2 = tmp_path / "video_2.mp4"
+    v1.write_bytes(b"\x00\x00\x00\x18ftypmp42video1")
+    v2.write_bytes(b"\x00\x00\x00\x18ftypmp42video2")
+
+    c1 = client.post(
+        "/api/v1/content",
+        json={
+            "title": "Truyện Ngôn Tình 1",
+            "video_path": str(v1),
+            "caption": "Đoạn hay nhất tập 1\nhttps://cms.example.com/truyen-1/chuong-1",
+            "first_chapter_url": "https://cms.example.com/truyen-1/chuong-1",
+            "status": "ready",
+        },
+    )
+    c2 = client.post(
+        "/api/v1/content",
+        json={
+            "title": "Truyện Review 2",
+            "video_path": str(v2),
+            "caption": "Review siêu cuốn\nhttps://cms.example.com/truyen-2/chuong-1",
+            "first_chapter_url": "https://cms.example.com/truyen-2/chuong-1",
+            "status": "ready",
+        },
+    )
+    assert c1.status_code == 201 and c2.status_code == 201
+    return tg_id, token_id, p1_id, p2_id, c1.json()["id"], c2.json()["id"]
+
+
+def test_autopost_full_flow_1_video_1_page_cooldown_comment_and_repost(tmp_path: Path):
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        # 1. Settings defaults & customization
+        s_get = client.get("/api/v1/autopost/settings")
+        assert s_get.status_code == 200
+        assert s_get.json()["default_cooldown_hours"] == 5.0
+        assert s_get.json()["default_top_views_limit"] == 3
+        assert s_get.json()["default_comment_prefix"] == "FULL STORY"
+
+        s_put = client.put(
+            "/api/v1/autopost/settings",
+            json={"default_comment_prefix": "ĐỌC TRỌN BỘ", "default_top_views_limit": 5},
+        )
+        assert s_put.status_code == 200
+        assert s_put.json()["default_comment_prefix"] == "ĐỌC TRỌN BỘ"
+        assert s_put.json()["default_top_views_limit"] == 5
+
+        tg_id, _tok_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(client, tmp_path)
+
+        # 2. Preview Smart 1-to-1 pairing
+        prev = client.post(
+            "/api/v1/autopost/campaigns/preview",
+            json={
+                "token_group_id": tg_id,
+                "page_ids": [p1_id, p2_id],
+                "content_item_ids": [c1_id, c2_id],
+                "comment_enabled": True,
+                "comment_prefix": "ĐỌC TRỌN BỘ",
+            },
+        )
+        assert prev.status_code == 200
+        prev_data = prev.json()
+        assert prev_data["ready_count"] == 2
+        assert prev_data["blocked_count"] == 0
+        assert prev_data["rows"][0]["comment_preview"] == (
+            "ĐỌC TRỌN BỘ: https://cms.example.com/truyen-1/chuong-1"
+        )
+
+        # 3. Create & Execute Normal Campaign (inline=true)
+        camp_resp = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c1_id},
+                    {"page_id": p2_id, "content_item_id": c2_id},
+                ],
+                "comment_enabled": True,
+                "comment_prefix": "ĐỌC TRỌN BỘ",
+                "cooldown_hours": 5.0,
+            },
+        )
+        assert camp_resp.status_code == 201
+        camp = camp_resp.json()
+        assert camp["status"] == "completed"
+        assert camp["succeeded_items"] == 2
+        assert len(fake_pub.published_calls) == 2
+        assert len(fake_pub.comment_calls) == 2
+        assert fake_pub.comment_calls[0]["message"] == (
+            "ĐỌC TRỌN BỘ: https://cms.example.com/truyen-1/chuong-1"
+        )
+
+        # Verify 1-Video-1-Page ownership locked & both pages now in 5h cooldown
+        with TestingSession() as db:
+            ci1 = db.get(ContentItem, c1_id)
+            ci2 = db.get(ContentItem, c2_id)
+            assert ci1 is not None and ci1.owner_page_id == p1_id and ci1.posted_count == 1
+            assert ci2 is not None and ci2.owner_page_id == p2_id and ci2.posted_count == 1
+
+        targets_after = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+        for p in targets_after["pages"]:
+            assert p["effective_status"] == "locked_post_cooldown"
+            assert p["eligible_for_post"] is False
+
+        # 4. Strict 1 Video = 1 Page enforcement: cannot post c1 (owned by p1) onto p2!
+        cross_camp = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p2_id, "content_item_id": c1_id}],
+            },
+        )
+        assert cross_camp.status_code == 400
+        assert "1 Video = 1 Page" in cross_camp.json()["detail"]
+
+        cross_repost = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={"page_id": p2_id, "token_group_id": tg_id, "content_item_id": c1_id},
+        )
+        assert cross_repost.status_code == 400
+        assert "1 Video = 1 Page" in cross_repost.json()["detail"]
+
+        # 5. Unlock Page 1 manually -> Single Repost c1 onto Page 1 succeeds!
+        unlock_resp = client.post(f"/api/v1/analytics/pages/{p1_id}/unlock")
+        assert unlock_resp.status_code == 200
+
+        repost_resp = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p1_id,
+                "token_group_id": tg_id,
+                "content_item_id": c1_id,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+            },
+        )
+        assert repost_resp.status_code == 201
+        repost_camp = repost_resp.json()
+        assert repost_camp["mode"] == "repost"
+        assert repost_camp["status"] == "completed"
+        assert repost_camp["items"][0]["is_repost"] is True
+        assert fake_pub.comment_calls[-1]["message"] == (
+            "FULL STORY: https://cms.example.com/truyen-1/chuong-1"
+        )
+
+        with TestingSession() as db:
+            ci1 = db.get(ContentItem, c1_id)
+            assert ci1 is not None and ci1.posted_count == 2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_top_views_per_page_and_legacy_import_repost(tmp_path: Path):
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        tg_id, _tok_id, p1_id, _p2_id, c1_id, _c2_id = _seed_token_pages_and_content(
+            client, tmp_path
+        )
+
+        # Publish c1 on p1 first so we have 1 app-published reel
+        res = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "cooldown_hours": 0,
+            },
+        )
+        assert res.status_code == 201
+        app_reel_fb_id = res.json()["items"][0]["fb_reel_id"]
+
+        # Seed 4 Reels in FbReel for Page 1 (1 matching app-published + 3 legacy reels)
+        now = datetime.now(timezone.utc)
+        with TestingSession() as db:
+            r_legacy_top = FbReel(
+                page_id=p1_id,
+                fb_reel_id="legacy_viral_999",
+                description="Reel cũ top 1 triệu view\nhttps://cms.example.com/truyen-cu/ch-1",
+                permalink_url="https://www.facebook.com/reel/legacy_viral_999",
+                views=1_500_000,
+                views_delta_24h=80_000,
+                likes=55000,
+                published_at=now - timedelta(days=5),
+            )
+            r_app = FbReel(
+                page_id=p1_id,
+                fb_reel_id=app_reel_fb_id,
+                description="Reel đăng từ app",
+                permalink_url=f"https://www.facebook.com/reel/{app_reel_fb_id}",
+                views=420_000,
+                views_delta_24h=12_000,
+                likes=9000,
+                published_at=now - timedelta(days=1),
+            )
+            r_third = FbReel(
+                page_id=p1_id,
+                fb_reel_id="legacy_mid_333",
+                description="Reel top 3",
+                permalink_url="https://www.facebook.com/reel/legacy_mid_333",
+                views=120_000,
+                published_at=now - timedelta(days=10),
+            )
+            r_fourth = FbReel(
+                page_id=p1_id,
+                fb_reel_id="legacy_low_444",
+                description="Reel top 4",
+                permalink_url="https://www.facebook.com/reel/legacy_low_444",
+                views=15_000,
+                published_at=now - timedelta(days=15),
+            )
+            db.add_all([r_legacy_top, r_app, r_third, r_fourth])
+            db.commit()
+            legacy_top_id = r_legacy_top.id
+
+        # Default limit = 3 -> returns top 3 sorted by views DESC
+        top3 = client.get(f"/api/v1/autopost/pages/{p1_id}/top-views").json()
+        assert top3["limit"] == 3
+        assert len(top3["items"]) == 3
+        assert top3["items"][0]["fb_reel_id"] == "legacy_viral_999"
+        assert top3["items"][0]["has_local_content"] is False
+        assert top3["items"][1]["fb_reel_id"] == app_reel_fb_id
+        assert top3["items"][1]["has_local_content"] is True
+        assert top3["items"][1]["content_item_id"] == c1_id
+
+        # Explicit limit = 5 -> returns all 4
+        top5 = client.get(f"/api/v1/autopost/pages/{p1_id}/top-views?limit=5").json()
+        assert len(top5["items"]) == 4
+
+        # Import legacy top reel to local ContentItem (binds owner_page_id = p1_id)
+        imp = client.post(
+            f"/api/v1/autopost/top-views/{legacy_top_id}/import-local",
+            json={},
+        )
+        assert imp.status_code == 200
+        imp_data = imp.json()
+        assert imp_data["content_item_id"] > 0
+        assert imp_data["first_chapter_url"] == "https://cms.example.com/truyen-cu/ch-1"
+
+        # Now top-views shows has_local_content=True for legacy_viral_999
+        top3_after = client.get(f"/api/v1/autopost/pages/{p1_id}/top-views").json()
+        assert top3_after["items"][0]["has_local_content"] is True
+
+        # Repost legacy top reel onto Page 1 using reel_id!
+        repost_top = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p1_id,
+                "token_group_id": tg_id,
+                "reel_id": legacy_top_id,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+            },
+        )
+        assert repost_top.status_code == 201
+        assert repost_top.json()["mode"] == "top_views"
+        assert repost_top.json()["status"] == "completed"
+        assert fake_pub.comment_calls[-1]["message"] == (
+            "FULL STORY: https://cms.example.com/truyen-cu/ch-1"
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_error_classification_locks_token_or_page_and_retry_comment(tmp_path: Path):
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        tg_id, token_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(
+            client, tmp_path
+        )
+
+        # Case A: Token Error (Meta #190) -> auto-locks FbToken with lock_source='autopost'
+        fake_pub.next_publish_error = MetaGraphError(
+            "Error validating access token: Session has expired",
+            code=190,
+            error_type="OAuthException",
+            status_code=400,
+        )
+        r_tok = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+            },
+        )
+        assert r_tok.status_code == 201
+        assert r_tok.json()["status"] == "failed"
+        assert r_tok.json()["items"][0]["error_type"] == "token_error"
+
+        with TestingSession() as db:
+            tok = db.get(FbToken, token_id)
+            assert tok is not None
+            assert tok.is_locked is True
+            assert tok.lock_source == "autopost"
+            # Unlock token for Case B
+            tok.is_locked = False
+            tok.status = "active"
+            tok.lock_source = None
+            tok.lock_reason = None
+            db.commit()
+
+        # Case B: Page Error (Meta #368) -> auto-locks Page with lock_type='post_error'
+        fake_pub.next_publish_error = MetaGraphError(
+            "The action attempted has been deemed abusive or is otherwise disallowed (temporarily blocked)",
+            code=368,
+            error_type="OAuthException",
+            status_code=400,
+        )
+        r_page = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p2_id, "content_item_id": c2_id}],
+            },
+        )
+        assert r_page.status_code == 201
+        assert r_page.json()["status"] == "failed"
+        assert r_page.json()["items"][0]["error_type"] == "page_error"
+
+        with TestingSession() as db:
+            st2 = db.execute(
+                select(FbPageState).where(FbPageState.page_id == p2_id)
+            ).scalar_one_or_none()
+            assert st2 is not None
+            assert st2.lock_type == "post_error"
+
+        # Case C: Comment fails once on p1 -> Reel still published, retry-comment succeeds!
+        fake_pub.fail_comment_once = True
+        r_cmt = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "cooldown_hours": 0,
+            },
+        )
+        assert r_cmt.status_code == 201
+        item = r_cmt.json()["items"][0]
+        assert item["status"] == "published"
+        assert item["comment_id"] is None
+        assert item["comment_error"] is not None
+
+        retry_cmt = client.post(f"/api/v1/autopost/items/{item['id']}/retry-comment")
+        assert retry_cmt.status_code == 200
+        assert retry_cmt.json()["comment_id"] is not None
+        assert retry_cmt.json()["comment_error"] is None
+    finally:
+        app.dependency_overrides.clear()

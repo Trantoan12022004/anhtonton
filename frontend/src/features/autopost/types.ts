@@ -1,0 +1,248 @@
+export type AutoPostMode = "normal" | "repost" | "top_views";
+export type CampaignStatus =
+  | "scheduled"
+  | "running"
+  | "completed"
+  | "partial"
+  | "failed"
+  | "cancelled";
+export type AutoPostItemStatus = "pending" | "uploading" | "published" | "failed" | "skipped";
+export type AutoPostErrorType = "none" | "token_error" | "page_error" | "transient";
+
+export interface AutoPostSettings {
+  default_cooldown_hours: number;
+  default_top_views_limit: number;
+  default_comment_enabled: boolean;
+  default_comment_prefix: string;
+  delay_min_seconds: number;
+  delay_max_seconds: number;
+  updated_at: string;
+}
+
+export interface AutoPostSettingsUpdatePayload {
+  default_cooldown_hours?: number;
+  default_top_views_limit?: number;
+  default_comment_enabled?: boolean;
+  default_comment_prefix?: string;
+  delay_min_seconds?: number;
+  delay_max_seconds?: number;
+}
+
+export interface AutoPostTokenGroup {
+  id: number;
+  name: string;
+  color: string;
+  token_count: number;
+  active_token_count: number;
+  locked_token_count: number;
+  unique_page_count: number;
+}
+
+export interface AutoPostPageGroup {
+  id: number;
+  name: string;
+  color: string;
+  page_count: number;
+}
+
+export interface AutoPostTargetPage {
+  id: number;
+  fb_page_id: string;
+  name: string;
+  avatar_url: string | null;
+  page_group_id: number | null;
+  page_group_name: string | null;
+  page_group_color: string | null;
+  effective_status: string;
+  effective_label: string;
+  can_manual_unlock: boolean;
+  remaining_minutes: number | null;
+  lock_reason: string | null;
+  token_id_for_group: number | null;
+  token_name_for_group: string | null;
+  token_locked_for_group: boolean;
+  eligible_for_post: boolean;
+  ineligible_reason: string | null;
+  reels_count: number;
+  total_reel_views: number;
+  owned_content_count: number;
+}
+
+export interface AutoPostTargetsResponse {
+  token_groups: AutoPostTokenGroup[];
+  page_groups: AutoPostPageGroup[];
+  selected_token_group_id: number | null;
+  pages: AutoPostTargetPage[];
+}
+
+export interface PageTopViewItem {
+  reel_id: number;
+  fb_reel_id: string;
+  page_id: number;
+  page_name: string;
+  description: string | null;
+  permalink_url: string | null;
+  thumbnail_url: string | null;
+  views: number;
+  views_delta_24h: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  published_at: string | null;
+  is_viral: boolean;
+  has_local_content: boolean;
+  content_item_id: number | null;
+  video_path: string | null;
+  video_exists: boolean;
+  caption: string;
+  first_chapter_url: string;
+  posted_count: number;
+  last_posted_at: string | null;
+}
+
+export interface PageTopViewsResponse {
+  page_id: number;
+  page_name: string;
+  fb_page_id: string;
+  effective_status: string;
+  effective_label: string;
+  remaining_minutes: number | null;
+  limit: number;
+  period: "7d" | "30d" | "all";
+  items: PageTopViewItem[];
+}
+
+export interface ImportTopViewLocalPayload {
+  manual_video_path?: string | null;
+  caption?: string | null;
+  first_chapter_url?: string | null;
+}
+
+export interface ImportTopViewLocalResponse {
+  reel_id: number;
+  content_item_id: number;
+  video_path: string;
+  caption: string;
+  first_chapter_url: string;
+  message: string;
+}
+
+export interface AutoPostPairInput {
+  page_id: number;
+  content_item_id: number;
+  caption_override?: string | null;
+  first_chapter_url_override?: string | null;
+}
+
+export interface AutoPostPreviewPayload {
+  token_group_id: number;
+  page_ids?: number[];
+  page_group_ids?: number[];
+  content_item_ids?: number[];
+  explicit_pairs?: AutoPostPairInput[];
+  comment_enabled?: boolean;
+  comment_prefix?: string;
+}
+
+export interface AutoPostPreviewRow {
+  page_id: number;
+  page_name: string;
+  page_group_name: string | null;
+  token_id: number | null;
+  token_name: string | null;
+  content_item_id: number | null;
+  content_title: string | null;
+  source_id: number | null;
+  video_filename: string | null;
+  caption_preview: string;
+  comment_preview: string | null;
+  ready: boolean;
+  warning: string | null;
+}
+
+export interface AutoPostPreviewResponse {
+  token_group_id: number;
+  token_group_name: string;
+  ready_count: number;
+  blocked_count: number;
+  unmatched_pages_count: number;
+  rows: AutoPostPreviewRow[];
+}
+
+export interface AutoPostCampaignCreatePayload {
+  name?: string | null;
+  token_group_id: number;
+  pairs: AutoPostPairInput[];
+  cooldown_hours?: number | null;
+  comment_enabled?: boolean;
+  comment_prefix?: string;
+  delay_min_seconds?: number | null;
+  delay_max_seconds?: number | null;
+  scheduled_at?: string | null;
+}
+
+export interface AutoPostSingleRepostPayload {
+  page_id: number;
+  token_group_id: number;
+  content_item_id?: number | null;
+  reel_id?: number | null;
+  caption_override?: string | null;
+  first_chapter_url_override?: string | null;
+  comment_enabled?: boolean;
+  comment_prefix?: string;
+  cooldown_hours?: number | null;
+  scheduled_at?: string | null;
+}
+
+export interface AutoPostItem {
+  id: number;
+  campaign_id: number;
+  page_id: number;
+  page_name: string;
+  fb_page_id: string;
+  token_id: number | null;
+  token_name: string | null;
+  content_item_id: number | null;
+  content_title: string | null;
+  source_id: number | null;
+  reel_id: number | null;
+  video_path: string;
+  video_filename: string;
+  caption_used: string;
+  first_chapter_url: string;
+  comment_text: string | null;
+  is_repost: boolean;
+  status: AutoPostItemStatus;
+  fb_reel_id: string | null;
+  permalink_url: string | null;
+  comment_id: string | null;
+  comment_error: string | null;
+  error_type: AutoPostErrorType;
+  error_message: string | null;
+  published_at: string | null;
+  created_at: string;
+}
+
+export interface AutoPostCampaign {
+  id: number;
+  name: string;
+  mode: AutoPostMode;
+  token_group_id: number | null;
+  token_group_name: string | null;
+  cooldown_hours: number;
+  comment_enabled: boolean;
+  comment_prefix: string;
+  delay_min_seconds: number;
+  delay_max_seconds: number;
+  scheduled_at: string | null;
+  status: CampaignStatus;
+  total_items: number;
+  succeeded_items: number;
+  failed_items: number;
+  skipped_items: number;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items: AutoPostItem[];
+}

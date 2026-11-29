@@ -1,0 +1,257 @@
+from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, Field
+
+AutoPostMode = Literal["normal", "repost", "top_views"]
+CampaignStatus = Literal["scheduled", "running", "completed", "partial", "failed", "cancelled"]
+AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped"]
+AutoPostErrorType = Literal["none", "token_error", "page_error", "transient"]
+
+
+class AutoPostSettingsOut(BaseModel):
+    default_cooldown_hours: float = 5.0
+    default_top_views_limit: int = 3
+    default_comment_enabled: bool = True
+    default_comment_prefix: str = "FULL STORY"
+    delay_min_seconds: int = 20
+    delay_max_seconds: int = 45
+    updated_at: datetime
+
+
+class AutoPostSettingsUpdate(BaseModel):
+    default_cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
+    default_top_views_limit: int | None = Field(default=None, ge=1, le=50)
+    default_comment_enabled: bool | None = None
+    default_comment_prefix: str | None = Field(default=None, min_length=1, max_length=120)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+
+
+# --- Targets (Token Groups, Page Groups, Eligible Pages) ---
+
+
+class AutoPostTokenGroupOut(BaseModel):
+    id: int
+    name: str
+    color: str
+    token_count: int
+    active_token_count: int
+    locked_token_count: int
+    unique_page_count: int
+
+
+class AutoPostPageGroupOut(BaseModel):
+    id: int
+    name: str
+    color: str
+    page_count: int
+
+
+class AutoPostTargetPageOut(BaseModel):
+    id: int
+    fb_page_id: str
+    name: str
+    avatar_url: str | None = None
+    page_group_id: int | None = None
+    page_group_name: str | None = None
+    page_group_color: str | None = None
+    effective_status: str
+    effective_label: str
+    can_manual_unlock: bool = False
+    remaining_minutes: int | None = None
+    lock_reason: str | None = None
+    token_id_for_group: int | None = None
+    token_name_for_group: str | None = None
+    token_locked_for_group: bool = False
+    eligible_for_post: bool = False
+    ineligible_reason: str | None = None
+    reels_count: int = 0
+    total_reel_views: int = 0
+    owned_content_count: int = 0
+
+
+class AutoPostTargetsResponse(BaseModel):
+    token_groups: list[AutoPostTokenGroupOut] = Field(default_factory=list)
+    page_groups: list[AutoPostPageGroupOut] = Field(default_factory=list)
+    selected_token_group_id: int | None = None
+    pages: list[AutoPostTargetPageOut] = Field(default_factory=list)
+
+
+# --- Per-Page Top Views (for the Page's "Đăng lại Top View" Popup) ---
+
+
+class PageTopViewItemOut(BaseModel):
+    reel_id: int
+    fb_reel_id: str
+    page_id: int
+    page_name: str
+    description: str | None = None
+    permalink_url: str | None = None
+    thumbnail_url: str | None = None
+    views: int = 0
+    views_delta_24h: int = 0
+    likes: int = 0
+    comments: int = 0
+    shares: int = 0
+    published_at: datetime | None = None
+    is_viral: bool = False
+
+    # Linked local ContentItem belonging to this Page
+    has_local_content: bool = False
+    content_item_id: int | None = None
+    video_path: str | None = None
+    video_exists: bool = False
+    caption: str = ""
+    first_chapter_url: str = ""
+    posted_count: int = 0
+    last_posted_at: datetime | None = None
+
+
+class PageTopViewsResponse(BaseModel):
+    page_id: int
+    page_name: str
+    fb_page_id: str
+    effective_status: str
+    effective_label: str
+    remaining_minutes: int | None = None
+    limit: int
+    period: str
+    items: list[PageTopViewItemOut] = Field(default_factory=list)
+
+
+class ImportTopViewLocalRequest(BaseModel):
+    manual_video_path: str | None = None
+    caption: str | None = None
+    first_chapter_url: str | None = None
+
+
+class ImportTopViewLocalResponse(BaseModel):
+    reel_id: int
+    content_item_id: int
+    video_path: str
+    caption: str
+    first_chapter_url: str
+    message: str
+
+
+# --- Campaign Preview, Create, Single Repost, and Status ---
+
+
+class AutoPostPairInput(BaseModel):
+    page_id: int
+    content_item_id: int
+    caption_override: str | None = None
+    first_chapter_url_override: str | None = None
+
+
+class AutoPostPreviewRequest(BaseModel):
+    token_group_id: int
+    page_ids: list[int] = Field(default_factory=list)
+    page_group_ids: list[int] = Field(default_factory=list)
+    content_item_ids: list[int] = Field(default_factory=list)
+    explicit_pairs: list[AutoPostPairInput] = Field(default_factory=list)
+    comment_enabled: bool = True
+    comment_prefix: str = Field(default="FULL STORY", max_length=120)
+
+
+class AutoPostPreviewRowOut(BaseModel):
+    page_id: int
+    page_name: str
+    page_group_name: str | None = None
+    token_id: int | None = None
+    token_name: str | None = None
+    content_item_id: int | None = None
+    content_title: str | None = None
+    source_id: int | None = None
+    video_filename: str | None = None
+    caption_preview: str = ""
+    comment_preview: str | None = None
+    ready: bool = True
+    warning: str | None = None
+
+
+class AutoPostPreviewResponse(BaseModel):
+    token_group_id: int
+    token_group_name: str
+    ready_count: int
+    blocked_count: int
+    unmatched_pages_count: int
+    rows: list[AutoPostPreviewRowOut] = Field(default_factory=list)
+
+
+class AutoPostCampaignCreateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    token_group_id: int
+    pairs: list[AutoPostPairInput] = Field(..., min_length=1)
+    cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
+    comment_enabled: bool = True
+    comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+    scheduled_at: datetime | None = None
+
+
+class AutoPostSingleRepostRequest(BaseModel):
+    page_id: int
+    token_group_id: int
+    content_item_id: int | None = None
+    reel_id: int | None = None
+    caption_override: str | None = None
+    first_chapter_url_override: str | None = None
+    comment_enabled: bool = True
+    comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
+    scheduled_at: datetime | None = None
+
+
+class AutoPostItemOut(BaseModel):
+    id: int
+    campaign_id: int
+    page_id: int
+    page_name: str
+    fb_page_id: str
+    token_id: int | None = None
+    token_name: str | None = None
+    content_item_id: int | None = None
+    content_title: str | None = None
+    source_id: int | None = None
+    reel_id: int | None = None
+    video_path: str
+    video_filename: str
+    caption_used: str
+    first_chapter_url: str
+    comment_text: str | None = None
+    is_repost: bool = False
+    status: AutoPostItemStatus
+    fb_reel_id: str | None = None
+    permalink_url: str | None = None
+    comment_id: str | None = None
+    comment_error: str | None = None
+    error_type: AutoPostErrorType
+    error_message: str | None = None
+    published_at: datetime | None = None
+    created_at: datetime
+
+
+class AutoPostCampaignOut(BaseModel):
+    id: int
+    name: str
+    mode: AutoPostMode
+    token_group_id: int | None = None
+    token_group_name: str | None = None
+    cooldown_hours: float
+    comment_enabled: bool
+    comment_prefix: str
+    delay_min_seconds: int
+    delay_max_seconds: int
+    scheduled_at: datetime | None = None
+    status: CampaignStatus
+    total_items: int
+    succeeded_items: int
+    failed_items: int
+    skipped_items: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[AutoPostItemOut] = Field(default_factory=list)
