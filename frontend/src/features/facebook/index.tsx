@@ -95,6 +95,9 @@ export function FacebookPagesModule() {
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens-count"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-page-groups"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
   };
 
   const groupMutation = useMutation({

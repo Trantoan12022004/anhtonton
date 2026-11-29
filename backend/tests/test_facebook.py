@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from fastapi.testclient import TestClient
@@ -12,6 +13,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.database import Base, get_db
 from app.main import app
+from app.modules.analytics.models import (
+    FbPageSnapshot,
+    FbPageState,
+    FbReel,
+    FbReelSnapshot,
+)
 from app.modules.facebook.graph_client import (
     MetaGraphError,
     MetaInsightsProbe,
@@ -19,7 +26,7 @@ from app.modules.facebook.graph_client import (
     MetaSystemUser,
     get_graph_client,
 )
-from app.modules.facebook.models import FbToken, FbTokenPage
+from app.modules.facebook.models import FbPage, FbToken, FbTokenPage
 
 
 class FakeMetaGraphClient:
@@ -368,5 +375,76 @@ def test_verify_auto_lock_unlock_and_batch_verify() -> None:
             assert batch_inc.json()["skipped_locked_count"] == 0
             assert batch_inc.json()["checked_count"] == 1
             assert batch_inc.json()["locked_count"] == 1
+    finally:
+        _clear_overrides()
+
+
+def test_unlinked_pages_purged_on_sync_delete_and_overview() -> None:
+    fake = FakeMetaGraphClient()
+    tok_1 = "EAA_PURGE_TOK_111111111111"
+    tok_2 = "EAA_PURGE_TOK_222222222222"
+
+    fake.users[tok_1] = MetaSystemUser(id="su_p1", name="Bot 1")
+    fake.users[tok_2] = MetaSystemUser(id="su_p2", name="Bot 2")
+
+    # Page 1 is shared by tok_1 and tok_2; Page 2 is only on tok_1; Page 3 is only on tok_2
+    fake.pages_by_token[tok_1] = _make_pages("p1", [1, 2])
+    fake.pages_by_token[tok_2] = _make_pages("p2", [1, 3])
+
+    client, SessionLocal = _make_test_client(fake)
+    try:
+        with client:
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Bot 1", "access_token": tok_1},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Bot 2", "access_token": tok_2},
+            ).json()["token"]
+
+            # Seed Analytics rows on pg_2 and pg_3, plus a pre-existing orphan page pg_99
+            now = datetime.now(timezone.utc)
+            with SessionLocal() as db:
+                for fb_pid in ("pg_2", "pg_3"):
+                    p = db.execute(select(FbPage).where(FbPage.fb_page_id == fb_pid)).scalar_one()
+                    db.add(FbPageState(page_id=p.id, reels_count=1, total_reel_views=50))
+                    db.add(FbPageSnapshot(page_id=p.id, captured_at=now, followers_count=100, reels_count=1, total_reel_views=50))
+                    reel = FbReel(page_id=p.id, fb_reel_id=f"reel_{fb_pid}", views=50)
+                    db.add(reel)
+                    db.flush()
+                    db.add(FbReelSnapshot(reel_id=reel.id, captured_at=now, views=50))
+                orphan = FbPage(fb_page_id="pg_99", name="Legacy Orphan 99")
+                db.add(orphan)
+                db.commit()
+
+            # 1. Opening overview immediately purges pre-existing 0-token orphan pg_99
+            ov0 = client.get("/api/v1/facebook/pages?expected_tokens=2").json()
+            assert {p["fb_page_id"] for p in ov0["pages"]} == {"pg_1", "pg_2", "pg_3"}
+
+            # 2. Remove pg_1 AND pg_2 from tok_1 on Meta, then re-sync tok_1
+            fake.pages_by_token[tok_1] = []
+            sync1 = client.post(f"/api/v1/facebook/tokens/{t1['id']}/sync")
+            assert sync1.status_code == 200
+            assert sync1.json()["removed_page_count"] == 2
+
+            # pg_1 must STAY (still linked to tok_2); pg_2 must be COMPLETELY PURGED with its analytics
+            ov1 = client.get("/api/v1/facebook/pages?expected_tokens=2").json()
+            assert {p["fb_page_id"] for p in ov1["pages"]} == {"pg_1", "pg_3"}
+            with SessionLocal() as db:
+                assert db.execute(select(FbPage).where(FbPage.fb_page_id == "pg_2")).scalar_one_or_none() is None
+                assert db.execute(select(FbReel).where(FbReel.fb_reel_id == "reel_pg_2")).scalar_one_or_none() is None
+
+            # 3. Deleting tok_2 removes remaining pg_1 and pg_3 + analytics from system completely
+            del2 = client.delete(f"/api/v1/facebook/tokens/{t2['id']}")
+            assert del2.status_code == 204
+            ov2 = client.get("/api/v1/facebook/pages?expected_tokens=2").json()
+            assert ov2["total_pages"] == 0
+            assert ov2["pages"] == []
+            with SessionLocal() as db:
+                assert db.execute(select(FbPage)).scalars().all() == []
+                assert db.execute(select(FbPageState)).scalars().all() == []
+                assert db.execute(select(FbReel)).scalars().all() == []
+                assert db.execute(select(FbReelSnapshot)).scalars().all() == []
     finally:
         _clear_overrides()
