@@ -196,6 +196,8 @@ export interface StoryScrapeAndPublishResult {
   series_id: number | null;
   series_name: string | null;
   series_slug: string | null;
+  detected_language?: string | null;
+  was_translated?: boolean;
   verified: boolean;
   progress_message: string | null;
   error_message: string | null;

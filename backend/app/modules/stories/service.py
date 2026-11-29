@@ -887,6 +887,8 @@ def _serialize_story_compact_result(story: ScrapedStory) -> StoryScrapeAndPublis
         series_id=story.cms_series_id,
         series_name=story.cms_series_name,
         series_slug=story.cms_series_slug,
+        detected_language=story.detected_language,
+        was_translated=bool(story.was_translated),
         verified=verified,
         progress_message=story.progress_message,
         error_message=story.error_message,

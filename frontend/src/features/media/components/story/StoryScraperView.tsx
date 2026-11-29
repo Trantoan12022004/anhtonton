@@ -38,6 +38,8 @@ import type { CmsMetadata } from "./types";
 export function StoryScraperView() {
   const queryClient = useQueryClient();
   const [urlInput, setUrlInput] = useState("");
+  const [translateToEn, setTranslateToEn] = useState<boolean>(true);
+  const [translateTouched, setTranslateTouched] = useState(false);
   const [forceRelearn, setForceRelearn] = useState(false);
   const [selectedStoryId, setSelectedStoryId] = useState<number | null>(null);
   const [activeChapterIdx, setActiveChapterIdx] = useState(0);
@@ -101,8 +103,11 @@ export function StoryScraperView() {
       if (configQuery.data.default_tag_ids.length > 0 && selectedTagIds.length === 0) {
         setSelectedTagIds(configQuery.data.default_tag_ids);
       }
+      if (!translateTouched) {
+        setTranslateToEn(configQuery.data.auto_translate_en);
+      }
     }
-  }, [configQuery.data]);
+  }, [configQuery.data, translateTouched]);
 
   const invalidateStories = () => {
     void queryClient.invalidateQueries({ queryKey: ["stories-list"] });
@@ -206,6 +211,7 @@ export function StoryScraperView() {
     if (!urlInput.trim()) return;
     scrapeMutation.mutate({
       url: urlInput.trim(),
+      translate_to_en: translateToEn,
       force_relearn: forceRelearn,
     });
   };
@@ -318,12 +324,22 @@ export function StoryScraperView() {
             <span>
               Ảnh: <strong className="text-zinc-200">{cfg?.auto_download_images ? "Tự tải" : "Tắt"}</strong>
             </span>
-            <span>
-              Dịch EN:{" "}
-              <strong className="text-zinc-200">
-                {cfg?.auto_translate_en ? "Thông minh (chỉ dịch khi khác EN)" : "Tắt"}
-              </strong>
-            </span>
+            <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-zinc-200 hover:border-indigo-500/60">
+              <input
+                type="checkbox"
+                checked={translateToEn}
+                onChange={(e) => {
+                  setTranslateTouched(true);
+                  setTranslateToEn(e.target.checked);
+                }}
+              />
+              <span>
+                Tự dịch sang Tiếng Anh{" "}
+                <span className="text-zinc-400">
+                  ({translateToEn ? "Bật · chỉ dịch khi khác EN" : "Đang tắt · giữ ngôn ngữ gốc"})
+                </span>
+              </span>
+            </label>
             <span>
               AI (agy): <strong className="text-indigo-300">{cfg?.ai_enabled ? "Bật" : "Tắt"}</strong>
             </span>
