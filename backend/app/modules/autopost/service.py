@@ -4,6 +4,7 @@ from pathlib import Path
 import random
 import re
 from typing import Any
+import unicodedata
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
@@ -33,6 +34,9 @@ from app.modules.autopost.schemas import (
     AutoPostTargetPageOut,
     AutoPostTargetsResponse,
     AutoPostTokenGroupOut,
+    BulkTopViewPreviewResponse,
+    BulkTopViewPreviewRowOut,
+    BulkTopViewRepostRequest,
     ImportTopViewLocalRequest,
     ImportTopViewLocalResponse,
     PageTopViewItemOut,
@@ -173,8 +177,45 @@ def _load_pages_with_links(db: Session, page_ids: list[int] | None = None) -> li
 # --- Targets Overview ---
 
 
+def _normalize_shift_text(value: str) -> str:
+    stripped = unicodedata.normalize("NFD", value)
+    without_marks = "".join(ch for ch in stripped if unicodedata.category(ch) != "Mn")
+    return without_marks.replace("đ", "d").replace("Đ", "d").lower().strip()
+
+
+def pick_default_token_group_id(
+    tg_outs: list[AutoPostTokenGroupOut],
+    reference_hour: int | None = None,
+) -> int | None:
+    if not tg_outs:
+        return None
+    hour = datetime.now().hour if reference_hour is None else reference_hour
+    if 5 <= hour < 12:
+        keyword_groups = [("sang", "morning", "am")]
+    elif 12 <= hour < 18:
+        keyword_groups = [("chieu", "trua", "afternoon", "pm")]
+    elif 18 <= hour < 22:
+        keyword_groups = [("toi", "evening"), ("dem", "night", "khuya")]
+    else:
+        keyword_groups = [("dem", "night", "khuya"), ("toi", "evening")]
+
+    for keywords in keyword_groups:
+        matches = [
+            tg for tg in tg_outs if any(kw in _normalize_shift_text(tg.name) for kw in keywords)
+        ]
+        if matches:
+            active_match = next((tg for tg in matches if tg.active_token_count > 0), None)
+            return (active_match or matches[0]).id
+
+    active_any = next((tg for tg in tg_outs if tg.active_token_count > 0), None)
+    return (active_any or tg_outs[0]).id
+
+
 def get_autopost_targets(
-    db: Session, *, token_group_id: int | None = None
+    db: Session,
+    *,
+    token_group_id: int | None = None,
+    reference_hour: int | None = None,
 ) -> AutoPostTargetsResponse:
     groups = (
         db.execute(
@@ -205,7 +246,7 @@ def get_autopost_targets(
 
     selected_tg_id = token_group_id
     if selected_tg_id is None and tg_outs:
-        selected_tg_id = tg_outs[0].id
+        selected_tg_id = pick_default_token_group_id(tg_outs, reference_hour=reference_hour)
 
     page_groups = (
         db.execute(select(FbPageGroup).order_by(FbPageGroup.sort_order.asc(), FbPageGroup.id.asc()))
@@ -423,6 +464,72 @@ def get_page_top_views(
     )
 
 
+async def _download_reel_file_async(
+    page_id: int,
+    fb_reel_id: str,
+    reel_url: str,
+    downloader: VideoDownloader | None = None,
+) -> tuple[Path, str | None]:
+    dl = downloader or get_video_downloader()
+    out_dir = (get_settings().resolved_media_dir / "repost_imports" / f"page_{page_id}").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"reel_{fb_reel_id}" if fb_reel_id else f"reel_page_{page_id}"
+    res = await dl.download_highest_quality(
+        url=reel_url,
+        output_dir=out_dir,
+        stem_name=stem,
+    )
+    return res.saved_path.resolve(), res.caption
+
+
+def _bind_downloaded_reel_to_content(
+    db: Session,
+    *,
+    page_id: int,
+    reel: FbReel | None,
+    reel_url: str,
+    local_path: Path,
+    existing_ci: ContentItem | None,
+    caption_val: str,
+    ch1_url: str,
+) -> ContentItem:
+    if existing_ci is not None and (existing_ci.owner_page_id is None or existing_ci.owner_page_id == page_id):
+        existing_ci.owner_page_id = page_id
+        existing_ci.video_path = str(local_path)
+        if not existing_ci.caption and caption_val:
+            existing_ci.caption = caption_val
+        if not existing_ci.first_chapter_url and ch1_url:
+            existing_ci.first_chapter_url = ch1_url
+        if not existing_ci.source_reels_url and reel_url:
+            existing_ci.source_reels_url = reel_url
+        existing_ci.updated_at = _utcnow()
+        db.commit()
+        db.refresh(existing_ci)
+        return existing_ci
+
+    short_ref = reel.fb_reel_id[-6:] if (reel and reel.fb_reel_id) else "top"
+    title_line = (caption_val.splitlines()[0] if caption_val else f"Top Reel #{short_ref}")[:180]
+    ci = content_service.create_content_record(
+        db,
+        ContentItemCreate(
+            owner_page_id=page_id,
+            title=title_line or f"Top Reel #{short_ref}",
+            video_path=str(local_path),
+            caption=caption_val,
+            first_chapter_url=ch1_url,
+            source_reels_url=reel_url,
+            origin_mode="manual",
+            status="used",
+        ),
+        commit=True,
+    )
+    ci.posted_count = max(1, int(ci.posted_count or 0))
+    ci.last_posted_at = (reel.published_at if reel else None) or _utcnow()
+    db.commit()
+    db.refresh(ci)
+    return ci
+
+
 async def import_top_view_to_local_content(
     db: Session,
     reel_id: int,
@@ -448,6 +555,11 @@ async def import_top_view_to_local_content(
         if payload.first_chapter_url is not None
         else _extract_first_url(caption_val)
     )
+    existing_ci = _find_local_content_for_reel(db, page.id, reel)
+    page_id = page.id
+    page_name = page.name
+    fb_reel_id = reel.fb_reel_id
+    db.commit()
 
     if payload.manual_video_path and payload.manual_video_path.strip():
         local_path = Path(payload.manual_video_path.strip()).resolve()
@@ -457,18 +569,12 @@ async def import_top_view_to_local_content(
                 detail=f"Không tìm thấy file video tại đường dẫn: {local_path}",
             )
     else:
-        dl = downloader or get_video_downloader()
-        out_dir = (get_settings().resolved_media_dir / "repost_imports" / f"page_{page.id}").resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            res = await dl.download_highest_quality(
-                url=reel_url,
-                output_dir=out_dir,
-                stem_name=f"reel_{reel.fb_reel_id}",
+            local_path, downloaded_caption = await _download_reel_file_async(
+                page_id, fb_reel_id, reel_url, downloader=downloader
             )
-            local_path = res.saved_path.resolve()
-            if not caption_val and res.caption:
-                caption_val = res.caption
+            if not caption_val and downloaded_caption:
+                caption_val = downloaded_caption
                 if not ch1_url:
                     ch1_url = _extract_first_url(caption_val)
         except (VideoDownloadError, Exception) as exc:
@@ -477,32 +583,26 @@ async def import_top_view_to_local_content(
                 detail=f"Không tải được video từ link Reel: {exc}",
             ) from exc
 
-    title_line = (caption_val.splitlines()[0] if caption_val else f"Top Reel #{reel.fb_reel_id[-6:]}")[:180]
-    ci = content_service.create_content_record(
+    reel_fresh = db.get(FbReel, reel_id)
+    existing_fresh = db.get(ContentItem, existing_ci.id) if existing_ci is not None else None
+    ci = _bind_downloaded_reel_to_content(
         db,
-        ContentItemCreate(
-            owner_page_id=page.id,
-            title=title_line or f"Top Reel {reel.fb_reel_id}",
-            video_path=str(local_path),
-            caption=caption_val,
-            first_chapter_url=ch1_url,
-            source_reels_url=reel_url,
-            origin_mode="manual",
-            status="used",
-        ),
-        commit=True,
+        page_id=page_id,
+        reel=reel_fresh,
+        reel_url=reel_url,
+        local_path=local_path,
+        existing_ci=existing_fresh,
+        caption_val=caption_val,
+        ch1_url=ch1_url,
     )
-    ci.posted_count = max(1, int(ci.posted_count or 0))
-    ci.last_posted_at = reel.published_at or _utcnow()
-    db.commit()
 
     return ImportTopViewLocalResponse(
-        reel_id=reel.id,
+        reel_id=reel_id,
         content_item_id=ci.id,
         video_path=ci.video_path,
         caption=ci.caption,
         first_chapter_url=ci.first_chapter_url,
-        message=f"Đã tải và gắn bài Top View vào Kho Content của Page '{page.name}' — sẵn sàng Đăng lại!",
+        message=f"Đã tải và gắn bài Top View vào Kho Content của Page '{page_name}' — sẵn sàng Đăng lại!",
     )
 
 
@@ -828,10 +928,12 @@ async def run_campaign_by_id(
     campaign_id: int,
     publisher: MetaReelsPublisher | None = None,
     *,
+    downloader: VideoDownloader | None = None,
     session_factory: sessionmaker = SessionLocal,
     skip_delays: bool = False,
 ) -> None:
     pub = publisher or get_reels_publisher()
+    dl = downloader or get_video_downloader()
     try:
         with session_factory() as db:
             camp = db.get(AutoPostCampaign, campaign_id)
@@ -843,6 +945,8 @@ async def run_campaign_by_id(
             camp.updated_at = _utcnow()
             token_group_id = camp.token_group_id
             cooldown_hours = float(camp.cooldown_hours)
+            comment_enabled = bool(camp.comment_enabled)
+            comment_prefix = camp.comment_prefix or "FULL STORY"
             delay_min = max(0, int(camp.delay_min_seconds))
             delay_max = max(delay_min, int(camp.delay_max_seconds))
             item_ids = list(
@@ -869,6 +973,13 @@ async def run_campaign_by_id(
                     await asyncio.sleep(wait_s)
 
             # Check cancellation & prepare item credentials in a short DB session (commit BEFORE HTTP!)
+            need_download_url: str | None = None
+            need_download_fb_reel_id: str = ""
+            need_download_reel_id: int | None = None
+            need_download_ci_id: int | None = None
+            existing_caption: str = ""
+            existing_ch1: str = ""
+
             with session_factory() as db:
                 camp = db.get(AutoPostCampaign, campaign_id)
                 if camp is None or camp.status == "cancelled":
@@ -917,10 +1028,35 @@ async def run_campaign_by_id(
                 token_id = lnk.token.id
                 fb_page_id = page.fb_page_id
                 page_id = page.id
-                video_path = Path(it.video_path)
+                video_path_str = (it.video_path or "").strip()
+                video_path = Path(video_path_str) if video_path_str else Path("")
                 caption_used = it.caption_used
                 comment_text = it.comment_text
                 content_item_id = it.content_item_id
+
+                if not video_path_str or not video_path.is_file():
+                    reel_obj = db.get(FbReel, it.reel_id) if it.reel_id is not None else None
+                    ci_obj = db.get(ContentItem, it.content_item_id) if it.content_item_id is not None else None
+                    if reel_obj is not None:
+                        need_download_reel_id = reel_obj.id
+                        need_download_fb_reel_id = reel_obj.fb_reel_id
+                        need_download_url = (
+                            reel_obj.permalink_url or f"https://www.facebook.com/reel/{reel_obj.fb_reel_id}"
+                        ).strip()
+                    elif ci_obj is not None and ci_obj.source_reels_url:
+                        need_download_url = ci_obj.source_reels_url.strip()
+                        need_download_fb_reel_id = f"ci_{ci_obj.id}"
+                    need_download_ci_id = ci_obj.id if ci_obj is not None else None
+                    existing_caption = caption_used or (reel_obj.description if reel_obj else "") or ""
+                    existing_ch1 = it.first_chapter_url or _extract_first_url(existing_caption)
+
+                    if not need_download_url:
+                        it.status = "failed"
+                        it.error_type = "transient"
+                        it.error_message = "Không tìm thấy file video gốc trên ổ đĩa và không có link Reel để tự tải lại."
+                        db.commit()
+                        _refresh_campaign_counters(db, campaign_id)
+                        continue
 
                 it.token_id = token_id
                 it.status = "uploading"
@@ -928,6 +1064,60 @@ async def run_campaign_by_id(
                 it.error_message = None
                 it.updated_at = _utcnow()
                 db.commit()
+
+            # ---- Auto-download video via Reels Downloader API if missing on disk (NO open DB tx!) ----
+            if need_download_url:
+                try:
+                    downloaded_path, downloaded_caption = await _download_reel_file_async(
+                        page_id,
+                        need_download_fb_reel_id,
+                        need_download_url,
+                        downloader=dl,
+                    )
+                except (VideoDownloadError, Exception) as exc:
+                    with session_factory() as db:
+                        it = db.get(AutoPostItem, item_id)
+                        if it is not None:
+                            it.status = "failed"
+                            it.error_type = "transient"
+                            it.error_message = f"Không tự tải được video Reels: {exc}"
+                            it.updated_at = _utcnow()
+                            db.commit()
+                        _refresh_campaign_counters(db, campaign_id)
+                    continue
+
+                with session_factory() as db:
+                    reel_obj = db.get(FbReel, need_download_reel_id) if need_download_reel_id is not None else None
+                    ci_obj = db.get(ContentItem, need_download_ci_id) if need_download_ci_id is not None else None
+                    final_cap = existing_caption or downloaded_caption or ""
+                    final_ch1 = existing_ch1 or _extract_first_url(final_cap)
+                    bound_ci = _bind_downloaded_reel_to_content(
+                        db,
+                        page_id=page_id,
+                        reel=reel_obj,
+                        reel_url=need_download_url,
+                        local_path=downloaded_path,
+                        existing_ci=ci_obj,
+                        caption_val=final_cap,
+                        ch1_url=final_ch1,
+                    )
+                    it = db.get(AutoPostItem, item_id)
+                    if it is not None:
+                        it.content_item_id = bound_ci.id
+                        it.video_path = bound_ci.video_path
+                        if not it.caption_used and final_cap:
+                            it.caption_used = final_cap
+                        if not it.first_chapter_url and final_ch1:
+                            it.first_chapter_url = final_ch1
+                        if not it.comment_text and comment_enabled and it.first_chapter_url:
+                            it.comment_text = _build_first_comment(
+                                comment_enabled, comment_prefix, it.first_chapter_url
+                            )
+                        db.commit()
+                        video_path = Path(it.video_path)
+                        caption_used = it.caption_used
+                        comment_text = it.comment_text
+                        content_item_id = it.content_item_id
 
             # ---- HTTP Upload & Publish Reel (NO open DB transaction!) ----
             try:
@@ -1041,8 +1231,14 @@ async def run_campaign_by_id(
                 pass
 
 
-def _launch_campaign_task(campaign_id: int, publisher: MetaReelsPublisher | None = None) -> None:
-    task = asyncio.create_task(run_campaign_by_id(campaign_id, publisher=publisher))
+def _launch_campaign_task(
+    campaign_id: int,
+    publisher: MetaReelsPublisher | None = None,
+    downloader: VideoDownloader | None = None,
+) -> None:
+    task = asyncio.create_task(
+        run_campaign_by_id(campaign_id, publisher=publisher, downloader=downloader)
+    )
     _running_campaign_tasks[campaign_id] = task
 
 
@@ -1206,6 +1402,7 @@ async def create_single_repost(
     *,
     inline: bool = False,
     publisher: MetaReelsPublisher | None = None,
+    downloader: VideoDownloader | None = None,
 ) -> AutoPostCampaignOut:
     """Repost a previously published article or Top View Reel onto the EXACT SAME Fanpage."""
     tg = db.get(FbTokenGroup, payload.token_group_id)
@@ -1236,25 +1433,74 @@ async def create_single_repost(
         if ci is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Content.")
 
-    if ci is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Bài viết này chưa có file video trên máy. Hãy bấm 'Tải video về Kho Content' trước khi đăng lại.",
-        )
-
     # Strict 1 Video = 1 Page check!
-    if ci.owner_page_id is not None and ci.owner_page_id != page.id:
+    if ci is not None and ci.owner_page_id is not None and ci.owner_page_id != page.id:
         owner_p = db.get(FbPage, ci.owner_page_id)
         owner_name = owner_p.name if owner_p else f"Page #{ci.owner_page_id}"
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Video này thuộc Page '{owner_name}', không được đăng lại sang Page '{page.name}' (quy tắc 1 Video = 1 Page).",
         )
-    if not Path(ci.video_path).is_file():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không tìm thấy file video trên ổ đĩa để đăng lại.",
+
+    # Auto-prepare (download via Reels Downloader API) if no local file or file was deleted from disk
+    local_missing = ci is None or not Path(ci.video_path).is_file()
+    if local_missing:
+        source_url = ""
+        fb_reel_ref = ""
+        if reel is not None:
+            source_url = (reel.permalink_url or f"https://www.facebook.com/reel/{reel.fb_reel_id}").strip()
+            fb_reel_ref = reel.fb_reel_id
+        elif ci is not None and ci.source_reels_url:
+            source_url = ci.source_reels_url.strip()
+            fb_reel_ref = f"ci_{ci.id}"
+
+        if not source_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không tìm thấy file video gốc trên ổ đĩa và không có link Reel nguồn để tự tải lại.",
+            )
+
+        page_id_val = page.id
+        tg_id_val = tg.id
+        reel_id_val = reel.id if reel is not None else None
+        existing_ci_id = ci.id if ci is not None else None
+        fallback_cap = payload.caption_override if payload.caption_override is not None else (
+            ci.caption if ci is not None else (reel.description if reel is not None else "")
+        ) or ""
+        fallback_ch1 = (
+            payload.first_chapter_url_override
+            if payload.first_chapter_url_override is not None
+            else (ci.first_chapter_url if ci is not None else _extract_first_url(fallback_cap))
+        ) or ""
+        db.commit()  # Release SQLite transaction before network download
+
+        try:
+            downloaded_path, downloaded_caption = await _download_reel_file_async(
+                page_id_val, fb_reel_ref, source_url, downloader=downloader
+            )
+        except (VideoDownloadError, Exception) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Không tự tải được video từ link Reel: {exc}",
+            ) from exc
+
+        final_cap = fallback_cap or downloaded_caption or ""
+        final_ch1 = fallback_ch1 or _extract_first_url(final_cap)
+        reel = db.get(FbReel, reel_id_val) if reel_id_val is not None else None
+        existing_ci_obj = db.get(ContentItem, existing_ci_id) if existing_ci_id is not None else None
+        ci = _bind_downloaded_reel_to_content(
+            db,
+            page_id=page_id_val,
+            reel=reel,
+            reel_url=source_url,
+            local_path=downloaded_path,
+            existing_ci=existing_ci_obj,
+            caption_val=final_cap,
+            ch1_url=final_ch1,
         )
+        page = _load_pages_with_links(db, [page_id_val])[0]
+        tg = db.get(FbTokenGroup, tg_id_val)
+        assert tg is not None
 
     settings = get_or_create_settings(db)
     cooldown_h = (
@@ -1316,11 +1562,273 @@ async def create_single_repost(
         if inline:
             inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
             await run_campaign_by_id(
-                camp_id, publisher=publisher, session_factory=inline_factory, skip_delays=True
+                camp_id,
+                publisher=publisher,
+                downloader=downloader,
+                session_factory=inline_factory,
+                skip_delays=True,
             )
             db.expire_all()
         else:
-            _launch_campaign_task(camp_id, publisher=publisher)
+            _launch_campaign_task(camp_id, publisher=publisher, downloader=downloader)
+
+    loaded = db.get(AutoPostCampaign, camp_id)
+    assert loaded is not None
+    return _serialize_campaign(db, loaded)
+
+
+def _collect_bulk_top_views_plan(
+    db: Session,
+    payload: BulkTopViewRepostRequest,
+) -> tuple[
+    FbTokenGroup,
+    BulkTopViewPreviewResponse,
+    list[tuple[FbPage, FbReel, ContentItem | None, Any, str, str]],
+]:
+    tg = db.get(FbTokenGroup, payload.token_group_id)
+    if tg is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Nhóm Token.")
+
+    target_page_ids: list[int] | None = None
+    if payload.page_ids:
+        target_page_ids = list(dict.fromkeys(payload.page_ids))
+    elif payload.page_group_id is not None:
+        target_page_ids = list(
+            db.execute(
+                select(FbPageState.page_id).where(FbPageState.page_group_id == payload.page_group_id)
+            )
+            .scalars()
+            .all()
+        )
+
+    pages = _load_pages_with_links(db, target_page_ids)
+    page_ids = [p.id for p in pages]
+    states = (
+        db.execute(
+            select(FbPageState)
+            .options(selectinload(FbPageState.page_group))
+            .where(FbPageState.page_id.in_(page_ids))
+        )
+        .scalars()
+        .all()
+        if page_ids
+        else []
+    )
+    state_by_page = {s.page_id: s for s in states}
+
+    now = _utcnow()
+    rows: list[BulkTopViewPreviewRowOut] = []
+    executable_items: list[tuple[FbPage, FbReel, ContentItem | None, Any, str, str]] = []
+    ready_local_count = 0
+    auto_download_count = 0
+    skipped_locked_count = 0
+    skipped_no_reel_count = 0
+
+    for p in pages:
+        st = state_by_page.get(p.id)
+        pg_name = st.page_group.name if (st and st.page_group) else None
+        eff = analytics_service.compute_page_effective_status(db, p, st)
+        lnk, grp_err = _pick_token_link_for_page_in_group(p, tg.id)
+
+        if eff.status in ("locked_manual", "locked_post_cooldown", "locked_post_error", "locked_by_token"):
+            skipped_locked_count += 1
+            rows.append(
+                BulkTopViewPreviewRowOut(
+                    page_id=p.id,
+                    page_name=p.name,
+                    page_group_name=pg_name,
+                    effective_status=eff.status,
+                    effective_label=eff.label,
+                    eligible=False,
+                    skip_reason=eff.lock_reason or f"Page đang ở trạng thái: {eff.label}.",
+                )
+            )
+            continue
+
+        if grp_err or lnk is None:
+            skipped_locked_count += 1
+            rows.append(
+                BulkTopViewPreviewRowOut(
+                    page_id=p.id,
+                    page_name=p.name,
+                    page_group_name=pg_name,
+                    effective_status=eff.status,
+                    effective_label=eff.label,
+                    eligible=False,
+                    skip_reason=grp_err or f"Page chưa có Token hợp lệ trong nhóm '{tg.name}'.",
+                )
+            )
+            continue
+
+        reel_stmt = select(FbReel).where(FbReel.page_id == p.id)
+        if payload.period == "7d":
+            reel_stmt = reel_stmt.where(FbReel.published_at >= now - timedelta(days=7))
+        elif payload.period == "30d":
+            reel_stmt = reel_stmt.where(FbReel.published_at >= now - timedelta(days=30))
+        top_reel = db.execute(
+            reel_stmt.order_by(desc(FbReel.views), desc(FbReel.views_delta_24h)).limit(1)
+        ).scalar_one_or_none()
+
+        if top_reel is None:
+            skipped_no_reel_count += 1
+            rows.append(
+                BulkTopViewPreviewRowOut(
+                    page_id=p.id,
+                    page_name=p.name,
+                    page_group_name=pg_name,
+                    effective_status=eff.status,
+                    effective_label=eff.label,
+                    eligible=False,
+                    skip_reason="Chưa có bài Reel nào trong khoảng thời gian đã chọn.",
+                )
+            )
+            continue
+
+        ci = _find_local_content_for_reel(db, p.id, top_reel)
+        vexists = bool(ci is not None and ci.video_path and Path(ci.video_path).is_file())
+        if vexists:
+            ready_local_count += 1
+        else:
+            auto_download_count += 1
+
+        cap = (ci.caption if ci else None) or (top_reel.description or "")
+        ch1 = (ci.first_chapter_url if ci else None) or _extract_first_url(cap)
+        permalink = top_reel.permalink_url or f"https://www.facebook.com/reel/{top_reel.fb_reel_id}"
+
+        rows.append(
+            BulkTopViewPreviewRowOut(
+                page_id=p.id,
+                page_name=p.name,
+                page_group_name=pg_name,
+                effective_status=eff.status,
+                effective_label=eff.label,
+                eligible=True,
+                reel_id=top_reel.id,
+                fb_reel_id=top_reel.fb_reel_id,
+                views=int(top_reel.views or 0),
+                has_local_video=vexists,
+                will_auto_download=not vexists,
+                caption_preview=cap,
+                first_chapter_url=ch1,
+                permalink_url=permalink,
+            )
+        )
+        executable_items.append((p, top_reel, ci if vexists else None, lnk, cap, ch1))
+
+    db.commit()
+    preview = BulkTopViewPreviewResponse(
+        token_group_id=tg.id,
+        token_group_name=tg.name,
+        period=payload.period,
+        total_pages=len(pages),
+        eligible_count=len(executable_items),
+        ready_local_count=ready_local_count,
+        auto_download_count=auto_download_count,
+        skipped_locked_count=skipped_locked_count,
+        skipped_no_reel_count=skipped_no_reel_count,
+        rows=rows,
+    )
+    return tg, preview, executable_items
+
+
+def preview_bulk_top_views_repost(
+    db: Session,
+    payload: BulkTopViewRepostRequest,
+) -> BulkTopViewPreviewResponse:
+    _, preview, _ = _collect_bulk_top_views_plan(db, payload)
+    return preview
+
+
+async def create_bulk_top_views_repost(
+    db: Session,
+    payload: BulkTopViewRepostRequest,
+    *,
+    inline: bool = False,
+    publisher: MetaReelsPublisher | None = None,
+    downloader: VideoDownloader | None = None,
+) -> AutoPostCampaignOut:
+    """Repost each unlocked Page's #1 Top View Reel; missing local videos are auto-downloaded via Reels API."""
+    tg, _, executable_items = _collect_bulk_top_views_plan(db, payload)
+    if not executable_items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không có Fanpage mở khóa nào đủ điều kiện (có Token hợp lệ và có bài Top View Reel) để đăng lại.",
+        )
+
+    settings = get_or_create_settings(db)
+    cooldown_h = (
+        payload.cooldown_hours
+        if payload.cooldown_hours is not None
+        else settings.default_cooldown_hours
+    )
+    d_min = (
+        payload.delay_min_seconds
+        if payload.delay_min_seconds is not None
+        else settings.delay_min_seconds
+    )
+    d_max = (
+        payload.delay_max_seconds
+        if payload.delay_max_seconds is not None
+        else settings.delay_max_seconds
+    )
+    if d_max < d_min:
+        d_max = d_min
+
+    now = _utcnow()
+    sched = _ensure_utc(payload.scheduled_at)
+    is_scheduled = bool(sched is not None and sched > now)
+
+    camp = AutoPostCampaign(
+        name=f"Top View toàn bộ Page ({len(executable_items)} Page · {tg.name})"[:200],
+        mode="top_views",
+        token_group_id=tg.id,
+        cooldown_hours=cooldown_h,
+        comment_enabled=payload.comment_enabled,
+        comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        delay_min_seconds=d_min,
+        delay_max_seconds=d_max,
+        scheduled_at=sched if is_scheduled else None,
+        status="scheduled" if is_scheduled else "running",
+        total_items=len(executable_items),
+        started_at=None if is_scheduled else now,
+    )
+    db.add(camp)
+    db.flush()
+
+    for page, top_reel, ci, lnk, cap, ch1 in executable_items:
+        comment_text = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
+        db.add(
+            AutoPostItem(
+                campaign_id=camp.id,
+                page_id=page.id,
+                token_id=lnk.token.id if (lnk and lnk.token) else None,
+                content_item_id=ci.id if ci is not None else None,
+                source_id=ci.source_id if ci is not None else None,
+                reel_id=top_reel.id,
+                video_path=ci.video_path if ci is not None else "",
+                caption_used=cap,
+                first_chapter_url=ch1,
+                comment_text=comment_text,
+                is_repost=True,
+                status="pending",
+            )
+        )
+    db.commit()
+    camp_id = camp.id
+
+    if not is_scheduled:
+        if inline:
+            inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            await run_campaign_by_id(
+                camp_id,
+                publisher=publisher,
+                downloader=downloader,
+                session_factory=inline_factory,
+                skip_delays=True,
+            )
+            db.expire_all()
+        else:
+            _launch_campaign_task(camp_id, publisher=publisher, downloader=downloader)
 
     loaded = db.get(AutoPostCampaign, camp_id)
     assert loaded is not None
@@ -1382,6 +1890,7 @@ async def retry_failed_items(
     token_group_id: int | None = None,
     inline: bool = False,
     publisher: MetaReelsPublisher | None = None,
+    downloader: VideoDownloader | None = None,
 ) -> AutoPostCampaignOut:
     camp = db.get(AutoPostCampaign, campaign_id)
     if camp is None:
@@ -1422,11 +1931,15 @@ async def retry_failed_items(
     if inline:
         inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
         await run_campaign_by_id(
-            campaign_id, publisher=publisher, session_factory=inline_factory, skip_delays=True
+            campaign_id,
+            publisher=publisher,
+            downloader=downloader,
+            session_factory=inline_factory,
+            skip_delays=True,
         )
         db.expire_all()
     else:
-        _launch_campaign_task(campaign_id, publisher=publisher)
+        _launch_campaign_task(campaign_id, publisher=publisher, downloader=downloader)
 
     loaded = db.get(AutoPostCampaign, campaign_id)
     assert loaded is not None

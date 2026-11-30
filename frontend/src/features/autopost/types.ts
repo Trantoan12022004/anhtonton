@@ -194,6 +194,50 @@ export interface AutoPostSingleRepostPayload {
   scheduled_at?: string | null;
 }
 
+export interface BulkTopViewRepostPayload {
+  token_group_id: number;
+  period?: "7d" | "30d" | "all";
+  page_ids?: number[];
+  page_group_id?: number | null;
+  comment_enabled?: boolean;
+  comment_prefix?: string;
+  cooldown_hours?: number | null;
+  delay_min_seconds?: number | null;
+  delay_max_seconds?: number | null;
+  scheduled_at?: string | null;
+}
+
+export interface BulkTopViewPreviewRow {
+  page_id: number;
+  page_name: string;
+  page_group_name: string | null;
+  effective_status: string;
+  effective_label: string;
+  eligible: boolean;
+  skip_reason: string | null;
+  reel_id: number | null;
+  fb_reel_id: string | null;
+  views: number;
+  has_local_video: boolean;
+  will_auto_download: boolean;
+  caption_preview: string;
+  first_chapter_url: string;
+  permalink_url: string | null;
+}
+
+export interface BulkTopViewPreviewResponse {
+  token_group_id: number;
+  token_group_name: string;
+  period: string;
+  total_pages: number;
+  eligible_count: number;
+  ready_local_count: number;
+  auto_download_count: number;
+  skipped_locked_count: number;
+  skipped_no_reel_count: number;
+  rows: BulkTopViewPreviewRow[];
+}
+
 export interface AutoPostItem {
   id: number;
   campaign_id: number;

@@ -48,6 +48,10 @@ interface FanpageAnalyticsModuleProps {
   onNavigateToTokens: () => void;
   onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
   onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
+  onOpenBulkTopViewRepost?: (opts?: {
+    pageIds?: number[];
+    pageGroupId?: number | null;
+  }) => void;
 }
 
 type SubTab = "pages" | "top_reels";
@@ -60,6 +64,7 @@ export function FanpageAnalyticsModule({
   onNavigateToTokens,
   onOpenTopViewRepost,
   onRepostReel,
+  onOpenBulkTopViewRepost,
 }: FanpageAnalyticsModuleProps) {
   const queryClient = useQueryClient();
   const [subTab, setSubTab] = useState<SubTab>("pages");
@@ -351,6 +356,22 @@ export function FanpageAnalyticsModule({
             <FolderPlus className="h-4 w-4" />
             Tạo nhóm Page
           </button>
+
+          {onOpenBulkTopViewRepost && (
+            <button
+              type="button"
+              onClick={() =>
+                onOpenBulkTopViewRepost({
+                  pageIds: checkedPageIds.length > 0 ? checkedPageIds : undefined,
+                  pageGroupId: groupFilter.kind === "group" ? groupFilter.groupId : null,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-500"
+            >
+              <Trophy className="h-4 w-4" />
+              Đăng lại Top View toàn bộ Page
+            </button>
+          )}
 
           <button
             type="button"

@@ -9,6 +9,8 @@ import type {
   AutoPostSettingsUpdatePayload,
   AutoPostSingleRepostPayload,
   AutoPostTargetsResponse,
+  BulkTopViewPreviewResponse,
+  BulkTopViewRepostPayload,
   ImportTopViewLocalPayload,
   ImportTopViewLocalResponse,
   PageTopViewsResponse,
@@ -72,6 +74,18 @@ export function createSingleRepost(
   payload: AutoPostSingleRepostPayload,
 ): Promise<AutoPostCampaign> {
   return apiPost<AutoPostCampaign>("/autopost/repost/single", payload);
+}
+
+export function previewBulkTopViewsRepost(
+  payload: BulkTopViewRepostPayload,
+): Promise<BulkTopViewPreviewResponse> {
+  return apiPost<BulkTopViewPreviewResponse>("/autopost/repost/bulk-top-views/preview", payload);
+}
+
+export function createBulkTopViewsRepost(
+  payload: BulkTopViewRepostPayload,
+): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>("/autopost/repost/bulk-top-views", payload);
 }
 
 export function fetchAutoPostCampaigns(limit = 30): Promise<AutoPostCampaign[]> {

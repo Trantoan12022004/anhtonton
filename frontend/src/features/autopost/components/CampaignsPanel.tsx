@@ -308,7 +308,9 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                               <td className="px-4 py-2.5 text-zinc-400">{it.token_name || "—"}</td>
                               <td className="px-4 py-2.5">
                                 <div className="max-w-[200px] truncate text-zinc-200">
-                                  {it.content_title || it.video_filename}
+                                  {it.content_title ||
+                                    it.video_filename ||
+                                    (it.reel_id ? `Top Reel #${it.reel_id} (tự tải)` : "—")}
                                 </div>
                                 {it.is_repost && (
                                   <span className="text-[10px] text-amber-400">Đăng lại</span>

@@ -27,6 +27,7 @@ import {
   fetchAutoPostTargets,
   previewAutoPostCampaign,
 } from "../api";
+import { describeShiftTimePeriod, pickTokenGroupForTime } from "../shiftUtils";
 import type { AutoPostPreviewResponse } from "../types";
 
 interface AutoPostComposerPanelProps {
@@ -42,6 +43,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   });
 
   const [tokenGroupId, setTokenGroupId] = useState<number | null>(null);
+  const [isManualShift, setIsManualShift] = useState(false);
   const [selectedPageIds, setSelectedPageIds] = useState<number[]>([]);
   const [selectedContentIds, setSelectedContentIds] = useState<number[]>([]);
   const [pageSearch, setPageSearch] = useState("");
@@ -70,12 +72,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     queryFn: () => fetchAutoPostTargets(tokenGroupId),
   });
 
-  useEffect(() => {
-    if (tokenGroupId === null && targetsQuery.data?.selected_token_group_id) {
-      setTokenGroupId(targetsQuery.data.selected_token_group_id);
-    }
-  }, [tokenGroupId, targetsQuery.data]);
-
   const contentQuery = useQuery({
     queryKey: ["autopost-unassigned-content", contentSearch],
     queryFn: () =>
@@ -91,6 +87,15 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const pageGroups = targetsQuery.data?.page_groups ?? [];
   const tokenGroups = targetsQuery.data?.token_groups ?? [];
   const unassignedItems = contentQuery.data?.items ?? [];
+
+  useEffect(() => {
+    if (isManualShift || tokenGroups.length === 0) return;
+    const matched = pickTokenGroupForTime(tokenGroups, scheduledLocal);
+    if (matched && matched.id !== tokenGroupId) {
+      setTokenGroupId(matched.id);
+      setPreviewData(null);
+    }
+  }, [isManualShift, tokenGroups, scheduledLocal, tokenGroupId]);
 
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
@@ -178,6 +183,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       setSelectedContentIds([]);
       setCampaignName("");
       setScheduledLocal("");
+      setIsManualShift(false);
       void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
       void queryClient.invalidateQueries({ queryKey: ["autopost-unassigned-content"] });
       void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
@@ -246,9 +252,25 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       {/* Step 1: Select Token Group */}
       <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
             <KeyRound className="h-4 w-4 text-indigo-400" />
             Bước 1. Chọn Nhóm Token đăng bài
+            {tokenGroups.length > 0 && (
+              <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-normal normal-case text-indigo-200">
+                {isManualShift
+                  ? "Đã chọn thủ công"
+                  : `Tự chọn theo giờ: ${describeShiftTimePeriod(scheduledLocal)}`}
+              </span>
+            )}
+            {isManualShift && (
+              <button
+                type="button"
+                onClick={() => setIsManualShift(false)}
+                className="text-[11px] font-normal normal-case text-sky-400 hover:underline"
+              >
+                Theo giờ lại
+              </button>
+            )}
           </div>
           <span className="text-[11px] text-zinc-500">
             Lỗi Token sẽ tự khóa Token đó ở tab Token; lỗi Page sẽ khóa riêng Page đó.
@@ -268,6 +290,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                   key={tg.id}
                   type="button"
                   onClick={() => {
+                    setIsManualShift(true);
                     setTokenGroupId(tg.id);
                     setPreviewData(null);
                   }}

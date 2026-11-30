@@ -126,6 +126,7 @@ class FakeReelsPublisher:
 class FakeVideoDownloader:
     def __init__(self, tmp_dir: Path) -> None:
         self.tmp_dir = tmp_dir
+        self.downloaded_urls: list[str] = []
 
     async def download_highest_quality(
         self,
@@ -133,6 +134,7 @@ class FakeVideoDownloader:
         output_dir: Path,
         stem_name: str,
     ) -> DownloadResult:
+        self.downloaded_urls.append(url)
         output_dir.mkdir(parents=True, exist_ok=True)
         out_file = output_dir / f"{stem_name}.mp4"
         out_file.write_bytes(b"\x00\x00\x00\x18ftypmp42fakevideo")
@@ -616,3 +618,183 @@ def test_reels_publisher_keeps_video_id_and_falls_back_on_error_12(tmp_path: Pat
             await pub.aclose()
 
     asyncio.run(run())
+
+
+def test_default_token_group_selected_by_time_of_day():
+    from app.modules.autopost.schemas import AutoPostTokenGroupOut
+    from app.modules.autopost.service import pick_default_token_group_id
+
+    groups = [
+        AutoPostTokenGroupOut(
+            id=1, name="Sáng", color="#f59e0b", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+        AutoPostTokenGroupOut(
+            id=2, name="Chiều", color="#38bdf8", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+        AutoPostTokenGroupOut(
+            id=3, name="Đêm", color="#10b981", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+    ]
+
+    assert pick_default_token_group_id(groups, reference_hour=8) == 1
+    assert pick_default_token_group_id(groups, reference_hour=15) == 2
+    assert pick_default_token_group_id(groups, reference_hour=20) == 3
+    assert pick_default_token_group_id(groups, reference_hour=2) == 3
+
+
+def test_single_repost_auto_downloads_when_missing_or_deleted(tmp_path: Path):
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        tg_id, _, p1_id, p2_id, c1_id, _ = _seed_token_pages_and_content(client, tmp_path)
+        fake_dl = app.dependency_overrides[get_video_downloader]()
+
+        # 1. Reel without any local ContentItem -> single repost auto-downloads without manual import!
+        with TestingSession() as db:
+            reel_no_local = FbReel(
+                page_id=p1_id,
+                fb_reel_id="reel_missing_local_111",
+                description="Top 1 thiếu file\nhttps://cms.example.com/missing-local/ch-1",
+                permalink_url="https://www.facebook.com/reel/reel_missing_local_111",
+                views=77000,
+                views_delta_24h=4000,
+                published_at=datetime.now(timezone.utc) - timedelta(days=2),
+                is_viral=True,
+            )
+            db.add(reel_no_local)
+            db.commit()
+            db.refresh(reel_no_local)
+            reel_no_local_id = reel_no_local.id
+
+        res1 = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p1_id,
+                "token_group_id": tg_id,
+                "reel_id": reel_no_local_id,
+                "cooldown_hours": 0,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+            },
+        )
+        assert res1.status_code == 201, res1.text
+        c1 = res1.json()
+        assert c1["status"] == "completed"
+        assert c1["succeeded_items"] == 1
+        assert "https://www.facebook.com/reel/reel_missing_local_111" in fake_dl.downloaded_urls
+        assert Path(c1["items"][0]["video_path"]).is_file()
+
+        # 2. Existing ContentItem whose original video file on disk was deleted -> auto-redownloads cleanly!
+        with TestingSession() as db:
+            ci_p2 = db.get(ContentItem, c1_id)
+            assert ci_p2 is not None
+            old_path = Path(ci_p2.video_path)
+            if old_path.is_file():
+                old_path.unlink()
+            ci_p2.owner_page_id = p2_id
+            ci_p2.source_reels_url = "https://www.facebook.com/reel/reel_deleted_disk_222"
+            db.commit()
+
+        res2 = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p2_id,
+                "token_group_id": tg_id,
+                "content_item_id": c1_id,
+                "cooldown_hours": 0,
+            },
+        )
+        assert res2.status_code == 201, res2.text
+        assert res2.json()["status"] == "completed"
+        assert "https://www.facebook.com/reel/reel_deleted_disk_222" in fake_dl.downloaded_urls
+        assert len(fake_pub.published_calls) == 2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_bulk_top_views_repost_skips_locked_and_auto_downloads_missing(tmp_path: Path):
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        # Seed pages: p1 + p2
+        tg_id, _, p1_id, p2_id, c1_id, _ = _seed_token_pages_and_content(client, tmp_path)
+        fake_dl = app.dependency_overrides[get_video_downloader]()
+
+        # Bind c1 to p1 AND link via legacy TopReel so p1 already has local video on disk
+        with TestingSession() as db:
+            ci1 = db.get(ContentItem, c1_id)
+            assert ci1 is not None
+            ci1.owner_page_id = p1_id
+            ci1.source_reels_url = "https://www.facebook.com/reel/p1_top_has_local"
+
+            r1 = FbReel(
+                page_id=p1_id,
+                fb_reel_id="p1_top_has_local",
+                description="P1 Top View Có Sẵn\nhttps://cms.example.com/p1/ch-1",
+                permalink_url="https://www.facebook.com/reel/p1_top_has_local",
+                views=120000,
+                views_delta_24h=9000,
+                published_at=datetime.now(timezone.utc) - timedelta(days=3),
+                is_viral=True,
+            )
+            r2 = FbReel(
+                page_id=p2_id,
+                fb_reel_id="p2_top_needs_download",
+                description="P2 Top View Cần Tải\nhttps://cms.example.com/p2/ch-1",
+                permalink_url="https://www.facebook.com/reel/p2_top_needs_download",
+                views=95000,
+                views_delta_24h=7000,
+                published_at=datetime.now(timezone.utc) - timedelta(days=2),
+                is_viral=True,
+            )
+            db.add_all([r1, r2])
+            db.commit()
+
+        # Preview all pages -> both p1 (local) and p2 (auto-download) eligible
+        prev = client.post(
+            "/api/v1/autopost/repost/bulk-top-views/preview",
+            json={"token_group_id": tg_id, "period": "all"},
+        )
+        assert prev.status_code == 200, prev.text
+        pv = prev.json()
+        assert pv["eligible_count"] == 2
+        assert pv["ready_local_count"] == 1
+        assert pv["auto_download_count"] == 1
+        assert pv["skipped_locked_count"] == 0
+
+        # Manually lock p1, leaving only p2 unlocked -> preview must skip locked p1!
+        lock_res = client.post(
+            f"/api/v1/analytics/pages/{p1_id}/lock",
+            json={"duration_hours": 12, "reason": "Tạm khóa test bulk"},
+        )
+        assert lock_res.status_code == 200
+
+        prev2 = client.post(
+            "/api/v1/autopost/repost/bulk-top-views/preview",
+            json={"token_group_id": tg_id, "period": "all"},
+        )
+        pv2 = prev2.json()
+        assert pv2["eligible_count"] == 1
+        assert pv2["auto_download_count"] == 1
+        assert pv2["skipped_locked_count"] == 1
+
+        # Unlock p1 so BOTH run (p1 local without download, p2 auto-downloaded!)
+        client.post(f"/api/v1/analytics/pages/{p1_id}/unlock")
+
+        run_res = client.post(
+            "/api/v1/autopost/repost/bulk-top-views?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "period": "all",
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+            },
+        )
+        assert run_res.status_code == 201, run_res.text
+        camp = run_res.json()
+        assert camp["status"] == "completed"
+        assert camp["total_items"] == 2
+        assert camp["succeeded_items"] == 2
+        # Only p2's missing Reel was downloaded via Reels Downloader API!
+        assert fake_dl.downloaded_urls == ["https://www.facebook.com/reel/p2_top_needs_download"]
+        assert len(fake_pub.published_calls) == 2
+    finally:
+        app.dependency_overrides.clear()

@@ -8,7 +8,6 @@ import {
   ExternalLink,
   Eye,
   Film,
-  Flame,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -29,6 +28,7 @@ import {
   fetchPageTopViews,
   importTopViewToLocal,
 } from "../api";
+import { describeShiftTimePeriod, pickTokenGroupForTime } from "../shiftUtils";
 import type { PageTopViewItem } from "../types";
 
 export interface TopViewRepostModalProps {
@@ -66,6 +66,7 @@ export function TopViewRepostModal({
   const [limit, setLimit] = useState<number>(initialReelId ? 50 : 3);
   const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
   const [selectedTokenGroupId, setSelectedTokenGroupId] = useState<number | null>(null);
+  const [isManualShift, setIsManualShift] = useState<boolean>(false);
   const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
@@ -89,11 +90,15 @@ export function TopViewRepostModal({
     queryFn: () => fetchAutoPostTargets(selectedTokenGroupId),
   });
 
+  const tokenGroups = targetsQuery.data?.token_groups ?? [];
+
   useEffect(() => {
-    if (selectedTokenGroupId === null && targetsQuery.data?.selected_token_group_id) {
-      setSelectedTokenGroupId(targetsQuery.data.selected_token_group_id);
+    if (isManualShift || tokenGroups.length === 0) return;
+    const matched = pickTokenGroupForTime(tokenGroups, scheduledLocal);
+    if (matched && matched.id !== selectedTokenGroupId) {
+      setSelectedTokenGroupId(matched.id);
     }
-  }, [selectedTokenGroupId, targetsQuery.data]);
+  }, [isManualShift, tokenGroups, scheduledLocal, selectedTokenGroupId]);
 
   const topViewsQuery = useQuery({
     queryKey: ["autopost-page-top-views", pageId, limit, period],
@@ -221,9 +226,9 @@ export function TopViewRepostModal({
       ? `${(commentPrefix.trim() || "FULL STORY").replace(/:+$/, "")}: ${chapterUrlOverride.trim()}`
       : null;
 
-  const hasLocalVideoReady = isDirectContentMode
+  const hasSourceSelected = isDirectContentMode
     ? Boolean(initialContentItem?.id)
-    : Boolean(selectedReel?.has_local_content && selectedReel?.video_exists);
+    : Boolean(selectedReel);
 
   const pageBlocked =
     pageTarget &&
@@ -233,7 +238,7 @@ export function TopViewRepostModal({
 
   const canSubmit =
     Boolean(selectedTokenGroupId) &&
-    hasLocalVideoReady &&
+    hasSourceSelected &&
     !pageBlocked &&
     !(pageTarget && pageTarget.ineligible_reason) &&
     !repostMutation.isPending;
@@ -423,8 +428,8 @@ export function TopViewRepostModal({
                               <CheckCircle2 className="h-3.5 w-3.5" /> Đã có video trên máy
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-amber-400">
-                              <Flame className="h-3.5 w-3.5" /> Chưa có file local
+                            <span className="inline-flex items-center gap-1 text-sky-400">
+                              <Download className="h-3.5 w-3.5" /> Tự tải khi bấm Đăng lại
                             </span>
                           )}
                           {item.permalink_url && (
@@ -503,17 +508,37 @@ export function TopViewRepostModal({
           <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
             {/* Token Group */}
             <div className="space-y-1.5">
-              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                Nhóm Token thực hiện đăng
+              <label className="flex items-center justify-between gap-1.5 text-xs font-medium text-zinc-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                  Nhóm Token thực hiện đăng
+                </span>
+                {tokenGroups.length > 0 && (
+                  <span className="text-[10px] font-normal text-indigo-300">
+                    {isManualShift ? (
+                      <button
+                        type="button"
+                        onClick={() => setIsManualShift(false)}
+                        className="text-sky-400 hover:underline"
+                      >
+                        Theo giờ lại
+                      </button>
+                    ) : (
+                      `Tự chọn: ${describeShiftTimePeriod(scheduledLocal)}`
+                    )}
+                  </span>
+                )}
               </label>
               <select
                 value={selectedTokenGroupId ?? ""}
-                onChange={(e) => setSelectedTokenGroupId(Number(e.target.value) || null)}
+                onChange={(e) => {
+                  setIsManualShift(true);
+                  setSelectedTokenGroupId(Number(e.target.value) || null);
+                }}
                 className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
               >
                 <option value="">-- Chọn Nhóm Token --</option>
-                {(targetsQuery.data?.token_groups ?? []).map((tg) => (
+                {tokenGroups.map((tg) => (
                   <option key={tg.id} value={tg.id}>
                     {tg.name} ({tg.active_token_count} hoạt động · {tg.unique_page_count} Page)
                   </option>
@@ -636,7 +661,15 @@ export function TopViewRepostModal({
               ) : (
                 <Send className="h-3.5 w-3.5" />
               )}
-              {scheduledLocal ? `Hẹn giờ đăng lại lên ${pageName}` : `Đăng lại Reels lên ${pageName}`}
+              {repostMutation.isPending
+                ? "Đang chuẩn bị video & tạo đăng lại..."
+                : !isDirectContentMode && selectedReel && (!selectedReel.has_local_content || !selectedReel.video_exists)
+                  ? scheduledLocal
+                    ? `Tự tải & Hẹn giờ đăng lại lên ${pageName}`
+                    : `Tự tải & Đăng lại Reels lên ${pageName}`
+                  : scheduledLocal
+                    ? `Hẹn giờ đăng lại lên ${pageName}`
+                    : `Đăng lại Reels lên ${pageName}`}
             </button>
           </div>
         </div>
