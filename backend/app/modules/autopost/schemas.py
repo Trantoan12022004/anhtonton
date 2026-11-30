@@ -204,6 +204,50 @@ class AutoPostSingleRepostRequest(BaseModel):
     scheduled_at: datetime | None = None
 
 
+class BulkTopViewRepostRequest(BaseModel):
+    token_group_id: int
+    period: Literal["7d", "30d", "all"] = "all"
+    page_ids: list[int] = Field(default_factory=list)
+    page_group_id: int | None = None
+    comment_enabled: bool = True
+    comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+    scheduled_at: datetime | None = None
+
+
+class BulkTopViewPreviewRowOut(BaseModel):
+    page_id: int
+    page_name: str
+    page_group_name: str | None = None
+    effective_status: str
+    effective_label: str
+    eligible: bool
+    skip_reason: str | None = None
+    reel_id: int | None = None
+    fb_reel_id: str | None = None
+    views: int = 0
+    has_local_video: bool = False
+    will_auto_download: bool = False
+    caption_preview: str = ""
+    first_chapter_url: str = ""
+    permalink_url: str | None = None
+
+
+class BulkTopViewPreviewResponse(BaseModel):
+    token_group_id: int
+    token_group_name: str
+    period: str
+    total_pages: int
+    eligible_count: int
+    ready_local_count: int
+    auto_download_count: int
+    skipped_locked_count: int
+    skipped_no_reel_count: int
+    rows: list[BulkTopViewPreviewRowOut] = Field(default_factory=list)
+
+
 class AutoPostItemOut(BaseModel):
     id: int
     campaign_id: int

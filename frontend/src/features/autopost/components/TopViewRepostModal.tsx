@@ -8,7 +8,6 @@ import {
   ExternalLink,
   Eye,
   Film,
-  Flame,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -227,9 +226,9 @@ export function TopViewRepostModal({
       ? `${(commentPrefix.trim() || "FULL STORY").replace(/:+$/, "")}: ${chapterUrlOverride.trim()}`
       : null;
 
-  const hasLocalVideoReady = isDirectContentMode
+  const hasSourceSelected = isDirectContentMode
     ? Boolean(initialContentItem?.id)
-    : Boolean(selectedReel?.has_local_content && selectedReel?.video_exists);
+    : Boolean(selectedReel);
 
   const pageBlocked =
     pageTarget &&
@@ -239,7 +238,7 @@ export function TopViewRepostModal({
 
   const canSubmit =
     Boolean(selectedTokenGroupId) &&
-    hasLocalVideoReady &&
+    hasSourceSelected &&
     !pageBlocked &&
     !(pageTarget && pageTarget.ineligible_reason) &&
     !repostMutation.isPending;
@@ -429,8 +428,8 @@ export function TopViewRepostModal({
                               <CheckCircle2 className="h-3.5 w-3.5" /> Đã có video trên máy
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 text-amber-400">
-                              <Flame className="h-3.5 w-3.5" /> Chưa có file local
+                            <span className="inline-flex items-center gap-1 text-sky-400">
+                              <Download className="h-3.5 w-3.5" /> Tự tải khi bấm Đăng lại
                             </span>
                           )}
                           {item.permalink_url && (
@@ -662,7 +661,15 @@ export function TopViewRepostModal({
               ) : (
                 <Send className="h-3.5 w-3.5" />
               )}
-              {scheduledLocal ? `Hẹn giờ đăng lại lên ${pageName}` : `Đăng lại Reels lên ${pageName}`}
+              {repostMutation.isPending
+                ? "Đang chuẩn bị video & tạo đăng lại..."
+                : !isDirectContentMode && selectedReel && (!selectedReel.has_local_content || !selectedReel.video_exists)
+                  ? scheduledLocal
+                    ? `Tự tải & Hẹn giờ đăng lại lên ${pageName}`
+                    : `Tự tải & Đăng lại Reels lên ${pageName}`
+                  : scheduledLocal
+                    ? `Hẹn giờ đăng lại lên ${pageName}`
+                    : `Đăng lại Reels lên ${pageName}`}
             </button>
           </div>
         </div>

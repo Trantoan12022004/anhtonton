@@ -13,7 +13,7 @@ import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
-import { AutoPostModule, TopViewRepostModal } from "../features/autopost";
+import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
 
 type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
 
@@ -78,6 +78,10 @@ export function App() {
     pageId: number;
     pageName: string;
     initialReelId?: number | null;
+  } | null>(null);
+  const [bulkTopViewModal, setBulkTopViewModal] = useState<{
+    pageIds?: number[];
+    pageGroupId?: number | null;
   } | null>(null);
 
   return (
@@ -149,6 +153,7 @@ export function App() {
             onRepostReel={(pageId, pageName, reelId) =>
               setGlobalRepostModal({ pageId, pageName, initialReelId: reelId })
             }
+            onOpenBulkTopViewRepost={(opts) => setBulkTopViewModal(opts ?? {})}
           />
         ) : activeNav === "content" ? (
           <ContentWarehouseModule />
@@ -171,6 +176,20 @@ export function App() {
           onClose={() => setGlobalRepostModal(null)}
           onPublished={(campaignId) => {
             setGlobalRepostModal(null);
+            setAutopostHighlightId(campaignId);
+            setAutopostInitialTab("campaigns");
+            setActiveNav("autopost");
+          }}
+        />
+      )}
+
+      {bulkTopViewModal && (
+        <BulkTopViewRepostModal
+          initialPageIds={bulkTopViewModal.pageIds}
+          initialPageGroupId={bulkTopViewModal.pageGroupId}
+          onClose={() => setBulkTopViewModal(null)}
+          onPublished={(campaignId) => {
+            setBulkTopViewModal(null);
             setAutopostHighlightId(campaignId);
             setAutopostInitialTab("campaigns");
             setActiveNav("autopost");

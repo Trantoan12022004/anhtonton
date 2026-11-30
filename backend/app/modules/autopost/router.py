@@ -14,6 +14,8 @@ from app.modules.autopost.schemas import (
     AutoPostSettingsUpdate,
     AutoPostSingleRepostRequest,
     AutoPostTargetsResponse,
+    BulkTopViewPreviewResponse,
+    BulkTopViewRepostRequest,
     ImportTopViewLocalRequest,
     ImportTopViewLocalResponse,
     PageTopViewsResponse,
@@ -95,8 +97,32 @@ async def post_single_repost(
     inline: bool = Query(default=False),
     db: Session = Depends(get_db),
     publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
 ) -> AutoPostCampaignOut:
-    return await service.create_single_repost(db, payload, inline=inline, publisher=publisher)
+    return await service.create_single_repost(
+        db, payload, inline=inline, publisher=publisher, downloader=downloader
+    )
+
+
+@router.post("/repost/bulk-top-views/preview", response_model=BulkTopViewPreviewResponse)
+def post_preview_bulk_top_views_repost(
+    payload: BulkTopViewRepostRequest,
+    db: Session = Depends(get_db),
+) -> BulkTopViewPreviewResponse:
+    return service.preview_bulk_top_views_repost(db, payload)
+
+
+@router.post("/repost/bulk-top-views", response_model=AutoPostCampaignOut, status_code=status.HTTP_201_CREATED)
+async def post_bulk_top_views_repost(
+    payload: BulkTopViewRepostRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+) -> AutoPostCampaignOut:
+    return await service.create_bulk_top_views_repost(
+        db, payload, inline=inline, publisher=publisher, downloader=downloader
+    )
 
 
 @router.get("/campaigns", response_model=list[AutoPostCampaignOut])
@@ -128,9 +154,15 @@ async def post_retry_failed(
     inline: bool = Query(default=False),
     db: Session = Depends(get_db),
     publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
 ) -> AutoPostCampaignOut:
     return await service.retry_failed_items(
-        db, campaign_id, token_group_id=token_group_id, inline=inline, publisher=publisher
+        db,
+        campaign_id,
+        token_group_id=token_group_id,
+        inline=inline,
+        publisher=publisher,
+        downloader=downloader,
     )
 
 

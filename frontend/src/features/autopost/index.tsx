@@ -125,3 +125,4 @@ export function AutoPostModule({
 }
 
 export { TopViewRepostModal } from "./components/TopViewRepostModal";
+export { BulkTopViewRepostModal } from "./components/BulkTopViewRepostModal";
