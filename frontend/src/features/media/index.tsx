@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -48,7 +48,7 @@ interface MediaStudioModuleProps {
 
 export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
-  const [section, setSection] = useState<StudioSection | null>(null);
+  const [section, setSection] = useState<StudioSection>({ kind: "auto_option2" });
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const foldersQuery = useQuery({
@@ -62,13 +62,6 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
   });
 
   const folders = foldersQuery.data ?? [];
-
-  useEffect(() => {
-    if (section === null && folders.length > 0) {
-      const reelsFolder = folders.find((f) => f.slug === "reels_download") ?? folders[0];
-      setSection({ kind: "folder", folderId: reelsFolder.id });
-    }
-  }, [folders, section]);
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["media-folders"] });
