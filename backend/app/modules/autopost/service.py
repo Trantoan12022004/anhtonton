@@ -4,6 +4,7 @@ from pathlib import Path
 import random
 import re
 from typing import Any
+import unicodedata
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
@@ -173,8 +174,45 @@ def _load_pages_with_links(db: Session, page_ids: list[int] | None = None) -> li
 # --- Targets Overview ---
 
 
+def _normalize_shift_text(value: str) -> str:
+    stripped = unicodedata.normalize("NFD", value)
+    without_marks = "".join(ch for ch in stripped if unicodedata.category(ch) != "Mn")
+    return without_marks.replace("đ", "d").replace("Đ", "d").lower().strip()
+
+
+def pick_default_token_group_id(
+    tg_outs: list[AutoPostTokenGroupOut],
+    reference_hour: int | None = None,
+) -> int | None:
+    if not tg_outs:
+        return None
+    hour = datetime.now().hour if reference_hour is None else reference_hour
+    if 5 <= hour < 12:
+        keyword_groups = [("sang", "morning", "am")]
+    elif 12 <= hour < 18:
+        keyword_groups = [("chieu", "trua", "afternoon", "pm")]
+    elif 18 <= hour < 22:
+        keyword_groups = [("toi", "evening"), ("dem", "night", "khuya")]
+    else:
+        keyword_groups = [("dem", "night", "khuya"), ("toi", "evening")]
+
+    for keywords in keyword_groups:
+        matches = [
+            tg for tg in tg_outs if any(kw in _normalize_shift_text(tg.name) for kw in keywords)
+        ]
+        if matches:
+            active_match = next((tg for tg in matches if tg.active_token_count > 0), None)
+            return (active_match or matches[0]).id
+
+    active_any = next((tg for tg in tg_outs if tg.active_token_count > 0), None)
+    return (active_any or tg_outs[0]).id
+
+
 def get_autopost_targets(
-    db: Session, *, token_group_id: int | None = None
+    db: Session,
+    *,
+    token_group_id: int | None = None,
+    reference_hour: int | None = None,
 ) -> AutoPostTargetsResponse:
     groups = (
         db.execute(
@@ -205,7 +243,7 @@ def get_autopost_targets(
 
     selected_tg_id = token_group_id
     if selected_tg_id is None and tg_outs:
-        selected_tg_id = tg_outs[0].id
+        selected_tg_id = pick_default_token_group_id(tg_outs, reference_hour=reference_hour)
 
     page_groups = (
         db.execute(select(FbPageGroup).order_by(FbPageGroup.sort_order.asc(), FbPageGroup.id.asc()))

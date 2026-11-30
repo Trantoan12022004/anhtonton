@@ -616,3 +616,25 @@ def test_reels_publisher_keeps_video_id_and_falls_back_on_error_12(tmp_path: Pat
             await pub.aclose()
 
     asyncio.run(run())
+
+
+def test_default_token_group_selected_by_time_of_day():
+    from app.modules.autopost.schemas import AutoPostTokenGroupOut
+    from app.modules.autopost.service import pick_default_token_group_id
+
+    groups = [
+        AutoPostTokenGroupOut(
+            id=1, name="Sáng", color="#f59e0b", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+        AutoPostTokenGroupOut(
+            id=2, name="Chiều", color="#38bdf8", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+        AutoPostTokenGroupOut(
+            id=3, name="Đêm", color="#10b981", token_count=2, active_token_count=2, locked_token_count=0, unique_page_count=5
+        ),
+    ]
+
+    assert pick_default_token_group_id(groups, reference_hour=8) == 1
+    assert pick_default_token_group_id(groups, reference_hour=15) == 2
+    assert pick_default_token_group_id(groups, reference_hour=20) == 3
+    assert pick_default_token_group_id(groups, reference_hour=2) == 3
