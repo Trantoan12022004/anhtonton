@@ -115,3 +115,133 @@ class FbTokenPage(Base):
 
     token: Mapped["FbToken"] = relationship("FbToken", back_populates="page_links")
     page: Mapped["FbPage"] = relationship("FbPage", back_populates="token_links")
+
+
+# --- Business Manager (BM Admin Center — Independent from Tab 1/2) ---
+
+
+class FbBmConnection(Base):
+    __tablename__ = "fb_bm_connections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    business_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    business_name: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    admin_fb_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    admin_fb_user_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    admin_role: Mapped[str] = mapped_column(String(32), default="ADMIN", nullable=False)
+
+    primary_app_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    primary_app_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    encrypted_token: Mapped[str] = mapped_column(Text, nullable=False)
+    masked_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    granted_scopes_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+
+    status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
+    is_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    lock_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    apps: Mapped[list["FbBmApp"]] = relationship(
+        "FbBmApp", back_populates="bm", cascade="all, delete-orphan"
+    )
+    system_users: Mapped[list["FbBmSystemUser"]] = relationship(
+        "FbBmSystemUser", back_populates="bm", cascade="all, delete-orphan"
+    )
+    pages: Mapped[list["FbBmPage"]] = relationship(
+        "FbBmPage", back_populates="bm", cascade="all, delete-orphan"
+    )
+
+
+class FbBmApp(Base):
+    __tablename__ = "fb_bm_apps"
+    __table_args__ = (UniqueConstraint("bm_id", "fb_app_id", name="uq_fb_bm_app"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bm_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("fb_bm_connections.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fb_app_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    ownership_type: Mapped[str] = mapped_column(String(32), default="owned", nullable=False)
+    link: Mapped[str | None] = mapped_column(Text, nullable=True)
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    encrypted_app_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    masked_app_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    app_secret_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    assigned_users_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    bm: Mapped["FbBmConnection"] = relationship("FbBmConnection", back_populates="apps")
+
+
+class FbBmSystemUser(Base):
+    __tablename__ = "fb_bm_system_users"
+    __table_args__ = (UniqueConstraint("bm_id", "fb_system_user_id", name="uq_fb_bm_system_user"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bm_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("fb_bm_connections.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fb_system_user_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="EMPLOYEE", nullable=False)
+    meta_created_time: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    assigned_page_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    assigned_app_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    bm: Mapped["FbBmConnection"] = relationship("FbBmConnection", back_populates="system_users")
+
+
+class FbBmPage(Base):
+    __tablename__ = "fb_bm_pages"
+    __table_args__ = (UniqueConstraint("bm_id", "fb_page_id", name="uq_fb_bm_page"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bm_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("fb_bm_connections.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fb_page_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    followers_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fan_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ownership_type: Mapped[str] = mapped_column(String(32), default="owned", nullable=False)
+
+    # JSON list of {"user_id": "...", "tasks": [...]} discovered on BM
+    assigned_users_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+
+    # Local-only exclusion ("Loại" khỏi list BM sẵn sàng trong hệ thống, không gỡ trên BM thật)
+    is_excluded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    excluded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    excluded_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    bm: Mapped["FbBmConnection"] = relationship("FbBmConnection", back_populates="pages")

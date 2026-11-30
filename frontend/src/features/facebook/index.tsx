@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  Building2,
   FolderPlus,
   KeyRound,
   Layers,
@@ -30,6 +31,7 @@ import {
   verifyTokensBatch,
 } from "./api";
 import { AddTokenModal } from "./components/AddTokenModal";
+import { BmAdminTab } from "./components/BmAdminTab";
 import { GroupModal } from "./components/GroupModal";
 import { PagesOverviewTab } from "./components/PagesOverviewTab";
 import { TokenCard } from "./components/TokenCard";
@@ -43,7 +45,7 @@ import type {
   TokenVerifyResponse,
 } from "./types";
 
-type ActiveTab = "tokens" | "pages";
+type ActiveTab = "tokens" | "pages" | "bm_admin";
 type SidebarFilter =
   | { kind: "all" }
   | { kind: "locked" }
@@ -357,6 +359,18 @@ export function FacebookPagesModule() {
           <Layers className="h-4 w-4" />
           Tổng quan Fanpage (Độ phủ Token)
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("bm_admin")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+            activeTab === "bm_admin"
+              ? "border-emerald-500 text-emerald-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <Building2 className="h-4 w-4" />
+          Quản trị BM (Admin)
+        </button>
       </div>
 
       {banner && (
@@ -382,6 +396,8 @@ export function FacebookPagesModule() {
 
       {activeTab === "pages" ? (
         <PagesOverviewTab groups={groups} />
+      ) : activeTab === "bm_admin" ? (
+        <BmAdminTab />
       ) : (
         <div className="grid gap-6 lg:grid-cols-[270px_1fr]">
           {/* Left Groups Sidebar */}
