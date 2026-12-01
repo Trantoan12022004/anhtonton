@@ -12,6 +12,7 @@ from app.modules.stories.language import detect_language, translate_batch_to_eng
 from app.modules.stories.parsers import (
     ContentElement,
     ParsedChapter,
+    clean_entry_url,
     format_chapter_display_title,
     parse_chapter_page,
     parse_story_entry,
@@ -223,13 +224,41 @@ async def scrape_full_story(
 
     _report("Đang tải trang nguồn ban đầu...")
     first_html = await fetcher.fetch_html(url, delay_seconds=delay_seconds)
-    html_cache: dict[str, str] = {url: first_html}
+    cleaned_url = clean_entry_url(url)
+    html_cache: dict[str, str] = {url: first_html, cleaned_url: first_html}
 
     recipe = None if force_relearn else existing_recipe
     ai_assisted = False
     learned_recipe: dict[str, Any] | None = None
 
+    # Prefer dedicated built-in parsers over stale auto-learned AI recipes for supported CMS templates
+    if recipe is not None and not force_relearn:
+        builtin_meta = parse_story_entry(url, first_html, recipe=None)
+        if builtin_meta.parser_name != "universal":
+            recipe = None
+
     meta = parse_story_entry(url, first_html, recipe=recipe)
+    if meta.canonical_url:
+        html_cache[meta.canonical_url] = first_html
+
+    # If the site stores the full chapter TOC on a separate public book page (e.g. BRPro /book/<id>), fetch it once
+    if meta.toc_url and len(meta.chapter_urls) <= 1 and not meta.cached_chapters:
+        _report(f"Đang tải mục lục truyện từ {meta.toc_url}...")
+        try:
+            toc_html = await fetcher.fetch_html(meta.toc_url, delay_seconds=delay_seconds)
+            toc_meta = parse_story_entry(meta.toc_url, toc_html, recipe=recipe)
+            if toc_meta.chapter_urls:
+                meta.chapter_urls = toc_meta.chapter_urls
+                meta.first_chapter_url = toc_meta.first_chapter_url
+                meta.total_chapters = toc_meta.total_chapters or len(toc_meta.chapter_urls)
+                meta.is_single_page = False
+            if toc_meta.title and toc_meta.title != "Untitled Story":
+                meta.title = toc_meta.title
+                meta.slug = slugify(toc_meta.title)
+            if not meta.cover_image_url and toc_meta.cover_image_url:
+                meta.cover_image_url = toc_meta.cover_image_url
+        except StoryFetchError:
+            pass
 
     # Probe current page content quality to decide if AI should learn a Site Recipe
     probe_ch = parse_chapter_page(url, first_html, 1, recipe=recipe)
@@ -316,8 +345,16 @@ async def scrape_full_story(
 
             parsed_ch = parse_chapter_page(next_url, ch_html, chapter_num, recipe=recipe)
 
-            # AI chapter fallback if chapter body looks empty
+            # AI chapter fallback if chapter body looks empty (never bypass explicit VIP/paywall locks)
             text_els = [e for e in parsed_ch.elements if e.type in ("text", "quote")]
+            if parsed_ch.is_paywalled and not text_els:
+                if chapter_num == 1:
+                    raise StoryFetchError("Chương 1 đang bị khóa VIP/trả phí trên trang nguồn.")
+                _report(
+                    f"Chương {chapter_num} trở đi yêu cầu VIP/trả phí trên trang nguồn — dừng ở {len(chapters)} chương công khai."
+                )
+                break
+
             if not text_els and use_ai:
                 _report(f"Chương {chapter_num} bị rỗng — gọi agy fallback bóc sạch...")
                 ai_ch = await agy_helper.extract_chapter_fallback(next_url, ch_html, model=agy_model)
@@ -365,6 +402,10 @@ async def scrape_full_story(
                 parsed_ch.next_url
                 and not parsed_ch.next_disabled
                 and parsed_ch.next_url not in visited_urls
+                and not (
+                    meta.parser_name in ("wp_chsp", "feji_inkitt", "feji_series", "brpro")
+                    and len(queue_urls) >= 2
+                )
                 and not (
                     meta.parser_name in ("treeiq", "ahcms")
                     and len(queue_urls) >= 2

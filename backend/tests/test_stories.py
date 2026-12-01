@@ -749,3 +749,371 @@ def test_long_story_title_over_255_chars_truncates_cms_search_and_titles(tmp_pat
             assert len(cms.created_post_payloads[0]["title"]) <= 255
     finally:
         app.dependency_overrides.clear()
+
+
+def test_wp_chsp_hadu_toc_cover_uploads_and_related_isolation(tmp_path: Path) -> None:
+    """Covers storyus.hadu.io.vn (WordPress Flatsome + CHSP chapter plugin):
+    - Collects all chapters from .chsp-toc (ignoring unrelated Flatsome related-post links)
+    - Keeps /uploads/ cover image (not falsely rejected by 'ads' substring)
+    - Strips .chsp-toc, .chsp-pnnav, .blog-share inside .entry-content
+    """
+    ch1_url = "https://storyus.hadu.io.vn/chapter-1-the-winter-that-knew-my-name-h397/"
+    ch2_url = "https://storyus.hadu.io.vn/chapter-2-part-2-the-winter-that-knew-my-name-k397/"
+    other_url = "https://storyus.hadu.io.vn/chapter-1-when-titan-broke-the-leash-390/"
+
+    toc_widget = f"""
+      <div class="chsp-toc">
+        <button class="chsp-toc__trigger">Chapter 1/2</button>
+        <a href="{ch1_url}">Part 1: THE WINTER THAT KNEW MY NAME H397</a>
+        <a href="{ch2_url}">Part 2: PART 2 - THE WINTER THAT KNEW MY NAME K397</a>
+      </div>
+    """
+    related_widget = f"""
+      <div class="row large-columns-3">
+        <a class="plain" href="{other_url}">WHEN TITAN BROKE THE LEASH CHAPTER 1</a>
+      </div>
+    """
+
+    pages = {
+        ch1_url: f"""
+            <html><head>
+              <meta property="og:site_name" content="DailyFeed" />
+              <meta property="og:title" content="Chapter 1: The Winter That Knew My Name h397 - DailyFeed" />
+              <meta property="og:image" content="https://cdn.maxone.media/s7651/uploads/2026/11/cover-38.jpg" />
+            </head><body>
+              <h1 class="entry-title">Chapter 1: The Winter That Knew My Name h397</h1>
+              <div class="entry-content single-page">
+                {toc_widget}
+                <p>PART 1: The Tear That Chose Me</p>
+                <p>The snow fell across the courtyard as the queen watched in silence.</p>
+                <p>Mira stepped forward and held the silver needle steady.</p>
+                <div class="chsp-pnnav"><a class="chsp-pnnav__card chsp-pnnav__card--next" href="{ch2_url}">Next Part → Part 2</a></div>
+                <div class="blog-share text-center"><a href="https://facebook.com/sharer.php">Share</a></div>
+              </div>
+              {related_widget}
+            </body></html>
+        """,
+        ch2_url: f"""
+            <html><head>
+              <meta property="og:site_name" content="DailyFeed" />
+            </head><body>
+              <h1 class="entry-title">Chapter 2: PART 2 – The Winter That Knew My Name k397</h1>
+              <div class="entry-content single-page">
+                {toc_widget}
+                <p>PART 2: The Locked Sewing Room</p>
+                <p>The heavy oak door opened to reveal a candle still burning on the table.</p>
+                <p>Every stitch on the cloak carried a memory no one dared speak aloud.</p>
+                <div class="chsp-pnnav"><a class="chsp-pnnav__card chsp-pnnav__card--prev" href="{ch1_url}">← Previous Part</a></div>
+              </div>
+              {related_widget}
+            </body></html>
+        """,
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": ch1_url, "delay_seconds": 0.0},
+            )
+            assert res.status_code == 202, res.text
+            data = res.json()
+            assert data["parser_used"] == "wp_chsp"
+            assert data["title"] == "The Winter That Knew My Name h397"
+            assert data["cover_image_url"] == "https://cdn.maxone.media/s7651/uploads/2026/11/cover-38.jpg"
+            assert data["total_chapters"] == 2
+            assert [c["source_url"] for c in data["chapters"]] == [ch1_url, ch2_url]
+            ch1_text = " ".join(e["text"] or "" for e in data["chapters"][0]["elements"])
+            assert "Next Part" not in ch1_text
+            assert "WHEN TITAN" not in ch1_text
+            assert "silver needle steady" in ch1_text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_brpro_energy_myhealth_toc_redirect_portuguese_and_vip_stop(tmp_path: Path) -> None:
+    """Covers br.energy-myhealth.com (BRPro Novel CMS):
+    - Entry URL with ?fbclid=...#brpl348 discovers /book/46132 public TOC
+    - Reuses cached Chapter 1 via og:url canonical link, scrapes public chapters 1..2
+    - Stops cleanly at VIP/paywalled Chapter 3 ('Carregando conteúdo...') without scraping related books
+    - Accurately detects Portuguese ('pt') rather than Vietnamese ('vi')
+    """
+    entry_url = "https://br.energy-myhealth.com/book_UWlNM3UyV1VUL3BXWjBPQVp1TGl1Zz09?fbclid=abc123#brpl348"
+    book_url = "https://br.energy-myhealth.com/book/46132"
+    ch1_url = "https://br.energy-myhealth.com/book/chapter/13018440"
+    ch2_url = "https://br.energy-myhealth.com/book/chapter/13018441"
+    ch3_vip_url = "https://br.energy-myhealth.com/book/chapter/13018442"
+
+    related_books = """
+      <ul class="nlist noval">
+        <li><a href="/book/46194"><div class="desc">História relacionada que não deve ser copiada.</div></a></li>
+      </ul>
+    """
+
+    pages = {
+        entry_url: f"""
+            <html><head>
+              <title>Ele Escolheu a Amante - Capítulo 1 — A Carta Que Destruiu o Mafioso</title>
+              <meta property="og:title" content="Ele Escolheu a Amante" />
+              <meta property="og:url" content="http://br.energy-myhealth.com/book/chapter/13018440" />
+              <meta property="og:image" content="https://cdn16.oss-us-west-1.aliyuncs.com/cover.png" />
+            </head><body>
+              <div><span><a href="/">Novela Mágica</a></span><span><a href="/book/46132">O Mafioso Abandonou a Esposa</a></span><span>Capítulo 1 — A Carta Que Destruiu o Mafioso</span></div>
+              <div class="novelread">
+                <h2>"O Mafioso Abandonou a Esposa" Capítulo 1 — A Carta Que Destruiu o Mafioso</h2>
+                <div class="novelcontent">
+                  <p>A música preenchia o salão de festas quando Augusto ergueu a taça diante de todos.</p>
+                  <div>PUBLICIDADE</div>
+                  <p>Ele não sabia que a esposa estava sozinha no hospital esperando por uma resposta que nunca veio.</p>
+                </div>
+                <a class="brpro-btn-next" onclick="JumpUrl('/book/chaptervip/13018441')">Próximo Capítulo</a>
+                <a href="/book/46132" class="brpro-action-item">Livro</a>
+              </div>
+              {related_books}
+            </body></html>
+        """,
+        book_url: f"""
+            <html><body>
+              <h1>O Mafioso Abandonou a Esposa Grávida</h1>
+              <ul class="chaps-list" id="chapterlist">
+                <li><a href="{ch1_url}">1. Capítulo 1 — A Carta Que Destruiu o Mafioso</a></li>
+                <li><a href="{ch2_url}">2. Capítulo 2 — A Filha Que Ele Quase Perdeu</a></li>
+                <li><a href="{ch3_vip_url}">3. Capítulo 3 — VIP Bloqueado</a></li>
+              </ul>
+            </body></html>
+        """,
+        ch2_url: f"""
+            <html><head><title>O Mafioso - Capítulo 2 — A Filha Que Ele Quase Perdeu</title></head>
+            <body>
+              <div><span><a href="/book/46132">O Mafioso Abandonou a Esposa Grávida</a></span><span>Capítulo 2 — A Filha Que Ele Quase Perdeu</span></div>
+              <div class="novelread">
+                <div class="novelcontent">
+                  <p>Dante passou a noite inteira sentado diante da porta fechada sem conseguir dizer uma palavra.</p>
+                  <p>Quando o médico saiu com a carta nas mãos, o homem percebeu que perdera tudo.</p>
+                </div>
+              </div>
+              {related_books}
+            </body></html>
+        """,
+        ch3_vip_url: f"""
+            <html><head><title>O Mafioso - Capítulo 3 — VIP Bloqueado</title></head>
+            <body>
+              <div class="novelread">
+                <div class="novelcontent"><div>Carregando conteúdo...</div></div>
+              </div>
+              {related_books}
+            </body></html>
+        """,
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": True,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": entry_url, "delay_seconds": 0.0},
+            )
+            assert res.status_code == 202, res.text
+            data = res.json()
+            assert data["parser_used"] == "brpro"
+            assert data["detected_language"] == "pt"
+            assert data["title"] == "O Mafioso Abandonou a Esposa Grávida"
+            assert data["cover_image_url"] == "https://cdn16.oss-us-west-1.aliyuncs.com/cover.png"
+            assert data["total_chapters"] == 2
+            assert data["chapters"][0]["title"] == "Capítulo 1 — A Carta Que Destruiu o Mafioso"
+            assert data["chapters"][1]["title"] == "Capítulo 2 — A Filha Que Ele Quase Perdeu"
+            all_text = " ".join(e["text"] or "" for c in data["chapters"] for e in c["elements"])
+            assert "PUBLICIDADE" not in all_text
+            assert "Carregando" not in all_text
+            assert "História relacionada" not in all_text
+            assert agy.learn_calls == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_feji_series_idolsgift_div_paragraphs_and_feji_inkitt_recommendations(tmp_path: Path) -> None:
+    """Covers both Feji CMS themes:
+    1) newsfeed.idolsgift.com (feji_series): div-wrapped paragraphs, ?fbclid stripping, .series-nav__dropdown-list TOC
+    2) hotnewdaily.feji.io (feji_inkitt): .inkitt-reader__content, .chapter-picker__sheet-list TOC with distinct chapter slugs,
+       ignoring 'Read Now' links inside .inkitt-reader__recommendations
+    """
+    # --- 1) Idolsgift (feji_series) ---
+    id_ch1_dirty = "https://newsfeed.idolsgift.com/blog/chapter-1-part-1-fourteen-nannies-028?fbclid=IwY2x"
+    id_ch1 = "https://newsfeed.idolsgift.com/blog/chapter-1-part-1-fourteen-nannies-028"
+    id_ch2 = "https://newsfeed.idolsgift.com/blog/chapter-2-part-2-fourteen-nannies-a028"
+
+    id_toc = f"""
+      <nav class="series-nav">
+        <div class="series-nav__dropdown">
+          <ul class="series-nav__dropdown-list">
+            <li class="is-current"><a href="{id_ch1}">1 Chapter 1: PART 1</a></li>
+            <li><a href="{id_ch2}">2 Chapter 2: PART 2</a></li>
+          </ul>
+        </div>
+        <a class="series-nav__btn series-nav__btn--next" href="{id_ch2}">Next →</a>
+      </nav>
+    """
+
+    # --- 2) Hotnewdaily.feji.io (feji_inkitt) ---
+    fj_ch1 = "https://hotnewdaily.feji.io/blog/chapter-1-the-veil-that-remembered"
+    fj_ch2 = "https://hotnewdaily.feji.io/blog/chapter-2-the-kings-twenty-one-year-lie"
+    fj_unrelated = "https://hotnewdaily.feji.io/series/unrelated-tsunami-story"
+
+    fj_picker = f"""
+      <section class="chapter-picker__sheet" id="cp-sheet">
+        <ol class="chapter-picker__sheet-list">
+          <li class="is-current"><a href="{fj_ch1}">01 Chapter 1 - CHAPTER 1: THE VEIL THAT REMEMBERED</a></li>
+          <li><a href="{fj_ch2}">02 Chapter 2 - CHAPTER 2: THE KING'S TWENTY-ONE-YEAR LIE</a></li>
+        </ol>
+      </section>
+      <section class="inkitt-reader__recommendations">
+        <h2>Further Recommendations</h2>
+        <a class="inkitt-reader__recommendation-read" href="{fj_unrelated}">Read Now</a>
+      </section>
+    """
+
+    pages = {
+        id_ch1_dirty: f"""
+            <html><head>
+              <meta property="og:title" content="Chapter 1: PART 1 - Fourteen Nannies Ran Away 028" />
+              <meta property="og:image" content="https://blog.igallery.blog/assets/cover-id.jpg" />
+            </head><body>
+              <h1 class="module-article-header__title">Fourteen Nannies Ran Away From the Mafia Boss's Son</h1>
+              <div class="module-article-content__body">
+                <div></div>
+                <div>PART 1: The Little Boy Everyone Was Afraid to Touch</div>
+                <div>The three-year-old son of Manhattan's most feared mafia boss threw a wooden toy train across the marble floor.</div>
+                <div class="in-article-ad"></div>
+                <div>My name is Cameron Jenkins, and I refused to walk out the door like the fourteen nannies before me.</div>
+                <section class="module module-report-button">Report this article</section>
+              </div>
+              {id_toc}
+            </body></html>
+        """,
+        id_ch2: f"""
+            <html><head>
+              <meta property="og:title" content="Chapter 2: PART 2 - Fourteen Nannies Ran Away a028" />
+            </head><body>
+              <h1 class="module-article-header__title">Fourteen Nannies Ran Away From the Mafia Boss's Son</h1>
+              <div class="module-article-content__body">
+                <div>PART 2: The File That Should Never Have Existed</div>
+                <div>I stared at the folder bearing my mother's name, wondering how he had obtained it so quickly.</div>
+                <div>Every page inside revealed a secret nobody in the penthouse wanted uncovered.</div>
+              </div>
+              {id_toc}
+            </body></html>
+        """,
+        fj_ch1: f"""
+            <html><head>
+              <meta property="og:title" content="CHAPTER 1: THE VEIL THAT REMEMBERED" />
+              <meta property="og:image" content="https://storage-1.igallery.blog/assets/cover-feji.png" />
+            </head><body>
+              <div class="inkitt-reader">
+                <h1>She Was Humiliated Before the Royal Court</h1>
+                <h2 class="inkitt-reader__chapter-title">1 | CHAPTER 1: THE VEIL THAT REMEMBERED</h2>
+                <div class="inkitt-reader__content module-article-content__body">
+                  <p>For three heartbeats, nobody in the royal ballroom moved.</p>
+                  <div class="in-article-ad"></div>
+                  <p>The orchestra had stopped playing beneath the crystal chandeliers.</p>
+                </div>
+                <nav class="inkitt-reader__chapter-navigation">
+                  <a class="inkitt-reader__chapter-link inkitt-reader__chapter-link--next" href="{fj_ch2}">Next Chapter → CHAPTER 2: THE KING'S TWENTY-ONE-YEAR LIE</a>
+                </nav>
+                {fj_picker}
+              </div>
+            </body></html>
+        """,
+        fj_ch2: f"""
+            <html><head>
+              <meta property="og:title" content="CHAPTER 2: THE KING'S TWENTY-ONE-YEAR LIE" />
+            </head><body>
+              <div class="inkitt-reader">
+                <h1>She Was Humiliated Before the Royal Court</h1>
+                <h2 class="inkitt-reader__chapter-title">2 | CHAPTER 2: THE KING'S TWENTY-ONE-YEAR LIE</h2>
+                <div class="inkitt-reader__content module-article-content__body">
+                  <p>Duke Sebastian Ashford did not move a single muscle.</p>
+                  <p>Someone inside this palace had been waiting for the princess to return for twenty-one years.</p>
+                </div>
+                {fj_picker}
+              </div>
+            </body></html>
+        """,
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            # 1) Idolsgift
+            r_id = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": id_ch1_dirty, "delay_seconds": 0.0},
+            )
+            assert r_id.status_code == 202, r_id.text
+            d_id = r_id.json()
+            assert d_id["parser_used"] == "feji_series"
+            assert d_id["title"] == "Fourteen Nannies Ran Away From the Mafia Boss's Son"
+            assert d_id["total_chapters"] == 2
+            assert d_id["chapters"][0]["title"] == "Chapter 1 - The Little Boy Everyone Was Afraid to Touch"
+            assert d_id["chapters"][1]["title"] == "Chapter 2 - The File That Should Never Have Existed"
+            id_text = " ".join(e["text"] or "" for e in d_id["chapters"][0]["elements"])
+            assert "wooden toy train" in id_text
+            assert "Report this article" not in id_text
+
+            # 2) Feji Inkitt
+            r_fj = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": fj_ch1, "delay_seconds": 0.0},
+            )
+            assert r_fj.status_code == 202, r_fj.text
+            d_fj = r_fj.json()
+            assert d_fj["parser_used"] == "feji_inkitt"
+            assert d_fj["title"] == "She Was Humiliated Before the Royal Court"
+            assert d_fj["total_chapters"] == 2
+            assert [c["source_url"] for c in d_fj["chapters"]] == [fj_ch1, fj_ch2]
+            assert d_fj["chapters"][0]["title"] == "CHAPTER 1: THE VEIL THAT REMEMBERED"
+            assert d_fj["chapters"][1]["title"] == "CHAPTER 2: THE KING'S TWENTY-ONE-YEAR LIE"
+            fj_text = " ".join(e["text"] or "" for e in d_fj["chapters"][0]["elements"])
+            assert "royal ballroom moved" in fj_text
+            assert "Further Recommendations" not in fj_text
+    finally:
+        app.dependency_overrides.clear()

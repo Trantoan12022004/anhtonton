@@ -2,12 +2,15 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 import unicodedata
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup, Tag
 
 DEFAULT_CONTENT_SELECTORS = [
     "article.story-article",
     ".v5-prose",
+    ".inkitt-reader__content",
+    ".module-article-content__body",
+    ".novelcontent",
     ".story-content",
     ".chapter-content",
     ".entry-content",
@@ -45,11 +48,13 @@ DEFAULT_REMOVE_SELECTORS = [
     ".ads",
     ".advertisement",
     ".ad-container",
+    ".in-article-ad",
     ".social-share",
     ".share-buttons",
     ".share-box",
     ".share-bar",
     ".post-share",
+    ".blog-share",
     ".related-posts",
     ".related-stories",
     ".related-articles",
@@ -59,11 +64,23 @@ DEFAULT_REMOVE_SELECTORS = [
     ".more-stories",
     ".recommended",
     ".recommended-posts",
+    ".inkitt-reader__recommendations",
+    ".inkitt-reader__chapter-navigation",
+    ".chapter-picker",
+    ".series-nav",
+    ".series-chapter-modal",
+    ".module-report-button",
+    ".chsp-toc",
+    ".chsp-pnnav",
+    ".brpro-actions-bar",
+    ".brpro-primary-action",
     ".author-box",
     ".post-tags",
     ".tag-list",
     ".comments",
     "#comments",
+    ".comment-box",
+    ".comments-section",
     ".breadcrumb",
     ".breadcrumbs",
     ".chapter-nav",
@@ -74,17 +91,72 @@ DEFAULT_REMOVE_SELECTORS = [
 JUNK_WIDGET_HEADINGS_RE = re.compile(
     r"^(?:"
     r"may\s+you\s+like|you\s+may\s+(?:also\s+)?like|you\s+might\s+(?:also\s+)?like|"
+    r"voc[eê]\s+pode\s+gostar|"
     r"related\s+(?:stories|posts|articles|chapters|reads|news)|"
-    r"recommended(?:\s+for\s+you|\s+stories|\s+posts)?|"
+    r"(?:further\s+)?recommend(?:ed|ations)(?:\s+for\s+you|\s+stories|\s+posts)?|"
     r"more\s+(?:stories|from\s+us|to\s+read|articles)|"
     r"popular\s+(?:stories|posts)|trending(?:\s+now|\s+stories)?|"
     r"also\s+read|read\s+also|read\s+next|don['’]t\s+miss|"
     r"share(?:\s+this(?:\s+(?:story|article|post))?)?|"
     r"next\s+chapters?|previous\s+chapter|next\s+chapter|table\s+of\s+contents|"
-    r"leave\s+a\s+(?:reply|comment)|comments?|"
-    r"advertisement|sponsored(?:\s+content)?"
+    r"leave\s+a\s+(?:reply|comment)|comments?|report(?:\s+this\s+article)?|"
+    r"advertisement|publicidade|sponsored(?:\s+content)?|"
+    r"carregando\s+conte[uú]do\.{0,3}|loading\s+content\.{0,3}"
     r")[\s:!.\-–—]*$",
     re.IGNORECASE,
+)
+
+TRACKING_QUERY_PARAMS = {
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "igshid",
+    "mibextid",
+    "fb_action_ids",
+    "fb_action_types",
+    "fb_source",
+    "_ga",
+    "_gl",
+    "mc_cid",
+    "mc_eid",
+}
+
+KNOWN_TOC_SELECTORS = (
+    ".chsp-toc a",
+    ".series-nav__dropdown-list a",
+    ".chapter-picker__sheet-list a",
+    ".inkitt-reader details ol a",
+    "#chapterlist a",
+    "ul.chaps-list a",
+    ".chapter-list a",
+    ".toc-list a",
+    ".table-of-contents a",
+    ".chapters a",
+)
+
+BLOCK_DESCENDANT_TAGS = frozenset(
+    {
+        "div",
+        "p",
+        "section",
+        "article",
+        "ul",
+        "ol",
+        "table",
+        "blockquote",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "nav",
+        "header",
+        "footer",
+        "aside",
+        "form",
+    }
 )
 
 CHAPTER_PREFIX_RE = re.compile(
@@ -95,7 +167,7 @@ CHAPTER_PREFIX_RE = re.compile(
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|avif|bmp)(?:\?|$)", re.IGNORECASE)
 
 JUNK_IMAGE_PATTERNS = re.compile(
-    r"(logo|avatar|icon|favicon|emoji|spinner|loader|pixel|badge|banner|ads?|share|gravatar)",
+    r"(?:^|[^a-z])(?:logo|avatar|icon|favicon|emoji|spinner|loader|pixel|badge|banner|ads?|advert|share|gravatar)(?:[^a-z]|$)",
     re.IGNORECASE,
 )
 
@@ -109,7 +181,15 @@ CHAPTER_NUM_IN_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+CHAPTER_NUM_IN_SLUG_RE = re.compile(
+    r"(?:^|/)(?:chapter|chap|part)[-_/](?P<num>\d+)(?:[-_/]|$|\?)",
+    re.IGNORECASE,
+)
+
 STORY_ID_CH_RE = re.compile(r"/story/(?P<sid>\d+)/(?P<num>\d+)(?:/|$|\?)", re.IGNORECASE)
+
+BRPRO_BOOK_LINK_RE = re.compile(r"^/book/(\d+)/?$", re.IGNORECASE)
+BRPRO_CHAPTER_LINK_RE = re.compile(r"/book/chapter/(\d+)/?$", re.IGNORECASE)
 
 
 @dataclass
@@ -140,6 +220,7 @@ class ParsedChapter:
     next_url: str | None = None
     next_disabled: bool = False
     prev_url: str | None = None
+    is_paywalled: bool = False
 
 
 @dataclass
@@ -154,6 +235,8 @@ class ParsedStoryMeta:
     is_single_page: bool = False
     parser_name: str = "universal"
     cached_chapters: list[ParsedChapter] = field(default_factory=list)
+    toc_url: str | None = None
+    canonical_url: str | None = None
 
 
 def fix_mojibake(text: str) -> str:
@@ -183,6 +266,28 @@ def slugify(text: str, max_len: int = 80) -> str:
     return ascii_str[:max_len].strip("-") or "story"
 
 
+def clean_entry_url(url: str) -> str:
+    """Strip URL fragment and ad/social tracking query parameters (fbclid, utm_*, etc.)."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https"):
+        return url
+    filtered_q = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+    ]
+    return urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            urlencode(filtered_q),
+            "",
+        )
+    )
+
+
 def normalize_url(base_url: str, raw: str | None) -> str | None:
     if not raw:
         return None
@@ -193,7 +298,7 @@ def normalize_url(base_url: str, raw: str | None) -> str | None:
     parsed = urlparse(joined)
     if parsed.scheme not in ("http", "https"):
         return None
-    return joined.split("#", 1)[0]
+    return clean_entry_url(joined)
 
 
 def _extract_img_url(img: Tag, base_url: str) -> str | None:
@@ -324,55 +429,43 @@ def _strip_junk_widgets(container: Tag, base_url: str) -> None:
                 block.decompose()
 
 
-def extract_content_elements(
-    soup: BeautifulSoup,
+def _has_block_descendant(tag: Tag) -> bool:
+    return tag.find(BLOCK_DESCENDANT_TAGS) is not None
+
+
+def _is_brpro_paywalled_chapter(soup: BeautifulSoup) -> bool:
+    nc = soup.select_one(".novelcontent")
+    if not isinstance(nc, Tag):
+        return False
+    p_count = len(nc.find_all("p"))
+    txt = re.sub(r"\s+", " ", nc.get_text(" ", strip=True))
+    if p_count == 0 and (len(txt) < 80 or bool(re.search(r"carregando\s+conte[uú]do|loading\s+content", txt, re.I))):
+        return True
+    return False
+
+
+def _collect_elements_from_container(
+    container: Tag,
     base_url: str,
     *,
-    container_selectors: list[str] | None = None,
-    remove_selectors: list[str] | None = None,
+    include_leaf_divs: bool = False,
 ) -> tuple[list[ContentElement], str | None]:
-    work = BeautifulSoup(str(soup), "lxml")
-
-    container: Tag | None = None
-    for sel in (container_selectors or DEFAULT_CONTENT_SELECTORS):
-        if not sel:
-            continue
-        try:
-            found = work.select_one(sel)
-        except Exception:
-            found = None
-        if found is not None:
-            p_count = len(found.find_all("p"))
-            text_len = len(found.get_text(" ", strip=True))
-            if p_count >= 2 or text_len >= 180:
-                container = found
-                break
-
-    if container is None:
-        container = work.body or work
-
-    for sel in list(DEFAULT_REMOVE_SELECTORS) + list(remove_selectors or []):
-        if not sel:
-            continue
-        try:
-            for junk in container.select(sel):
-                if junk is not container:
-                    junk.decompose()
-        except Exception:
-            continue
-
-    _strip_junk_widgets(container, base_url)
-
     elements: list[ContentElement] = []
     seen_img_urls: set[str] = set()
     featured_image: str | None = None
+    tag_names = ["h2", "h3", "h4", "p", "blockquote", "img"] + (["div"] if include_leaf_divs else [])
 
-    for node in container.find_all(["h2", "h3", "h4", "p", "blockquote", "img"], recursive=True):
+    for node in container.find_all(tag_names, recursive=True):
         if not isinstance(node, Tag):
             continue
         # Avoid double-processing nested <p> inside <blockquote>
         if node.name == "p" and node.find_parent("blockquote") is not None:
             continue
+        if node.name == "div":
+            if _has_block_descendant(node):
+                continue
+            if node.find_parent("blockquote") is not None:
+                continue
 
         # Skip elements wrapped inside a card link pointing to another article/story
         parent_a = node.find_parent("a", href=True)
@@ -408,6 +501,68 @@ def extract_content_elements(
             if len(text) <= 2 and not text.isalnum():
                 continue
             elements.append(ContentElement(type="text", text=text))
+
+    return elements, featured_image
+
+
+def extract_content_elements(
+    soup: BeautifulSoup,
+    base_url: str,
+    *,
+    container_selectors: list[str] | None = None,
+    remove_selectors: list[str] | None = None,
+) -> tuple[list[ContentElement], str | None]:
+    work = BeautifulSoup(str(soup), "lxml")
+
+    if _is_brpro_paywalled_chapter(work):
+        return [], None
+
+    container: Tag | None = None
+    for sel in (container_selectors or DEFAULT_CONTENT_SELECTORS):
+        if not sel:
+            continue
+        try:
+            found = work.select_one(sel)
+        except Exception:
+            found = None
+        if found is not None:
+            p_count = len(found.find_all("p"))
+            text_len = len(found.get_text(" ", strip=True))
+            if p_count >= 2 or text_len >= 180:
+                container = found
+                break
+
+    if container is None:
+        container = work.body or work
+
+    for sel in list(DEFAULT_REMOVE_SELECTORS) + list(remove_selectors or []):
+        if not sel:
+            continue
+        try:
+            for junk in container.select(sel):
+                if junk is not container:
+                    junk.decompose()
+        except Exception:
+            continue
+
+    _strip_junk_widgets(container, base_url)
+
+    elements, featured_image = _collect_elements_from_container(
+        container, base_url, include_leaf_divs=False
+    )
+
+    # Support blog themes (e.g. Feji/Idolsgift) that wrap every paragraph in <div> instead of <p>
+    text_els = [e for e in elements if e.type in ("text", "quote")]
+    extracted_chars = sum(len(e.text or "") for e in text_els)
+    container_text_len = len(re.sub(r"\s+", " ", container.get_text(" ", strip=True)))
+    if container_text_len >= 180 and (len(text_els) < 3 or extracted_chars < container_text_len * 0.30):
+        div_elements, div_featured = _collect_elements_from_container(
+            container, base_url, include_leaf_divs=True
+        )
+        div_text_chars = sum(len(e.text or "") for e in div_elements if e.type in ("text", "quote"))
+        if div_text_chars > extracted_chars:
+            elements = div_elements
+            featured_image = div_featured or featured_image
 
     return elements, featured_image
 
@@ -485,6 +640,10 @@ def _is_inside_related_widget(tag: Tag) -> bool:
                 "related-articles",
                 "more-stories",
                 "recommended",
+                "recommendation",
+                "blog-share",
+                "nlist",
+                "widget_recent_entries",
             )
         ):
             return True
@@ -511,10 +670,11 @@ def _find_next_prev_links(
     prev_selector: str | None = None,
     next_disabled_selector: str | None = None,
 ) -> tuple[str | None, bool, str | None]:
+    clean_base = clean_entry_url(base_url)
     next_url: str | None = None
     prev_url: str | None = None
     next_disabled = False
-    story_prefix = _extract_story_path_prefix(base_url)
+    story_prefix = _extract_story_path_prefix(clean_base)
 
     if next_disabled_selector:
         try:
@@ -531,7 +691,7 @@ def _find_next_prev_links(
                 if el.has_attr("disabled") or el.get("aria-disabled") == "true" or "disabled" in classes:
                     next_disabled = True
                 else:
-                    next_url = normalize_url(base_url, el.get("href") if isinstance(el.get("href"), str) else None)
+                    next_url = normalize_url(clean_base, el.get("href") if isinstance(el.get("href"), str) else None)
         except Exception:
             pass
 
@@ -539,21 +699,35 @@ def _find_next_prev_links(
         try:
             el = soup.select_one(prev_selector)
             if isinstance(el, Tag):
-                prev_url = normalize_url(base_url, el.get("href") if isinstance(el.get("href"), str) else None)
+                prev_url = normalize_url(clean_base, el.get("href") if isinstance(el.get("href"), str) else None)
         except Exception:
             pass
 
     next_label_re = re.compile(
         r"^(?:next(?:\s+(?:chapter|part|page|episode))?|chương\s+(?:sau|tiếp(?:\s+theo)?)|"
-        r"tiếp\s+theo|siguiente)(?:\s*[→»>›]+)?$"
-        r"|\bnext\s+(?:chapter|part|page|episode)\b",
+        r"tiếp\s+theo|siguiente|pr[oó]ximo(?:\s+cap[ií]tulo)?)(?:\s*[→»>›]+)?$"
+        r"|\bnext\s+(?:chapter|part|page|episode)\b"
+        r"|\bpr[oó]ximo\s+cap[ií]tulo\b",
         re.IGNORECASE,
     )
     prev_label_re = re.compile(
         r"^(?:[←«<‹]+\s*)?(?:prev(?:ious)?(?:\s+(?:chapter|part|page|episode))?|"
-        r"chương\s+trước|quay\s+lại|trước)$"
+        r"chương\s+trước|quay\s+lại|trước|anterior|cap[ií]tulo\s+anterior)$"
         r"|\bprev(?:ious)?\s+(?:chapter|part|page|episode)\b",
         re.IGNORECASE,
+    )
+
+    explicit_next_classes = (
+        "next-chapter",
+        "chsp-pnnav__card--next",
+        "series-nav__btn--next",
+        "inkitt-reader__chapter-link--next",
+    )
+    explicit_prev_classes = (
+        "prev-chapter",
+        "chsp-pnnav__card--prev",
+        "series-nav__btn--prev",
+        "inkitt-reader__chapter-link--prev",
     )
 
     if next_url is None and not next_disabled:
@@ -563,17 +737,19 @@ def _find_next_prev_links(
             rel = " ".join(a.get("rel") or []).lower()
             label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
             classes = " ".join(a.get("class") or []).lower()
+            has_explicit_cls = any(c in classes for c in explicit_next_classes)
             is_next_match = (
                 "next" in rel
-                or "next-chapter" in classes
+                or has_explicit_cls
                 or (len(label) <= 50 and bool(next_label_re.search(label)))
+                or (len(label) <= 120 and bool(re.match(r"^(?:next\s+(?:chapter|part)|pr[oó]ximo\s+cap[ií]tulo)\b", label)))
             )
             if is_next_match:
                 if a.has_attr("disabled") or a.get("aria-disabled") == "true" or "disabled" in classes:
                     next_disabled = True
                     break
-                cand = normalize_url(base_url, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand != base_url and _is_same_story_chapter_url(cand, base_url, story_prefix):
+                cand = normalize_url(clean_base, a.get("href") if isinstance(a.get("href"), str) else None)
+                if cand and cand != clean_base and (has_explicit_cls or _is_same_story_chapter_url(cand, clean_base, story_prefix)):
                     next_url = cand
                     break
 
@@ -584,14 +760,16 @@ def _find_next_prev_links(
             rel = " ".join(a.get("rel") or []).lower()
             label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
             classes = " ".join(a.get("class") or []).lower()
+            has_explicit_cls = any(c in classes for c in explicit_prev_classes)
             is_prev_match = (
                 "prev" in rel
-                or "prev-chapter" in classes
+                or has_explicit_cls
                 or (len(label) <= 50 and bool(prev_label_re.search(label)))
+                or (len(label) <= 120 and bool(re.match(r"^(?:[←«<‹]+\s*)?(?:prev(?:ious)?\s+(?:chapter|part)|cap[ií]tulo\s+anterior)\b", label)))
             )
             if is_prev_match:
-                cand = normalize_url(base_url, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand != base_url and _is_same_story_chapter_url(cand, base_url, story_prefix):
+                cand = normalize_url(clean_base, a.get("href") if isinstance(a.get("href"), str) else None)
+                if cand and cand != clean_base and (has_explicit_cls or _is_same_story_chapter_url(cand, clean_base, story_prefix)):
                     prev_url = cand
                     break
 
@@ -604,7 +782,8 @@ def _collect_chapter_links(
     *,
     link_selector: str | None = None,
 ) -> list[tuple[int, str]]:
-    parsed_cur = urlparse(current_url)
+    clean_cur = clean_entry_url(current_url)
+    parsed_cur = urlparse(clean_cur)
     origin = f"{parsed_cur.scheme}://{parsed_cur.netloc}"
 
     # Determine story path prefix (strip trailing /chapter-N or /N)
@@ -612,17 +791,21 @@ def _collect_chapter_links(
     base_path = re.sub(r"/\d+/?$", "", base_path).rstrip("/")
 
     candidates: list[Tag] = []
+    from_toc_container = False
     if link_selector:
         try:
             candidates = [a for a in soup.select(link_selector) if isinstance(a, Tag)]
+            if candidates:
+                from_toc_container = True
         except Exception:
             candidates = []
 
     if not candidates:
-        for toc_sel in (".chapter-list a", ".toc-list a", ".table-of-contents a", ".chapters a"):
+        for toc_sel in KNOWN_TOC_SELECTORS:
             found = [a for a in soup.select(toc_sel) if isinstance(a, Tag)]
             if len(found) >= 2:
                 candidates = found
+                from_toc_container = True
                 break
 
     if not candidates:
@@ -630,28 +813,34 @@ def _collect_chapter_links(
 
     by_num: dict[int, str] = {}
     url_matched_nums: set[int] = set()
+    seen_toc_urls: set[str] = set()
+    toc_seq = 0
     for a in candidates:
-        if not link_selector and _is_inside_related_widget(a):
+        if not from_toc_container and _is_inside_related_widget(a):
             continue
         href = a.get("href")
         if not isinstance(href, str):
             continue
-        full = normalize_url(current_url, href)
+        full = normalize_url(clean_cur, href)
         if not full or not full.startswith(origin):
             continue
         p = urlparse(full)
         cand_path = p.path.rstrip("/")
 
-        if base_path:
+        if not from_toc_container and base_path:
             # Never treat the bare story root link (e.g. breadcrumb whose title contains "Part 2") as a chapter!
             if cand_path == base_path:
                 continue
             if not cand_path.startswith(base_path + "/"):
                 continue
 
-        # Search only the suffix after base_path so slugs like "/blog/part-2-the-maid-..." never false-match!
-        rel_path = cand_path[len(base_path) :] if (base_path and cand_path.startswith(base_path)) else cand_path
-        m_ch = CHAPTER_NUM_IN_URL_RE.search(rel_path)
+        # Search only the suffix after base_path when not in an explicit TOC container
+        rel_path = (
+            cand_path[len(base_path) :]
+            if (not from_toc_container and base_path and cand_path.startswith(base_path))
+            else cand_path
+        )
+        m_ch = CHAPTER_NUM_IN_SLUG_RE.search(rel_path) if from_toc_container else CHAPTER_NUM_IN_URL_RE.search(rel_path)
         m_st = STORY_ID_CH_RE.search(p.path)
         num: int | None = None
         matched_from_url = False
@@ -662,12 +851,20 @@ def _collect_chapter_links(
             num = int(m_st.group("num"))
             matched_from_url = True
         else:
-            label = a.get_text(" ", strip=True)
-            m_lbl = re.search(r"(?:chapter|part|chương)\s*(\d+)", label, re.IGNORECASE)
+            label = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            m_lbl = re.search(r"(?:chapter|part|chương|cap[ií]tulo)\s*(\d+)", label, re.IGNORECASE)
             if m_lbl:
                 num = int(m_lbl.group(1))
+            elif from_toc_container:
+                m_lead = re.match(r"^\s*0?(\d+)(?:\s*[.|:\-–—]|\s+)", label)
+                if m_lead:
+                    num = int(m_lead.group(1))
+                elif full not in seen_toc_urls:
+                    toc_seq += 1
+                    num = toc_seq
 
         if num is not None and num >= 1:
+            seen_toc_urls.add(full)
             if matched_from_url:
                 if num not in url_matched_nums:
                     by_num[num] = full
@@ -735,7 +932,7 @@ def _try_parse_dailyshort_nextpage(html: str, url: str) -> ParsedStoryMeta | Non
     )
 
 
-def select_builtin_parser_name(url: str) -> str:
+def select_builtin_parser_name(url: str, soup: BeautifulSoup | None = None) -> str:
     parsed = urlparse(url)
     host = parsed.netloc.lower()
     path = parsed.path.lower()
@@ -752,7 +949,121 @@ def select_builtin_parser_name(url: str) -> str:
         return "ahcms"
     if "dailyshort" in host:
         return "dailyshort"
+    if "hadu.io.vn" in host:
+        return "wp_chsp"
+    if "energy-myhealth.com" in host:
+        return "brpro"
+    if "idolsgift.com" in host:
+        return "feji_series"
+    if "feji.io" in host:
+        if soup is not None and soup.select_one(".series-nav__dropdown-list"):
+            return "feji_series"
+        return "feji_inkitt"
+
+    # Structural auto-detection for sister domains running the same CMS templates
+    if soup is not None:
+        if soup.select_one(".inkitt-reader__content, .chapter-picker__sheet-list"):
+            return "feji_inkitt"
+        if soup.select_one(".series-nav__dropdown-list") or (
+            soup.select_one(".module-article-content__body") and soup.select_one(".series-nav")
+        ):
+            return "feji_series"
+        if soup.select_one(".chsp-toc, .chsp-pnnav"):
+            return "wp_chsp"
+        if soup.select_one(".novelcontent, .novelread, #chapterlist.chaps-list"):
+            return "brpro"
+
     return "universal"
+
+
+def _strip_leading_chapter_prefix(title: str) -> str:
+    cleaned = re.sub(
+        r"^\s*(?:chapter|chương|cap[ií]tulo)\s*\d+\s*[:\-–—|]\s*(?:part\s*\d+\s*[:\-–—|]\s*)?",
+        "",
+        title or "",
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned if len(cleaned) >= 4 else title
+
+
+def _strip_site_suffix(title: str, soup: BeautifulSoup) -> str:
+    t = _clean_title(title)
+    site_meta = soup.find("meta", attrs={"property": "og:site_name"})
+    if isinstance(site_meta, Tag) and isinstance(site_meta.get("content"), str):
+        site_name = site_meta["content"].strip()
+        if site_name:
+            t = re.sub(rf"\s*[-–—|]\s*{re.escape(site_name)}\s*$", "", t, flags=re.IGNORECASE).strip() or t
+    return t
+
+
+def _extract_brpro_book_url(soup: BeautifulSoup, current_url: str) -> str | None:
+    parsed_cur = urlparse(current_url)
+    origin = f"{parsed_cur.scheme}://{parsed_cur.netloc}"
+    # If already on /book/<id>, no redirect needed
+    if BRPRO_BOOK_LINK_RE.match(parsed_cur.path):
+        return None
+    for a in soup.find_all("a", href=True):
+        if not isinstance(a, Tag) or _is_inside_related_widget(a):
+            continue
+        href = a.get("href")
+        if not isinstance(href, str):
+            continue
+        full = normalize_url(current_url, href)
+        if not full or not full.startswith(origin):
+            continue
+        if BRPRO_BOOK_LINK_RE.match(urlparse(full).path):
+            return full
+    return None
+
+
+def _extract_canonical_chapter_url(soup: BeautifulSoup, current_url: str) -> str | None:
+    parsed_cur = urlparse(current_url)
+    for attr_name, attr_val in (("property", "og:url"), ("name", "twitter:url")):
+        tag = soup.find("meta", attrs={attr_name: attr_val})
+        if isinstance(tag, Tag) and isinstance(tag.get("content"), str):
+            cand = normalize_url(current_url, tag["content"])
+            if cand:
+                p_cand = urlparse(cand)
+                if p_cand.netloc.lower() == parsed_cur.netloc.lower():
+                    # Align scheme with entry URL (e.g. og:url http:// -> https://)
+                    return urlunparse(
+                        (parsed_cur.scheme, p_cand.netloc, p_cand.path, p_cand.params, p_cand.query, "")
+                    )
+    return None
+
+
+def _extract_brpro_chapter_title(soup: BeautifulSoup, chapter_number: int) -> str:
+    # 1. Breadcrumb span right after the /book/<id> link (e.g. "Capítulo 1 — A Carta Que Destruiu o Mafioso")
+    for a in soup.find_all("a", href=True):
+        if not isinstance(a, Tag) or _is_inside_related_widget(a):
+            continue
+        href = a.get("href")
+        if isinstance(href, str) and BRPRO_BOOK_LINK_RE.match(urlparse(href).path):
+            parent_span = a.parent
+            if isinstance(parent_span, Tag) and parent_span.parent is not None:
+                spans = [s.get_text(" ", strip=True) for s in parent_span.parent.find_all("span", recursive=False)]
+                for sp in reversed(spans):
+                    if re.search(r"\b(?:cap[ií]tulo|chapter|chương)\s*\d+", sp, re.IGNORECASE):
+                        return sp
+
+    # 2. <title>: "<Book Title> - Capítulo 1 — ..."
+    if soup.title and soup.title.string:
+        raw_t = re.sub(r"\s+", " ", soup.title.string).strip()
+        m_cap = re.search(r"((?:cap[ií]tulo|chapter)\s*\d+.*)$", raw_t, re.IGNORECASE)
+        if m_cap:
+            return m_cap.group(1).strip()
+
+    # 3. .novelread h2 stripping leading quoted book title
+    h2 = soup.select_one(".novelread h2")
+    if isinstance(h2, Tag):
+        raw_h2 = re.sub(r"\s+", " ", h2.get_text(" ", strip=True))
+        m_cap = re.search(r"((?:cap[ií]tulo|chapter)\s*\d+.*)$", raw_h2, re.IGNORECASE)
+        if m_cap:
+            return m_cap.group(1).strip()
+        if raw_h2:
+            return raw_h2
+
+    return f"Chapter {chapter_number}"
 
 
 def parse_story_entry(
@@ -761,15 +1072,16 @@ def parse_story_entry(
     *,
     recipe: dict[str, Any] | None = None,
 ) -> ParsedStoryMeta:
+    clean_url = clean_entry_url(url)
     cleaned_html = fix_mojibake(html)
     # Auto-detect DailyShort {{nextpage}} format on any site
-    daily = _try_parse_dailyshort_nextpage(cleaned_html, url)
+    daily = _try_parse_dailyshort_nextpage(cleaned_html, clean_url)
     if daily is not None:
         return daily
 
     soup = BeautifulSoup(cleaned_html, "lxml")
-    parser_name = "ai_recipe" if recipe else select_builtin_parser_name(url)
-    parsed_url = urlparse(url)
+    parser_name = "ai_recipe" if recipe else select_builtin_parser_name(clean_url, soup)
+    parsed_url = urlparse(clean_url)
     origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
 
     # 1. Story title
@@ -785,26 +1097,75 @@ def parse_story_entry(
     if not title and parser_name == "treeiq":
         base_path = re.sub(r"/chapter-\d+/?$", "", parsed_url.path, flags=re.IGNORECASE).rstrip("/")
         for a in soup.select(".breadcrumb a, .breadcrumbs a, nav[aria-label*='breadcrumb' i] a"):
-            href = normalize_url(url, a.get("href") if isinstance(a.get("href"), str) else None)
+            href = normalize_url(clean_url, a.get("href") if isinstance(a.get("href"), str) else None)
             if href and urlparse(href).path.rstrip("/") == base_path and a.get_text(strip=True):
                 title = _clean_title(a.get_text(" ", strip=True))
                 break
 
-    if not title:
-        title = _extract_title_generic(soup)
-    # Strip trailing " - Chapter N" if title came from a chapter page
-    title = re.sub(r"\s*[-:|]\s*(?:chapter|chương|part)\s*\d+.*$", "", title, flags=re.IGNORECASE).strip() or title
+    if not title and parser_name in ("feji_inkitt", "feji_series"):
+        h1 = soup.select_one("h1.module-article-header__title, .inkitt-reader h1, h1")
+        if isinstance(h1, Tag) and h1.get_text(strip=True):
+            title = _strip_site_suffix(h1.get_text(" ", strip=True), soup)
 
-    cover = _extract_cover_image(soup, url)
+    if not title and parser_name == "wp_chsp":
+        h1 = soup.select_one("h1.entry-title, h1")
+        if isinstance(h1, Tag) and h1.get_text(strip=True):
+            title = _strip_leading_chapter_prefix(_strip_site_suffix(h1.get_text(" ", strip=True), soup))
+
+    if not title and parser_name == "brpro":
+        if BRPRO_BOOK_LINK_RE.match(parsed_url.path):
+            h1 = soup.find("h1")
+            if isinstance(h1, Tag) and h1.get_text(strip=True):
+                title = _clean_title(h1.get_text(" ", strip=True))
+        if not title:
+            og = soup.find("meta", attrs={"property": "og:title"})
+            if isinstance(og, Tag) and isinstance(og.get("content"), str) and og["content"].strip():
+                title = _clean_title(og["content"])
+        if not title:
+            for a in soup.find_all("a", href=True):
+                if isinstance(a, Tag) and not _is_inside_related_widget(a):
+                    if BRPRO_BOOK_LINK_RE.match(urlparse(a["href"]).path) and len(a.get_text(strip=True)) >= 8:
+                        title = _clean_title(a.get_text(" ", strip=True))
+                        break
+
+    if not title:
+        raw_generic = _strip_site_suffix(_extract_title_generic(soup), soup)
+        h1 = soup.find("h1")
+        h1_text = _strip_site_suffix(h1.get_text(" ", strip=True), soup) if isinstance(h1, Tag) and h1.get_text(strip=True) else ""
+        # If og:title is just "Chapter 1: ..." while <h1> holds the actual story title, prefer <h1>
+        if h1_text and len(h1_text) >= 8 and CHAPTER_PREFIX_RE.match(raw_generic) and not CHAPTER_PREFIX_RE.match(h1_text):
+            title = h1_text
+        else:
+            title = raw_generic
+
+    # Strip trailing " - Chapter N" / " - Capítulo N" only if meaningful story title remains
+    stripped_trailing = re.sub(
+        r"\s*[-–—:|]\s*(?:chapter|chương|part|cap[ií]tulo)\s*\d+.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    ).strip()
+    if stripped_trailing and not re.match(r"^(?:chapter|chương|part|cap[ií]tulo)\s*\d+$", stripped_trailing, re.IGNORECASE):
+        title = stripped_trailing
+
+    cover = _extract_cover_image(soup, clean_url)
 
     # 2. Discover chapter links & resolve Chapter 1
     link_sel = recipe.get("chapter_link_selector") if recipe else None
-    found_links = _collect_chapter_links(soup, url, link_selector=link_sel)
+    found_links = _collect_chapter_links(soup, clean_url, link_selector=link_sel)
+
+    # BRPro landing/chapter pages link to a dedicated public /book/<id> TOC page
+    toc_url: str | None = None
+    canonical_url: str | None = None
+    if parser_name == "brpro":
+        if not found_links:
+            toc_url = _extract_brpro_book_url(soup, clean_url)
+        canonical_url = _extract_canonical_chapter_url(soup, clean_url)
 
     # Synthesize /chapter-1..N sequence if TreeIQ / AHCMS / recipe pattern detected
-    base_url = re.sub(r"/(?:chapter|chap|part)[-_]?\d+/?$", "", url, flags=re.IGNORECASE).rstrip("/")
+    base_url = re.sub(r"/(?:chapter|chap|part)[-_]?\d+/?$", "", clean_url, flags=re.IGNORECASE).rstrip("/")
     chapter_urls: list[str] = []
-    first_chapter_url = url
+    first_chapter_url = clean_url
 
     if found_links:
         max_num = max(num for num, _ in found_links)
@@ -817,7 +1178,7 @@ def parse_story_entry(
             chapter_urls = [u for _, u in found_links]
         first_chapter_url = chapter_urls[0]
     elif recipe and recipe.get("first_chapter_url"):
-        resolved_first = normalize_url(url, recipe["first_chapter_url"])
+        resolved_first = normalize_url(clean_url, recipe["first_chapter_url"])
         if resolved_first:
             first_chapter_url = resolved_first
             chapter_urls = [resolved_first]
@@ -839,13 +1200,15 @@ def parse_story_entry(
             first_chapter_url = f"{origin}{first_path}"
             chapter_urls = [first_chapter_url]
 
-    # Check if there is a "Start Reading" button on a cover page
-    if not chapter_urls:
+    # Check if there is a "Start Reading" button on a cover page (skip recommendation/related widgets!)
+    if not chapter_urls and not toc_url:
         for a in soup.find_all("a", href=True):
+            if not isinstance(a, Tag) or _is_inside_related_widget(a):
+                continue
             label = a.get_text(" ", strip=True).lower()
-            if re.search(r"\b(start reading|read now|chapter 1|đọc từ đầu|bắt đầu đọc)\b", label):
-                cand = normalize_url(url, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand.startswith(origin) and cand != url:
+            if re.search(r"\b(start reading|read now|leia agora|chapter 1|đọc từ đầu|bắt đầu đọc)\b", label):
+                cand = normalize_url(clean_url, a.get("href") if isinstance(a.get("href"), str) else None)
+                if cand and cand.startswith(origin) and cand != clean_url:
                     first_chapter_url = cand
                     chapter_urls = [cand]
                     break
@@ -862,7 +1225,7 @@ def parse_story_entry(
                 chapter_urls = [f"{base_url}/chapter-{n}" for n in range(1, detected + 1)]
                 first_chapter_url = chapter_urls[0]
 
-    is_single_page = len(chapter_urls) == 0 and (total_chapters is None or total_chapters <= 1)
+    is_single_page = len(chapter_urls) == 0 and toc_url is None and (total_chapters is None or total_chapters <= 1)
 
     return ParsedStoryMeta(
         title=title,
@@ -874,6 +1237,8 @@ def parse_story_entry(
         cover_image_url=cover,
         is_single_page=is_single_page,
         parser_name=parser_name,
+        toc_url=toc_url,
+        canonical_url=canonical_url,
     )
 
 
@@ -884,8 +1249,12 @@ def parse_chapter_page(
     *,
     recipe: dict[str, Any] | None = None,
 ) -> ParsedChapter:
+    clean_url = clean_entry_url(url)
     cleaned_html = fix_mojibake(html)
     soup = BeautifulSoup(cleaned_html, "lxml")
+    parser_name = "ai_recipe" if recipe else select_builtin_parser_name(clean_url, soup)
+
+    is_paywalled = _is_brpro_paywalled_chapter(soup)
 
     container_sels = (
         [recipe["content_container_selector"]] + DEFAULT_CONTENT_SELECTORS
@@ -895,7 +1264,7 @@ def parse_chapter_page(
     remove_sels = list(recipe.get("remove_selectors") or []) if recipe else []
 
     elements, featured = extract_content_elements(
-        soup, url, container_selectors=container_sels, remove_selectors=remove_sels
+        soup, clean_url, container_selectors=container_sels, remove_selectors=remove_sels
     )
 
     ch_title = ""
@@ -906,6 +1275,29 @@ def parse_chapter_page(
                 ch_title = el.get_text(" ", strip=True)
         except Exception:
             pass
+
+    if not ch_title and parser_name == "feji_inkitt":
+        ch_h = soup.select_one(".inkitt-reader__chapter-title")
+        if isinstance(ch_h, Tag) and ch_h.get_text(strip=True):
+            raw_t = re.sub(r"\s+", " ", ch_h.get_text(" ", strip=True))
+            ch_title = re.sub(r"^\s*\d+\s*\|\s*", "", raw_t).strip()
+
+    if not ch_title and parser_name == "feji_series":
+        # Prefer leading "PART N: Subtitle" line inside body if present (clean chapter title!)
+        if elements and elements[0].type in ("text", "heading") and elements[0].text and len(elements[0].text) <= 140:
+            m_lead = PART_MARKER_RE.match(elements[0].text)
+            if m_lead:
+                sub = m_lead.group(2).strip(" :-–—")
+                ch_title = f"Chapter {chapter_number} - {sub}" if sub else f"Chapter {chapter_number}"
+                elements = elements[1:]
+        if not ch_title:
+            og = soup.find("meta", attrs={"property": "og:title"})
+            if isinstance(og, Tag) and isinstance(og.get("content"), str) and og["content"].strip():
+                ch_title = _clean_title(og["content"])
+
+    if not ch_title and parser_name == "brpro":
+        ch_title = _extract_brpro_chapter_title(soup, chapter_number)
+
     if not ch_title:
         h = soup.find(["h1", "h2"])
         ch_title = h.get_text(" ", strip=True) if isinstance(h, Tag) else f"Chapter {chapter_number}"
@@ -920,7 +1312,7 @@ def parse_chapter_page(
 
     next_url, next_disabled, prev_url = _find_next_prev_links(
         soup,
-        url,
+        clean_url,
         next_selector=recipe.get("next_chapter_selector") if recipe else None,
         prev_selector=recipe.get("prev_chapter_selector") if recipe else None,
         next_disabled_selector=recipe.get("next_disabled_selector") if recipe else None,
@@ -929,10 +1321,11 @@ def parse_chapter_page(
     return ParsedChapter(
         chapter_number=chapter_number,
         title=ch_title,
-        source_url=url,
+        source_url=clean_url,
         elements=elements,
         featured_image_url=featured,
         next_url=next_url,
         next_disabled=next_disabled,
         prev_url=prev_url,
+        is_paywalled=is_paywalled,
     )
