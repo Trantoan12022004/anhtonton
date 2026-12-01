@@ -3,6 +3,11 @@ from typing import Any
 import httpx
 
 from app.core.config import get_settings
+from app.core.meta_rate_guard import (
+    ensure_token_ready,
+    inspect_response_usage,
+    record_meta_error,
+)
 
 CANDIDATE_INSIGHTS_METRICS = [
     "page_post_engagements",
@@ -22,6 +27,9 @@ class MetaGraphError(Exception):
         subcode: int | None = None,
         error_type: str | None = None,
         status_code: int | None = None,
+        *,
+        is_rate_limit: bool = False,
+        retry_after_seconds: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -29,6 +37,8 @@ class MetaGraphError(Exception):
         self.subcode = subcode
         self.error_type = error_type
         self.status_code = status_code
+        self.is_rate_limit = is_rate_limit
+        self.retry_after_seconds = retry_after_seconds
 
     @property
     def is_auth_error(self) -> bool:
@@ -113,6 +123,7 @@ class MetaGraphClient:
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        ensure_token_ready(token)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.request(
@@ -127,7 +138,12 @@ class MetaGraphClient:
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi gọi Meta Graph API: {exc}") from exc
 
-        return self._raise_for_meta_error(response)
+        inspect_response_usage(token, response.headers)
+        try:
+            return self._raise_for_meta_error(response)
+        except MetaGraphError as exc:
+            record_meta_error(token, exc)
+            raise
 
     async def fetch_system_user(self, token: str) -> MetaSystemUser:
         payload = await self._request(
