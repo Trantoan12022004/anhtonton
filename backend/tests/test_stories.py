@@ -653,3 +653,99 @@ def test_treeiq_part2_slug_breadcrumb_and_related_next_morning_card_regressions(
             ]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_long_story_title_over_255_chars_truncates_cms_search_and_titles(tmp_path: Path) -> None:
+    from app.modules.stories.cms_client import (
+        CMS_MAX_FIELD_LEN,
+        CMS_MAX_SEARCH_LEN,
+        choose_unique_series_name_and_slug,
+        truncate_cms_text,
+    )
+
+    long_title = (
+        "THE PRINCE THOUGHT HIS WIFE'S DEATH HAD LEFT HIM WITH ONLY ONE PRECIOUS MEMORY: "
+        "THEIR BABY DAUGHTER. THEN HIS LITTLE GIRL CRAWLED TOWARD A POOR MAID AND CALLED HER "
+        '"MAMA" IN FRONT OF TWELVE PRINCESSES. BUT THE REAL SHOCK CAME WHEN THE QUEEN RECOGNIZED '
+        "THE HANDWRITING ON THE MAID'S HANDKERCHIEF—IT WAS HER DEAD DAUGHTER'S."
+    )
+    assert len(long_title) > 255
+
+    trimmed_search = truncate_cms_text(long_title, CMS_MAX_SEARCH_LEN)
+    assert len(trimmed_search) <= CMS_MAX_SEARCH_LEN
+    assert not trimmed_search.endswith(" ")
+
+    # Even when colliding with an existing series of the same truncated name, "(2)" stays <= 255
+    u1, s1 = choose_unique_series_name_and_slug(long_title, [])
+    assert len(u1) <= CMS_MAX_FIELD_LEN
+    u2, s2 = choose_unique_series_name_and_slug(long_title, [{"name": u1, "slug": s1}])
+    assert u2.endswith(" (2)")
+    assert len(u2) <= CMS_MAX_FIELD_LEN
+    assert s2.endswith("-2")
+
+    base = "https://breakingreport.treeiq.biz/blog/his-front-maid-wife-long-slug"
+    ch1_html = f"""
+      <html><head><meta property="og:title" content='{long_title}' /></head>
+      <body>
+        <nav aria-label="Breadcrumb">
+          <a href="/">Home</a>
+          <a href="{base}">{long_title}</a>
+        </nav>
+        <h1>Chapter 1 - The Beginning</h1>
+        <article><p>First paragraph of the royal drama story.</p><p>Second paragraph with rich details.</p></article>
+      </body></html>
+    """
+
+    class StrictLengthCmsClient(FakeCmsClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.search_queries: list[str] = []
+
+        async def search_series(self, api_base_url: str, token: str, query_text: str | None = None):
+            q = (query_text or "").strip()
+            self.search_queries.append(q)
+            if len(q) > 255:
+                raise CmsApiError("HTTP 422: The search may not be greater than 255 characters.", status_code=422)
+            return self.existing_series
+
+        async def create_series(self, api_base_url: str, token: str, payload: dict[str, Any]):
+            assert len(payload["title"]) <= 255
+            assert len(payload["slug"]) <= 200
+            return await super().create_series(api_base_url, token, payload)
+
+        async def create_chapter_posts(self, api_base_url: str, token: str, payload: dict[str, Any]):
+            assert len(payload["title"]) <= 255
+            return await super().create_chapter_posts(api_base_url, token, payload)
+
+    fetcher = FakeFetcher({f"{base}/chapter-1": ch1_html, base: ch1_html})
+    agy = FakeAgyHelper()
+    cms = StrictLengthCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "api_base_url": "https://vmteasyaz.feji.io/api",
+                    "api_token": "tok_cms_strict_255",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            res = client.post(
+                "/api/v1/stories/scrape-and-publish?inline=true",
+                json={"url": f"{base}/chapter-1", "delay_seconds": 0.0, "upload_images_to_cdn": False},
+            )
+            assert res.status_code == 200, res.text
+            out = res.json()
+            assert out["status"] == "published", out
+            assert out["verified"] is True
+            assert len(cms.search_queries) == 1
+            assert 0 < len(cms.search_queries[0]) <= 255
+            assert len(cms.created_series_calls[0]["title"]) <= 255
+            assert len(cms.created_post_payloads[0]["title"]) <= 255
+    finally:
+        app.dependency_overrides.clear()

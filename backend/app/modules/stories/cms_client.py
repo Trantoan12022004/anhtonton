@@ -10,6 +10,12 @@ import httpx
 from app.core.config import get_settings
 from app.modules.stories.parsers import format_cms_chapter_marker, slugify
 
+CMS_MAX_FIELD_LEN = 255
+CMS_MAX_SEARCH_LEN = 200
+CMS_MAX_TITLE_LEN = 240
+CMS_MAX_SEO_TITLE_LEN = 160
+CMS_MAX_SLUG_LEN = 200
+
 
 class CmsApiError(Exception):
     def __init__(self, message: str, status_code: int | None = None, uncertain: bool = False) -> None:
@@ -17,6 +23,39 @@ class CmsApiError(Exception):
         self.message = message
         self.status_code = status_code
         self.uncertain = uncertain
+
+
+def truncate_cms_text(text: str | None, max_len: int) -> str:
+    """Safely trim CMS text fields on word boundaries so Laravel max:255 rules never fail."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if max_len <= 0 or len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len]
+    # Prefer breaking on a whitespace boundary if it preserves most of the text
+    last_space = cut.rfind(" ")
+    if last_space >= int(max_len * 0.6):
+        cut = cut[:last_space]
+    cut = cut.rstrip(" ,;:-–—|")
+    return cut or cleaned[:max_len].strip()
+
+
+def _sanitize_cms_payload_lengths(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    if isinstance(out.get("title"), str):
+        out["title"] = truncate_cms_text(out["title"], CMS_MAX_FIELD_LEN)
+    if isinstance(out.get("name"), str):
+        out["name"] = truncate_cms_text(out["name"], CMS_MAX_FIELD_LEN)
+    if isinstance(out.get("slug"), str):
+        out["slug"] = out["slug"].strip()[:CMS_MAX_SLUG_LEN].strip("-")
+    if isinstance(out.get("permalink"), str):
+        out["permalink"] = out["permalink"].strip()[:CMS_MAX_SLUG_LEN].strip("-")
+    if isinstance(out.get("seo_title"), str):
+        out["seo_title"] = truncate_cms_text(out["seo_title"], CMS_MAX_SEO_TITLE_LEN)
+    if isinstance(out.get("seo_description"), str):
+        out["seo_description"] = truncate_cms_text(out["seo_description"], CMS_MAX_FIELD_LEN)
+    if isinstance(out.get("seokeyword"), str):
+        out["seokeyword"] = truncate_cms_text(out["seokeyword"], CMS_MAX_FIELD_LEN)
+    return out
 
 
 def _normalize_compare(text: str) -> str:
@@ -97,10 +136,14 @@ def build_seo_metadata(title: str, chapters: list[dict[str, Any]]) -> dict[str, 
             if el.get("type") == "text" and el.get("text"):
                 teaser = str(el["text"]).strip()
                 break
-    seo_title = title[:160]
-    seo_desc = (teaser[:155] + "...") if len(teaser) > 158 else (teaser or f"Read {title} full chapters online.")
+    seo_title = truncate_cms_text(title, CMS_MAX_SEO_TITLE_LEN)
+    seo_desc = (
+        (teaser[:155] + "...")
+        if len(teaser) > 158
+        else (teaser or truncate_cms_text(f"Read {seo_title} full chapters online.", 200))
+    )
     words = [w for w in re.findall(r"[a-zA-Z0-9]+", title.lower()) if len(w) >= 4]
-    keywords = ", ".join(dict.fromkeys(words[:8])) or "story, chapter, novel"
+    keywords = truncate_cms_text(", ".join(dict.fromkeys(words[:8])) or "story, chapter, novel", CMS_MAX_FIELD_LEN)
     return {
         "seo_title": seo_title,
         "seo_description": seo_desc,
@@ -115,7 +158,7 @@ def choose_unique_series_name_and_slug(
     existing_names = {_normalize_compare(str(s.get("name") or s.get("title") or "")) for s in existing_series}
     existing_slugs = {str(s.get("slug") or "").strip().lower() for s in existing_series if s.get("slug")}
 
-    base_title = desired_title.strip() or "Untitled Story"
+    base_title = truncate_cms_text(desired_title, CMS_MAX_TITLE_LEN) or "Untitled Story"
     base_slug = slugify(base_title)
 
     if _normalize_compare(base_title) not in existing_names and base_slug not in existing_slugs:
@@ -123,7 +166,9 @@ def choose_unique_series_name_and_slug(
 
     suffix = 2
     while True:
-        cand_title = f"{base_title} ({suffix})"
+        suffix_text = f" ({suffix})"
+        trimmed_base = truncate_cms_text(base_title, CMS_MAX_FIELD_LEN - len(suffix_text))
+        cand_title = f"{trimmed_base}{suffix_text}"
         cand_slug = f"{base_slug}-{suffix}"
         if _normalize_compare(cand_title) not in existing_names and cand_slug not in existing_slugs:
             return cand_title, cand_slug
@@ -148,6 +193,17 @@ class CmsApiClient:
             raise CmsApiError(f"HTTP {resp.status_code}: {msg}", status_code=resp.status_code)
         if resp.status_code == 422:
             msg = (data.get("message") if isinstance(data, dict) else None) or resp.text[:300]
+            if isinstance(data, dict) and isinstance(data.get("errors"), dict):
+                field_details: list[str] = []
+                for field_name, errs in data["errors"].items():
+                    if isinstance(errs, list) and errs:
+                        field_details.append(f"{field_name}: {errs[0]}")
+                    elif isinstance(errs, str):
+                        field_details.append(f"{field_name}: {errs}")
+                if field_details:
+                    detail_joined = "; ".join(field_details[:3])
+                    if detail_joined not in str(msg):
+                        msg = f"{msg} ({detail_joined})"
             raise CmsApiError(
                 f"HTTP 422 dữ liệu bị CMS từ chối (kiểm tra tiêu đề/category/tags/series): {msg}",
                 status_code=422,
@@ -212,16 +268,18 @@ class CmsApiClient:
     async def search_series(
         self, api_base_url: str, token: str, query_text: str | None = None
     ) -> list[dict[str, Any]]:
-        params = {"search": query_text.strip()} if query_text and query_text.strip() else None
+        safe_q = truncate_cms_text(query_text, CMS_MAX_SEARCH_LEN) if query_text and query_text.strip() else ""
+        params = {"search": safe_q} if safe_q else None
         return await self._fetch_all_pages(api_base_url, token, "series", params=params)
 
     async def create_series(
         self, api_base_url: str, token: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         base = normalize_api_base_url(api_base_url)
+        safe_payload = _sanitize_cms_payload_lengths(payload)
         try:
             async with httpx.AsyncClient(timeout=30.0, headers=self._headers(token)) as client:
-                resp = await client.post(f"{base}/series", json=payload)
+                resp = await client.post(f"{base}/series", json=safe_payload)
         except httpx.HTTPError as exc:
             raise CmsApiError(f"Lỗi mạng khi tạo Series (POST /series): {exc}", uncertain=True) from exc
         data = self._parse_json(resp, is_write=True)
@@ -233,9 +291,10 @@ class CmsApiClient:
         self, api_base_url: str, token: str, payload: dict[str, Any]
     ) -> list[dict[str, Any]]:
         base = normalize_api_base_url(api_base_url)
+        safe_payload = _sanitize_cms_payload_lengths(payload)
         try:
             async with httpx.AsyncClient(timeout=60.0, headers=self._headers(token)) as client:
-                resp = await client.post(f"{base}/posts", json=payload)
+                resp = await client.post(f"{base}/posts", json=safe_payload)
         except httpx.HTTPError as exc:
             raise CmsApiError(
                 f"Lỗi mạng / timeout khi gọi POST /posts (trạng thái ghi chưa rõ): {exc}",
