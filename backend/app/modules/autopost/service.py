@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.meta_rate_guard import meta_rate_guard
 from app.core.security import decrypt_secret
 from app.modules.analytics import service as analytics_service
 from app.modules.analytics.models import FbPageGroup, FbPageState, FbReel
@@ -19,6 +20,7 @@ from app.modules.autopost.publisher import (
     MetaReelsPublisher,
     classify_publish_error,
     get_reels_publisher,
+    should_halt_campaign,
 )
 from app.modules.autopost.schemas import (
     AutoPostCampaignCreateRequest,
@@ -96,8 +98,11 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
             default_top_views_limit=3,
             default_comment_enabled=True,
             default_comment_prefix="FULL STORY",
-            delay_min_seconds=20,
-            delay_max_seconds=45,
+            delay_min_seconds=60,
+            delay_max_seconds=120,
+            comment_delay_min_seconds=30,
+            comment_delay_max_seconds=60,
+            max_posts_per_token_per_hour=8,
         )
         db.add(row)
         db.commit()
@@ -114,6 +119,9 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         default_comment_prefix=s.default_comment_prefix,
         delay_min_seconds=s.delay_min_seconds,
         delay_max_seconds=s.delay_max_seconds,
+        comment_delay_min_seconds=s.comment_delay_min_seconds,
+        comment_delay_max_seconds=s.comment_delay_max_seconds,
+        max_posts_per_token_per_hour=s.max_posts_per_token_per_hour,
         updated_at=s.updated_at,
     )
 
@@ -134,6 +142,14 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.delay_max_seconds = payload.delay_max_seconds
     if s.delay_max_seconds < s.delay_min_seconds:
         s.delay_max_seconds = s.delay_min_seconds
+    if payload.comment_delay_min_seconds is not None:
+        s.comment_delay_min_seconds = payload.comment_delay_min_seconds
+    if payload.comment_delay_max_seconds is not None:
+        s.comment_delay_max_seconds = payload.comment_delay_max_seconds
+    if s.comment_delay_max_seconds < s.comment_delay_min_seconds:
+        s.comment_delay_max_seconds = s.comment_delay_min_seconds
+    if payload.max_posts_per_token_per_hour is not None:
+        s.max_posts_per_token_per_hour = payload.max_posts_per_token_per_hour
     s.updated_at = _utcnow()
     db.commit()
     db.refresh(s)
@@ -887,7 +903,13 @@ def _serialize_campaign(db: Session, camp: AutoPostCampaign) -> AutoPostCampaign
     )
 
 
-def _refresh_campaign_counters(db: Session, campaign_id: int, *, force_done: bool = False) -> None:
+def _refresh_campaign_counters(
+    db: Session,
+    campaign_id: int,
+    *,
+    force_done: bool = False,
+    allow_complete: bool = True,
+) -> None:
     camp = db.get(AutoPostCampaign, campaign_id)
     if camp is None:
         return
@@ -909,7 +931,7 @@ def _refresh_campaign_counters(db: Session, campaign_id: int, *, force_done: boo
     if camp.status == "cancelled":
         if camp.finished_at is None:
             camp.finished_at = _utcnow()
-    elif active_c == 0 or force_done:
+    elif force_done or (allow_complete and active_c == 0):
         if ok_c == len(items) and len(items) > 0:
             camp.status = "completed"
         elif ok_c > 0:
@@ -921,7 +943,79 @@ def _refresh_campaign_counters(db: Session, campaign_id: int, *, force_done: boo
     db.commit()
 
 
-# --- Execution Worker (Always releases SQLite write locks BEFORE Meta HTTP awaits) ---
+def compute_token_hourly_wait_seconds(
+    db: Session,
+    token_id: int,
+    limit_per_hour: int,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Return how many seconds a Token must wait before publishing again under its hourly cap."""
+    if limit_per_hour <= 0:
+        return 0
+    ref_now = _ensure_utc(now) or _utcnow()
+    window_start = ref_now - timedelta(hours=1)
+    recent_times = list(
+        db.execute(
+            select(AutoPostItem.published_at)
+            .where(
+                AutoPostItem.token_id == token_id,
+                AutoPostItem.status == "published",
+                AutoPostItem.published_at.is_not(None),
+                AutoPostItem.published_at >= window_start,
+            )
+            .order_by(AutoPostItem.published_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    normalized = [t for t in (_ensure_utc(ts) for ts in recent_times) if t is not None and t >= window_start]
+    if len(normalized) < limit_per_hour:
+        return 0
+    # Wait until the oldest counted post exits the rolling 60-minute window
+    oldest_counted = normalized[len(normalized) - limit_per_hour]
+    release_at = oldest_counted + timedelta(hours=1)
+    return max(1, int((release_at - ref_now).total_seconds()))
+
+
+async def _cancellable_sleep(
+    campaign_id: int,
+    total_seconds: float,
+    session_factory: sessionmaker,
+) -> bool:
+    """Sleep in short slices while checking if the campaign was cancelled. Returns False if cancelled."""
+    remaining = max(0.0, float(total_seconds))
+    while remaining > 0:
+        step = min(5.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+        with session_factory() as db:
+            camp = db.get(AutoPostCampaign, campaign_id)
+            if camp is None or camp.status == "cancelled":
+                return False
+    return True
+
+
+def _halt_remaining_campaign_items(db: Session, campaign_id: int, reason: str) -> None:
+    pending = (
+        db.execute(
+            select(AutoPostItem).where(
+                AutoPostItem.campaign_id == campaign_id,
+                AutoPostItem.status == "pending",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now = _utcnow()
+    for rem in pending:
+        rem.status = "skipped"
+        rem.error_type = "token_error"
+        rem.error_message = reason
+        rem.updated_at = now
+
+
+# --- Execution Worker (2-Phase: Publish All Reels first -> Post First Comments second) ---
 
 
 async def run_campaign_by_id(
@@ -939,6 +1033,7 @@ async def run_campaign_by_id(
             camp = db.get(AutoPostCampaign, campaign_id)
             if camp is None or camp.status in ("cancelled", "completed"):
                 return
+            settings = get_or_create_settings(db)
             camp.status = "running"
             camp.started_at = camp.started_at or _utcnow()
             camp.finished_at = None
@@ -949,6 +1044,9 @@ async def run_campaign_by_id(
             comment_prefix = camp.comment_prefix or "FULL STORY"
             delay_min = max(0, int(camp.delay_min_seconds))
             delay_max = max(delay_min, int(camp.delay_max_seconds))
+            comment_delay_min = max(0, int(settings.comment_delay_min_seconds))
+            comment_delay_max = max(comment_delay_min, int(settings.comment_delay_max_seconds))
+            max_posts_per_hour = max(0, int(settings.max_posts_per_token_per_hour))
             item_ids = list(
                 db.execute(
                     select(AutoPostItem.id)
@@ -964,13 +1062,21 @@ async def run_campaign_by_id(
             db.commit()
 
         locked_token_ids_this_run: set[int] = set()
+        pending_comments: list[dict[str, Any]] = []
+        halted_by_circuit_breaker = False
 
+        # ===================== PHASE 1: PUBLISH ALL REELS =====================
         for idx, item_id in enumerate(item_ids):
-            # Jitter delay between pages (skip before first item or in inline test mode)
+            if halted_by_circuit_breaker:
+                break
+
+            # Natural jitter delay between pages (skip before first item or in inline test mode)
             if idx > 0 and not skip_delays and delay_max > 0:
                 wait_s = random.uniform(delay_min, delay_max)
                 if wait_s > 0:
-                    await asyncio.sleep(wait_s)
+                    still_active = await _cancellable_sleep(campaign_id, wait_s, session_factory)
+                    if not still_active:
+                        return
 
             # Check cancellation & prepare item credentials in a short DB session (commit BEFORE HTTP!)
             need_download_url: str | None = None
@@ -979,6 +1085,7 @@ async def run_campaign_by_id(
             need_download_ci_id: int | None = None
             existing_caption: str = ""
             existing_ch1: str = ""
+            hourly_wait_seconds = 0
 
             with session_factory() as db:
                 camp = db.get(AutoPostCampaign, campaign_id)
@@ -993,7 +1100,7 @@ async def run_campaign_by_id(
                     it.status = "skipped"
                     it.error_message = "Fanpage không còn tồn tại trong hệ thống."
                     db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
                 page = pages[0]
                 st = db.execute(
@@ -1004,7 +1111,7 @@ async def run_campaign_by_id(
                     it.status = "skipped"
                     it.error_message = eff.lock_reason or f"Page đang ở trạng thái: {eff.label}."
                     db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
                 if token_group_id is None:
@@ -1012,7 +1119,7 @@ async def run_campaign_by_id(
                     it.error_type = "token_error"
                     it.error_message = "Chiến dịch chưa chọn Nhóm Token."
                     db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
                 lnk, grp_err = _pick_token_link_for_page_in_group(page, token_group_id)
@@ -1021,7 +1128,7 @@ async def run_campaign_by_id(
                     it.error_type = "token_error"
                     it.error_message = grp_err or "Token trong Nhóm này đã bị khóa lỗi."
                     db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
                 page_token = decrypt_secret(lnk.encrypted_page_access_token)
@@ -1033,6 +1140,12 @@ async def run_campaign_by_id(
                 caption_used = it.caption_used
                 comment_text = it.comment_text
                 content_item_id = it.content_item_id
+
+                # Check per-token rolling 60-minute Auto-Wait quota (default 8 posts/hour)
+                if not skip_delays and max_posts_per_hour > 0:
+                    hourly_wait_seconds = compute_token_hourly_wait_seconds(
+                        db, token_id, max_posts_per_hour
+                    )
 
                 if not video_path_str or not video_path.is_file():
                     reel_obj = db.get(FbReel, it.reel_id) if it.reel_id is not None else None
@@ -1055,7 +1168,7 @@ async def run_campaign_by_id(
                         it.error_type = "transient"
                         it.error_message = "Không tìm thấy file video gốc trên ổ đĩa và không có link Reel để tự tải lại."
                         db.commit()
-                        _refresh_campaign_counters(db, campaign_id)
+                        _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                         continue
 
                 it.token_id = token_id
@@ -1064,6 +1177,37 @@ async def run_campaign_by_id(
                 it.error_message = None
                 it.updated_at = _utcnow()
                 db.commit()
+
+            # ---- Auto-Wait if Token reached hourly cap (default 8 posts/hour) ----
+            if hourly_wait_seconds > 0 and not skip_delays:
+                still_active = await _cancellable_sleep(
+                    campaign_id,
+                    hourly_wait_seconds + random.uniform(10.0, 30.0),
+                    session_factory,
+                )
+                if not still_active:
+                    return
+
+            # ---- Also honor Meta Usage > 70% cooldown before sending HTTP ----
+            guard_cd = meta_rate_guard.get_cooldown(page_token)
+            if guard_cd is not None:
+                err_short = f"[Meta #613] {guard_cd.reason}"
+                with session_factory() as db:
+                    it = db.get(AutoPostItem, item_id)
+                    if it is not None:
+                        it.status = "skipped"
+                        it.error_type = "token_error"
+                        it.error_message = err_short
+                        it.updated_at = _utcnow()
+                    _halt_remaining_campaign_items(
+                        db,
+                        campaign_id,
+                        f"Dừng khẩn cấp chiến dịch do Meta Usage > 70% / Circuit Breaker ({err_short}).",
+                    )
+                    db.commit()
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                halted_by_circuit_breaker = True
+                break
 
             # ---- Auto-download video via Reels Downloader API if missing on disk (NO open DB tx!) ----
             if need_download_url:
@@ -1083,7 +1227,7 @@ async def run_campaign_by_id(
                             it.error_message = f"Không tự tải được video Reels: {exc}"
                             it.updated_at = _utcnow()
                             db.commit()
-                        _refresh_campaign_counters(db, campaign_id)
+                        _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
                 with session_factory() as db:
@@ -1127,6 +1271,7 @@ async def run_campaign_by_id(
             except MetaGraphError as exc:
                 err_kind = classify_publish_error(exc)
                 err_short = exc.format_short()
+                halt_now = should_halt_campaign(exc)
                 with session_factory() as db:
                     it = db.get(AutoPostItem, item_id)
                     if it is not None:
@@ -1134,7 +1279,7 @@ async def run_campaign_by_id(
                         it.error_type = err_kind
                         it.error_message = err_short
                         it.updated_at = _utcnow()
-                    if err_kind == "token_error":
+                    if err_kind == "token_error" or halt_now:
                         tok = db.get(FbToken, token_id)
                         if tok is not None:
                             tok.is_locked = True
@@ -1144,6 +1289,12 @@ async def run_campaign_by_id(
                             tok.lock_reason = f"Lỗi đăng Reels: {err_short}"
                             tok.last_error = err_short
                         locked_token_ids_this_run.add(token_id)
+                        if halt_now:
+                            _halt_remaining_campaign_items(
+                                db,
+                                campaign_id,
+                                f"Dừng khẩn cấp toàn bộ chiến dịch do Circuit Breaker từ Meta ({err_short}) để bảo vệ BM.",
+                            )
                         db.commit()
                     elif err_kind == "page_error":
                         db.commit()
@@ -1152,7 +1303,10 @@ async def run_campaign_by_id(
                         )
                     else:
                         db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                if halt_now:
+                    halted_by_circuit_breaker = True
+                    break
                 continue
             except Exception as exc:
                 with session_factory() as db:
@@ -1163,27 +1317,10 @@ async def run_campaign_by_id(
                         it.error_message = str(exc)
                         it.updated_at = _utcnow()
                         db.commit()
-                    _refresh_campaign_counters(db, campaign_id)
+                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                 continue
 
-            # ---- Optional First Comment (e.g. "FULL STORY: <first_chapter_url>") ----
-            comment_id: str | None = None
-            comment_err: str | None = None
-            if comment_text and comment_text.strip():
-                try:
-                    comment_id = await pub.post_first_comment(
-                        page_token,
-                        pub_res.fb_reel_id,
-                        comment_text.strip(),
-                        fb_page_id=fb_page_id,
-                        fb_post_id=pub_res.fb_post_id,
-                    )
-                except MetaGraphError as exc:
-                    comment_err = exc.format_short()
-                except Exception as exc:
-                    comment_err = str(exc)
-
-            # ---- Persist Publish Success + 1-Video-1-Page Ownership + 5h Page Cooldown ----
+            # ---- Persist Publish Success + 1-Video-1-Page Ownership + Page Cooldown ----
             now = _utcnow()
             with session_factory() as db:
                 it = db.get(AutoPostItem, item_id)
@@ -1191,8 +1328,6 @@ async def run_campaign_by_id(
                     it.status = "published"
                     it.fb_reel_id = pub_res.fb_reel_id
                     it.permalink_url = pub_res.permalink_url
-                    it.comment_id = comment_id
-                    it.comment_error = comment_err
                     it.published_at = now
                     it.updated_at = now
 
@@ -1217,7 +1352,85 @@ async def run_campaign_by_id(
                         reason=f"Nghỉ giãn cách {cooldown_hours:g}h sau khi đăng Reels.",
                     )
 
-                _refresh_campaign_counters(db, campaign_id)
+                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+
+            # Queue First Comment for Phase 2 (after ALL Reels in Phase 1 have finished publishing)
+            if comment_text and comment_text.strip():
+                pending_comments.append(
+                    {
+                        "item_id": item_id,
+                        "token_id": token_id,
+                        "page_token": page_token,
+                        "fb_page_id": fb_page_id,
+                        "fb_reel_id": pub_res.fb_reel_id,
+                        "fb_post_id": pub_res.fb_post_id,
+                        "comment_text": comment_text.strip(),
+                    }
+                )
+
+        # ===================== PHASE 2: POST FIRST COMMENTS =====================
+        if not halted_by_circuit_breaker and pending_comments:
+            for c_task in pending_comments:
+                if c_task["token_id"] in locked_token_ids_this_run:
+                    with session_factory() as db:
+                        it = db.get(AutoPostItem, c_task["item_id"])
+                        if it is not None:
+                            it.comment_error = "Bỏ qua bình luận do Token đã bị khóa Circuit Breaker."
+                            it.updated_at = _utcnow()
+                            db.commit()
+                    continue
+
+                with session_factory() as db:
+                    camp = db.get(AutoPostCampaign, campaign_id)
+                    if camp is None or camp.status == "cancelled":
+                        return
+
+                # Natural delay before each comment in Phase 2 (default 30–60s)
+                if not skip_delays and comment_delay_max > 0:
+                    c_wait = random.uniform(comment_delay_min, comment_delay_max)
+                    if c_wait > 0:
+                        still_active = await _cancellable_sleep(campaign_id, c_wait, session_factory)
+                        if not still_active:
+                            return
+
+                comment_id: str | None = None
+                comment_err: str | None = None
+                halt_comment_phase = False
+                try:
+                    comment_id = await pub.post_first_comment(
+                        c_task["page_token"],
+                        c_task["fb_reel_id"],
+                        c_task["comment_text"],
+                        fb_page_id=c_task["fb_page_id"],
+                        fb_post_id=c_task["fb_post_id"],
+                    )
+                except MetaGraphError as exc:
+                    comment_err = exc.format_short()
+                    if should_halt_campaign(exc):
+                        halt_comment_phase = True
+                except Exception as exc:
+                    comment_err = str(exc)
+
+                with session_factory() as db:
+                    it = db.get(AutoPostItem, c_task["item_id"])
+                    if it is not None:
+                        it.comment_id = comment_id
+                        it.comment_error = comment_err
+                        it.updated_at = _utcnow()
+                    if halt_comment_phase:
+                        tok = db.get(FbToken, c_task["token_id"])
+                        if tok is not None:
+                            tok.is_locked = True
+                            tok.status = "locked"
+                            tok.locked_at = _utcnow()
+                            tok.lock_source = "autopost"
+                            tok.lock_reason = f"Lỗi bình luận (Circuit Breaker): {comment_err}"
+                            tok.last_error = comment_err
+                        locked_token_ids_this_run.add(c_task["token_id"])
+                    db.commit()
+
+                if halt_comment_phase:
+                    break
 
         with session_factory() as db:
             _refresh_campaign_counters(db, campaign_id, force_done=True)

@@ -74,6 +74,7 @@ class FakeReelsPublisher:
         self.counter = 0
         self.published_calls: list[dict] = []
         self.comment_calls: list[dict] = []
+        self.event_log: list[str] = []
         self.next_publish_error: MetaGraphError | None = None
         self.fail_comment_once: bool = False
 
@@ -90,6 +91,7 @@ class FakeReelsPublisher:
             raise err
         self.counter += 1
         reel_id = f"fb_reel_{fb_page_id}_{self.counter}"
+        self.event_log.append(f"publish:{fb_page_id}")
         self.published_calls.append(
             {
                 "fb_page_id": fb_page_id,
@@ -116,6 +118,7 @@ class FakeReelsPublisher:
             self.fail_comment_once = False
             raise MetaGraphError("Video still processing", code=100, status_code=400)
         cid = f"cmt_{fb_video_id}_{len(self.comment_calls) + 1}"
+        self.event_log.append(f"comment:{fb_video_id}")
         self.comment_calls.append({"fb_video_id": fb_video_id, "message": message, "cid": cid})
         return cid
 
@@ -499,11 +502,11 @@ def test_error_classification_locks_token_or_page_and_retry_comment(tmp_path: Pa
             tok.lock_reason = None
             db.commit()
 
-        # Case B: Page Error (Meta #368) -> auto-locks Page with lock_type='post_error'
+        # Case B: Page-specific Error (Meta #1363030) -> auto-locks Page with lock_type='post_error'
         fake_pub.next_publish_error = MetaGraphError(
-            "The action attempted has been deemed abusive or is otherwise disallowed (temporarily blocked)",
-            code=368,
-            error_type="OAuthException",
+            "This page is restricted from publishing video due to a page policy violation",
+            code=1363030,
+            error_type="GraphMethodException",
             status_code=400,
         )
         r_page = client.post(
@@ -797,4 +800,151 @@ def test_bulk_top_views_repost_skips_locked_and_auto_downloads_missing(tmp_path:
         assert fake_dl.downloaded_urls == ["https://www.facebook.com/reel/p2_top_needs_download"]
         assert len(fake_pub.published_calls) == 2
     finally:
+        app.dependency_overrides.clear()
+
+
+def test_autopost_circuit_breaker_368_halts_campaign_and_two_phase_comments(tmp_path: Path):
+    from app.core.meta_rate_guard import reset_guard_state
+    from app.modules.autopost.models import AutoPostCampaign, AutoPostItem
+    from app.modules.autopost.service import compute_token_hourly_wait_seconds
+
+    reset_guard_state()
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        v1 = tmp_path / "cb1.mp4"
+        v2 = tmp_path / "cb2.mp4"
+        v1.write_bytes(b"mp4-cb-1")
+        v2.write_bytes(b"mp4-cb-2")
+
+        tg_id = client.post("/api/v1/facebook/groups", json={"name": "Ca Sáng"}).json()["id"]
+        token_id = client.post(
+            "/api/v1/facebook/tokens",
+            json={"name": "Tok Safety", "access_token": "EAA_SAFETY_368_TOKEN", "group_id": tg_id},
+        ).json()["token"]["id"]
+
+        # 1. Verify safe defaults
+        settings = client.get("/api/v1/autopost/settings").json()
+        assert settings["delay_min_seconds"] == 60
+        assert settings["delay_max_seconds"] == 120
+        assert settings["comment_delay_min_seconds"] == 30
+        assert settings["comment_delay_max_seconds"] == 60
+        assert settings["max_posts_per_token_per_hour"] == 8
+
+        pages = client.get("/api/v1/autopost/targets", params={"token_group_id": tg_id}).json()["pages"]
+        p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+
+        c1_id = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Clip 2-Phase 1",
+                "video_path": str(v1),
+                "caption": "Cap 1",
+                "first_chapter_url": "https://example.com/c1",
+            },
+        ).json()["id"]
+        c2_id = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Clip 2-Phase 2",
+                "video_path": str(v2),
+                "caption": "Cap 2",
+                "first_chapter_url": "https://example.com/c2",
+            },
+        ).json()["id"]
+
+        # 2. Verify 2-Phase execution: ALL publish_reel calls finish BEFORE any post_first_comment!
+        res_2p = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c1_id},
+                    {"page_id": p2_id, "content_item_id": c2_id},
+                ],
+            },
+        )
+        assert res_2p.status_code == 201, res_2p.text
+        camp_2p = res_2p.json()
+        assert camp_2p["status"] == "completed"
+        assert all(it["comment_id"] is not None for it in camp_2p["items"])
+        assert fake_pub.event_log[:2] == ["publish:2001", "publish:2002"]
+        assert fake_pub.event_log[2:] == ["comment:fb_reel_2001_1", "comment:fb_reel_2002_2"]
+
+        # 3. Verify Meta #368 locks Token AND immediately halts the entire Campaign (Page 2 is skipped, not published!)
+        v3 = tmp_path / "cb3.mp4"
+        v4 = tmp_path / "cb4.mp4"
+        v3.write_bytes(b"mp4-cb-3")
+        v4.write_bytes(b"mp4-cb-4")
+        c3_id = client.post(
+            "/api/v1/content",
+            json={"title": "Clip 368 A", "video_path": str(v3), "caption": "Cap 3"},
+        ).json()["id"]
+        c4_id = client.post(
+            "/api/v1/content",
+            json={"title": "Clip 368 B", "video_path": str(v4), "caption": "Cap 4"},
+        ).json()["id"]
+
+        fake_pub.published_calls.clear()
+        fake_pub.next_publish_error = MetaGraphError(
+            "Để bảo vệ cộng đồng khỏi spam, chúng tôi giới hạn tần suất bạn đăng bài.",
+            code=368,
+            error_type="OAuthException",
+            status_code=400,
+        )
+        res_368 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c3_id},
+                    {"page_id": p2_id, "content_item_id": c4_id},
+                ],
+            },
+        )
+        assert res_368.status_code == 201, res_368.text
+        camp_368 = res_368.json()
+        assert camp_368["status"] == "failed"
+        assert camp_368["failed_items"] == 1
+        assert camp_368["skipped_items"] == 1
+        assert camp_368["items"][0]["error_type"] == "token_error"
+        assert camp_368["items"][1]["status"] == "skipped"
+        assert "circuit breaker" in (camp_368["items"][1]["error_message"] or "").lower()
+        assert len(fake_pub.published_calls) == 0
+
+        with TestingSession() as db:
+            tok = db.get(FbToken, token_id)
+            assert tok is not None and tok.is_locked is True
+
+        # 4. Verify rolling 60-minute Auto-Wait calculation at 8 posts/hour cap
+        with TestingSession() as db:
+            now = datetime.now(timezone.utc)
+            # We already have 2 published items in last hour -> below 8 -> 0s wait
+            assert compute_token_hourly_wait_seconds(db, token_id, 8, now=now) == 0
+            # Add 6 more published items in last 20 minutes -> total 8 -> must wait!
+            dummy_camp = db.execute(select(AutoPostCampaign)).scalars().first()
+            assert dummy_camp is not None
+            for i in range(6):
+                db.add(
+                    AutoPostItem(
+                        campaign_id=dummy_camp.id,
+                        page_id=p1_id,
+                        token_id=token_id,
+                        video_path=str(v1),
+                        caption_used="",
+                        first_chapter_url="",
+                        status="published",
+                        published_at=now - timedelta(minutes=20 - i),
+                    )
+                )
+            db.commit()
+            wait_s = compute_token_hourly_wait_seconds(db, token_id, 8, now=now)
+            assert wait_s > 0
+            # Cap disabled (0) -> 0s wait
+            assert compute_token_hourly_wait_seconds(db, token_id, 0, now=now) == 0
+    finally:
+        reset_guard_state()
         app.dependency_overrides.clear()

@@ -13,8 +13,11 @@ class AutoPostSettingsOut(BaseModel):
     default_top_views_limit: int = 3
     default_comment_enabled: bool = True
     default_comment_prefix: str = "FULL STORY"
-    delay_min_seconds: int = 20
-    delay_max_seconds: int = 45
+    delay_min_seconds: int = 60
+    delay_max_seconds: int = 120
+    comment_delay_min_seconds: int = 30
+    comment_delay_max_seconds: int = 60
+    max_posts_per_token_per_hour: int = 8
     updated_at: datetime
 
 
@@ -23,8 +26,11 @@ class AutoPostSettingsUpdate(BaseModel):
     default_top_views_limit: int | None = Field(default=None, ge=1, le=50)
     default_comment_enabled: bool | None = None
     default_comment_prefix: str | None = Field(default=None, min_length=1, max_length=120)
-    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
-    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
+    comment_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
+    comment_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
+    max_posts_per_token_per_hour: int | None = Field(default=None, ge=0, le=60)
 
 
 # --- Targets (Token Groups, Page Groups, Eligible Pages) ---
@@ -186,8 +192,8 @@ class AutoPostCampaignCreateRequest(BaseModel):
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
-    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
-    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     scheduled_at: datetime | None = None
 
 
@@ -212,8 +218,8 @@ class BulkTopViewRepostRequest(BaseModel):
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
-    delay_min_seconds: int | None = Field(default=None, ge=0, le=600)
-    delay_max_seconds: int | None = Field(default=None, ge=0, le=600)
+    delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
+    delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     scheduled_at: datetime | None = None
 
 

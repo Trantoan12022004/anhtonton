@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Clock, Loader2, MessageSquareText, Save, Sliders, Trophy } from "lucide-react";
+import {
+  CheckCircle2,
+  Clock,
+  Gauge,
+  Loader2,
+  MessageSquareText,
+  Save,
+  ShieldCheck,
+  Sliders,
+  Trophy,
+} from "lucide-react";
 import { fetchAutoPostSettings, updateAutoPostSettings } from "../api";
 
 export function AutoPostSettingsPanel() {
@@ -14,8 +24,11 @@ export function AutoPostSettingsPanel() {
   const [topViewsLimit, setTopViewsLimit] = useState<string>("3");
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
-  const [delayMin, setDelayMin] = useState<string>("20");
-  const [delayMax, setDelayMax] = useState<string>("45");
+  const [delayMin, setDelayMin] = useState<string>("60");
+  const [delayMax, setDelayMax] = useState<string>("120");
+  const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
+  const [commentDelayMax, setCommentDelayMax] = useState<string>("60");
+  const [maxPostsPerHour, setMaxPostsPerHour] = useState<string>("8");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -27,6 +40,9 @@ export function AutoPostSettingsPanel() {
     setCommentPrefix(s.default_comment_prefix);
     setDelayMin(String(s.delay_min_seconds));
     setDelayMax(String(s.delay_max_seconds));
+    setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
+    setCommentDelayMax(String(s.comment_delay_max_seconds ?? 60));
+    setMaxPostsPerHour(String(s.max_posts_per_token_per_hour ?? 8));
   }, [settingsQuery.data]);
 
   const saveMutation = useMutation({
@@ -36,8 +52,11 @@ export function AutoPostSettingsPanel() {
         default_top_views_limit: Math.max(1, Math.min(50, Number(topViewsLimit) || 3)),
         default_comment_enabled: commentEnabled,
         default_comment_prefix: commentPrefix.trim() || "FULL STORY",
-        delay_min_seconds: Math.max(0, Number(delayMin) || 0),
-        delay_max_seconds: Math.max(0, Number(delayMax) || 0),
+        delay_min_seconds: Math.max(0, Math.min(3600, Number(delayMin) || 0)),
+        delay_max_seconds: Math.max(0, Math.min(3600, Number(delayMax) || 0)),
+        comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
+        comment_delay_max_seconds: Math.max(0, Math.min(1800, Number(commentDelayMax) || 0)),
+        max_posts_per_token_per_hour: Math.max(0, Math.min(60, Number(maxPostsPerHour) || 0)),
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
@@ -56,18 +75,18 @@ export function AutoPostSettingsPanel() {
 
   return (
     <div className="max-w-2xl space-y-5">
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-5">
+      <div className="space-y-5 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
         <div className="flex items-center gap-2.5 border-b border-zinc-800 pb-3.5">
           <Sliders className="h-4 w-4 text-indigo-400" />
           <div>
             <h3 className="text-sm font-semibold text-white">Cấu hình mặc định Auto Post Reels</h3>
             <p className="text-xs text-zinc-400">
-              Áp dụng làm giá trị mặc định cho mọi chiến dịch mới và Popup Đăng lại Top View.
+              Tích hợp cơ chế bảo vệ BM: tự dừng toàn bộ chiến dịch khi dính #368 / Usage &gt; 70% và tách 2 pha Đăng bài → Bình luận.
             </p>
           </div>
         </div>
 
-        {/* 5h Page Cooldown */}
+        {/* 5h Page Cooldown & Top N */}
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-1.5">
             <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
@@ -107,7 +126,7 @@ export function AutoPostSettingsPanel() {
           </div>
         </div>
 
-        {/* First Comment */}
+        {/* First Comment (Phase 2) */}
         <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-4">
           <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-zinc-200">
             <input
@@ -117,7 +136,7 @@ export function AutoPostSettingsPanel() {
               className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
             />
             <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
-            Tự động đăng bình luận đầu tiên kèm Link Chương 1 sau khi lên Reels
+            Tự động đăng bình luận đầu tiên (Pha 2 — chạy sau khi đăng xong hết Reels)
           </label>
           <div className="space-y-1.5">
             <label className="block text-xs text-zinc-400">
@@ -137,35 +156,92 @@ export function AutoPostSettingsPanel() {
               </code>
             </div>
           </div>
+
+          <div className="grid gap-3 pt-1 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">
+                Giãn cách Pha 2 Comment tối thiểu (giây)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="1800"
+                value={commentDelayMin}
+                onChange={(e) => setCommentDelayMin(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">
+                Giãn cách Pha 2 Comment tối đa (giây)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="1800"
+                value={commentDelayMax}
+                onChange={(e) => setCommentDelayMax(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            Mặc định 30–60 giây. Hệ thống đăng xong toàn bộ Reels trước, sau đó mới quay lại đi bình luận giãn cách từng bài để hành vi tự nhiên và giảm lỗi processing.
+          </p>
         </div>
 
-        {/* Jitter Delay */}
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-300">
-              Độ trễ tối thiểu giữa 2 Page (giây)
-            </label>
-            <input
-              type="number"
-              min="0"
-              max="600"
-              value={delayMin}
-              onChange={(e) => setDelayMin(e.target.value)}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
-            />
+        {/* Phase 1 Publish Delay & Hourly Cap */}
+        <div className="space-y-4 rounded-xl border border-emerald-500/20 bg-emerald-950/10 p-4">
+          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+            <ShieldCheck className="h-4 w-4" />
+            Tốc độ an toàn &amp; Giới hạn theo Token (Chống hạn chế BM)
           </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-300">
+                Độ trễ tối thiểu giữa 2 Page (giây)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="3600"
+                value={delayMin}
+                onChange={(e) => setDelayMin(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-300">
+                Độ trễ tối đa giữa 2 Page (giây)
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="3600"
+                value={delayMax}
+                onChange={(e) => setDelayMax(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
+
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-300">
-              Độ trễ tối đa giữa 2 Page (giây)
+            <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <Gauge className="h-3.5 w-3.5 text-sky-400" />
+              Giới hạn tối đa số bài / giờ cho mỗi Token (Auto-Wait)
             </label>
             <input
               type="number"
               min="0"
-              max="600"
-              value={delayMax}
-              onChange={(e) => setDelayMax(e.target.value)}
+              max="60"
+              value={maxPostsPerHour}
+              onChange={(e) => setMaxPostsPerHour(e.target.value)}
               className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-indigo-500"
             />
+            <p className="text-[11px] text-zinc-400">
+              Mặc định <strong>8 bài/giờ/Token</strong> (đặt <code>0</code> để tắt). Khi 1 Token đã đăng đủ 8 bài trong 60 phút gần nhất, chiến dịch sẽ <strong>tự động chờ</strong> đến khung giờ tiếp theo rồi đăng tiếp (không bỏ sót Page).
+            </p>
           </div>
         </div>
 

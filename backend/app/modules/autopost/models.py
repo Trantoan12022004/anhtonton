@@ -19,8 +19,11 @@ class AutoPostSettings(Base):
     default_comment_prefix: Mapped[str] = mapped_column(
         String(120), default="FULL STORY", nullable=False
     )
-    delay_min_seconds: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
-    delay_max_seconds: Mapped[int] = mapped_column(Integer, default=45, nullable=False)
+    delay_min_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    delay_max_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
+    comment_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    comment_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    max_posts_per_token_per_hour: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
@@ -39,8 +42,8 @@ class AutoPostCampaign(Base):
     cooldown_hours: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
     comment_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     comment_prefix: Mapped[str] = mapped_column(String(120), default="FULL STORY", nullable=False)
-    delay_min_seconds: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
-    delay_max_seconds: Mapped[int] = mapped_column(Integer, default=45, nullable=False)
+    delay_min_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    delay_max_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
 
     scheduled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True

@@ -5,11 +5,19 @@ from typing import Any, Literal
 import httpx
 
 from app.core.config import get_settings
+from app.core.meta_rate_guard import (
+    AUTH_FATAL_ERROR_CODES,
+    CIRCUIT_BREAKER_ERROR_CODES,
+    ensure_token_ready,
+    inspect_response_usage,
+    is_circuit_breaker_error,
+    record_meta_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 
-TOKEN_ERROR_CODES = {190, 102, 10, 200, 4, 17, 32, 613}
-PAGE_ERROR_CODES = {368, 1346001, 1363030, 1363047, 1373001, 2069019}
+TOKEN_ERROR_CODES = {190, 102, 10, 200, 4, 17, 32, 368, 613}
+PAGE_ERROR_CODES = {1346001, 1363030, 1363047, 1373001, 2069019}
 
 
 @dataclass
@@ -19,16 +27,29 @@ class PublishedReelResult:
     fb_post_id: str | None = None
 
 
+def should_halt_campaign(exc: MetaGraphError) -> bool:
+    """Return True when Meta returns #368 / rate-limit / usage cooldown / fatal auth errors."""
+    if is_circuit_breaker_error(exc):
+        return True
+    if exc.code in AUTH_FATAL_ERROR_CODES:
+        return True
+    return False
+
+
 def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_error", "transient"]:
-    """Classify Meta Graph API publishing failures into Token-level, Page-level, or transient errors."""
+    """Classify Meta Graph API publishing failures into Token-level, Page-level, or transient errors.
+
+    Meta #368 (spam/action block) and rate-limit errors (#4, #17, #32, #613, usage > 70%) are ALWAYS
+    classified as `token_error` so the Token is locked and the entire Campaign halts immediately.
+    """
     msg = (exc.message or "").lower()
     err_type = (exc.error_type or "").lower()
 
+    if is_circuit_breaker_error(exc):
+        return "token_error"
+
     if exc.code in TOKEN_ERROR_CODES or "oauthexception" in err_type:
-        # Distinguish page-specific restriction messages that also surface under OAuthException
-        if exc.code == 368 or "temporarily blocked" in msg or "community standards" in msg:
-            return "page_error"
-        if exc.code in {190, 102, 4, 17, 32, 613} or "access token" in msg or "session has expired" in msg:
+        if exc.code in {190, 102, 463, 467} or "access token" in msg or "session has expired" in msg:
             return "token_error"
         if exc.code in {10, 200}:
             if "page" in msg and ("restricted" in msg or "blocked" in msg):
@@ -37,10 +58,8 @@ def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_
 
     if (
         exc.code in PAGE_ERROR_CODES
-        or "temporarily blocked" in msg
         or "community standards" in msg
         or "page is restricted" in msg
-        or "spam" in msg
         or "policy" in msg
         or "cannot post" in msg
     ):
@@ -51,14 +70,13 @@ def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_
     if "timeout" in msg or "lỗi mạng" in msg or "connection" in msg:
         return "transient"
 
-    # Non-5xx Graph error on a specific page upload/publish defaults to page_error so user can verify-unlock
     if exc.code is not None:
         return "page_error"
     return "transient"
 
 
 class MetaReelsPublisher:
-    """Official Meta Graph API Reels Publishing (3-phase) + First Comment client."""
+    """Official Meta Graph API Reels Publishing (3-phase) + First Comment client with Rate Guard."""
 
     def __init__(self, graph_version: str | None = None, timeout: float = 120.0) -> None:
         settings = get_settings()
@@ -115,6 +133,7 @@ class MetaReelsPublisher:
         if file_size <= 0:
             raise MetaGraphError(f"File video rỗng (0 bytes): {video_path}")
 
+        ensure_token_ready(page_access_token)
         client = self._get_client()
         auth_headers = {"Authorization": f"Bearer {page_access_token}"}
 
@@ -130,7 +149,13 @@ class MetaReelsPublisher:
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi khởi tạo phiên tải Reels: {exc}") from exc
 
-        start_data = self._parse(r_start)
+        inspect_response_usage(page_access_token, r_start.headers)
+        try:
+            start_data = self._parse(r_start)
+        except MetaGraphError as exc:
+            record_meta_error(page_access_token, exc)
+            raise
+
         video_id = str(start_data.get("video_id") or "").strip()
         upload_url = str(start_data.get("upload_url") or "").strip() or f"{self.rupload_base}/{video_id}"
         if not video_id:
@@ -154,7 +179,12 @@ class MetaReelsPublisher:
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi upload binary Reels: {exc}") from exc
 
-        upload_data = self._parse(r_upload)
+        inspect_response_usage(page_access_token, r_upload.headers)
+        try:
+            upload_data = self._parse(r_upload)
+        except MetaGraphError as exc:
+            record_meta_error(page_access_token, exc)
+            raise
         if upload_data.get("success") is False:
             raise MetaGraphError(f"Upload binary Reels thất bại: {upload_data}")
 
@@ -175,11 +205,13 @@ class MetaReelsPublisher:
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi xuất bản Reels: {exc}") from exc
 
-        finish_data = self._parse(r_finish)
-        # IMPORTANT: Always keep the real Reel video_id (from Phase 1 / finish.video_id).
-        # Meta's finish endpoint often returns only {"success": true, "post_id": "<short_id>"}:
-        # calling /{short_post_id}/comments fails with (#12) deprecated singular statuses API,
-        # whereas /{video_id}/comments and /{fb_page_id}_{post_id}/comments both work!
+        inspect_response_usage(page_access_token, r_finish.headers)
+        try:
+            finish_data = self._parse(r_finish)
+        except MetaGraphError as exc:
+            record_meta_error(page_access_token, exc)
+            raise
+
         final_video_id = str(finish_data.get("video_id") or video_id).strip()
         raw_post_id = str(finish_data.get("post_id") or "").strip()
         full_post_id: str | None = None
@@ -201,15 +233,12 @@ class MetaReelsPublisher:
         fb_page_id: str | None = None,
         fb_post_id: str | None = None,
     ) -> str:
-        """Post the first comment (e.g. 'FULL STORY: <link>') with retries & Page Post ID fallback."""
+        """Post the first comment with at most 2 attempts (only retrying transient/processing errors)."""
+        ensure_token_ready(page_access_token)
         client = self._get_client()
         auth_headers = {"Authorization": f"Bearer {page_access_token}"}
         last_exc: Exception | None = None
 
-        # Candidate target IDs:
-        # 1) Real video_id (works for Reels directly)
-        # 2) Full Page Post ID ({fb_page_id}_{post_id}) if provided by finish response
-        # 3) Legacy fallback: if fb_video_id was actually a bare post_id (causes Meta #12), try {fb_page_id}_{fb_video_id}
         targets: list[str] = []
         if fb_video_id and fb_video_id.strip():
             targets.append(fb_video_id.strip())
@@ -226,35 +255,45 @@ class MetaReelsPublisher:
             if composite not in targets:
                 targets.append(composite)
 
-        for attempt in range(3):
+        max_attempts = 2
+        for attempt in range(max_attempts):
             if attempt > 0:
-                await asyncio.sleep(3.0 * attempt)
-            for target_id in targets:
+                await asyncio.sleep(5.0)
+            for idx, target_id in enumerate(targets):
+                ensure_token_ready(page_access_token)
                 try:
                     resp = await client.post(
                         f"{self.base_url}/{target_id}/comments",
                         headers=auth_headers,
                         data={"message": message},
                     )
+                    inspect_response_usage(page_access_token, resp.headers)
                     data = self._parse(resp)
                     cid = str(data.get("id") or "")
                     return cid or "ok"
                 except MetaGraphError as exc:
+                    record_meta_error(page_access_token, exc)
                     last_exc = exc
-                    # Code #12 means bare post_id hit deprecated statuses API -> immediately try next target ({page_id}_{post_id})
-                    if exc.code == 12:
+                    # Code #12 means bare post_id hit deprecated statuses API -> fall back to composite target
+                    if exc.code == 12 and idx + 1 < len(targets):
                         continue
-                    # Don't retry hard auth/restriction errors
-                    if exc.code in {190, 102, 200, 10, 368}:
+                    # Immediately stop on hard auth, permission, policy, or circuit-breaker errors
+                    if (
+                        is_circuit_breaker_error(exc)
+                        or exc.code in CIRCUIT_BREAKER_ERROR_CODES
+                        or exc.code in AUTH_FATAL_ERROR_CODES
+                        or exc.code in {10, 200}
+                    ):
                         raise
-                    # For other transient/processing errors (e.g. Reel still finalizing), try next target then backoff
-                    continue
+                    # Only retry transient / processing errors on next attempt (avoid spamming all targets)
+                    break
                 except httpx.HTTPError as exc:
                     last_exc = MetaGraphError(f"Lỗi mạng khi gửi bình luận đầu tiên: {exc}")
+                    break
 
         if isinstance(last_exc, MetaGraphError):
             raise last_exc
-        raise MetaGraphError("Không thể đăng bình luận đầu tiên sau 3 lần thử.")
+        raise MetaGraphError("Không thể đăng bình luận đầu tiên sau 2 lần thử.")
 
 
 def get_reels_publisher() -> MetaReelsPublisher:
