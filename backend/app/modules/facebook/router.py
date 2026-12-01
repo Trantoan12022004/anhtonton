@@ -7,23 +7,13 @@ from app.modules.facebook import bm_service, service
 from app.modules.facebook.bm_client import MetaBmClient, get_bm_client
 from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 from app.modules.facebook.schemas import (
-    BmAppCreateRequest,
-    BmAppOut,
-    BmAppSecretSaveRequest,
-    BmAppUserActionRequest,
     BmConnectionCreate,
     BmConnectionOut,
     BmConnectionUpdate,
-    BmGenTokenRequest,
-    BmGenTokenResponse,
     BmPageExcludeRequest,
     BmPageOut,
-    BmPagesBatchResultOut,
-    BmPagesBulkAssignRequest,
     BmPagesBulkExcludeRequest,
-    BmPagesBulkRemoveRequest,
     BmSyncResponse,
-    BmSystemUserCreateRequest,
     BmSystemUserOut,
     GroupSyncResponse,
     PagesOverviewResponse,
@@ -211,7 +201,7 @@ def get_pages_overview(
     )
 
 
-# --- Business Manager Admin Center (Independent Tab) ---
+# --- Business Manager Read-Only Directory & Local Exclusion ---
 
 
 @router.get("/bm/connections", response_model=list[BmConnectionOut])
@@ -258,90 +248,6 @@ def get_bm_system_users(bm_id: int, db: Session = Depends(get_db)) -> list[BmSys
     return bm_service.list_bm_system_users(db, bm_id)
 
 
-@router.post(
-    "/bm/connections/{bm_id}/system-users",
-    response_model=BmSystemUserOut,
-    status_code=status.HTTP_201_CREATED,
-)
-async def post_create_bm_system_user(
-    bm_id: int,
-    payload: BmSystemUserCreateRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmSystemUserOut:
-    return await bm_service.create_bm_system_user(db, bm_id, payload, bm_client)
-
-
-@router.post(
-    "/bm/connections/{bm_id}/system-users/{fb_system_user_id}/generate-token",
-    response_model=BmGenTokenResponse,
-)
-async def post_generate_bm_system_user_token(
-    bm_id: int,
-    fb_system_user_id: str,
-    payload: BmGenTokenRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmGenTokenResponse:
-    return await bm_service.generate_bm_system_user_token(
-        db, bm_id, fb_system_user_id, payload, bm_client
-    )
-
-
-@router.get("/bm/connections/{bm_id}/apps", response_model=list[BmAppOut])
-def get_bm_apps(bm_id: int, db: Session = Depends(get_db)) -> list[BmAppOut]:
-    return bm_service.list_bm_apps(db, bm_id)
-
-
-@router.post(
-    "/bm/connections/{bm_id}/apps",
-    response_model=BmAppOut,
-    status_code=status.HTTP_201_CREATED,
-)
-async def post_add_manual_bm_app(
-    bm_id: int,
-    payload: BmAppCreateRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmAppOut:
-    return await bm_service.add_manual_bm_app(db, bm_id, payload, bm_client)
-
-
-@router.post("/bm/connections/{bm_id}/apps/{fb_app_id}/secret", response_model=BmAppOut)
-async def post_save_bm_app_secret(
-    bm_id: int,
-    fb_app_id: str,
-    payload: BmAppSecretSaveRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmAppOut:
-    return await bm_service.save_bm_app_secret(db, bm_id, fb_app_id, payload, bm_client)
-
-
-@router.post("/bm/connections/{bm_id}/apps/{fb_app_id}/assign-user", response_model=BmAppOut)
-async def post_assign_user_to_bm_app(
-    bm_id: int,
-    fb_app_id: str,
-    payload: BmAppUserActionRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmAppOut:
-    return await bm_service.assign_system_user_to_app(db, bm_id, fb_app_id, payload, bm_client)
-
-
-@router.post("/bm/connections/{bm_id}/apps/{fb_app_id}/remove-user", response_model=BmAppOut)
-async def post_remove_user_from_bm_app(
-    bm_id: int,
-    fb_app_id: str,
-    payload: BmAppUserActionRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmAppOut:
-    return await bm_service.remove_system_user_from_app(
-        db, bm_id, fb_app_id, payload.fb_system_user_id, bm_client
-    )
-
-
 @router.get("/bm/connections/{bm_id}/pages", response_model=list[BmPageOut])
 def get_bm_pages(
     bm_id: int,
@@ -374,23 +280,3 @@ def post_bulk_exclude_bm_pages(
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
     return bm_service.bulk_set_bm_pages_excluded(db, bm_id, payload)
-
-
-@router.post("/bm/connections/{bm_id}/pages/bulk-assign", response_model=BmPagesBatchResultOut)
-async def post_bulk_assign_bm_pages(
-    bm_id: int,
-    payload: BmPagesBulkAssignRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmPagesBatchResultOut:
-    return await bm_service.bulk_assign_pages_to_system_user(db, bm_id, payload, bm_client)
-
-
-@router.post("/bm/connections/{bm_id}/pages/bulk-remove", response_model=BmPagesBatchResultOut)
-async def post_bulk_remove_bm_pages(
-    bm_id: int,
-    payload: BmPagesBulkRemoveRequest,
-    db: Session = Depends(get_db),
-    bm_client: MetaBmClient = Depends(get_bm_client),
-) -> BmPagesBatchResultOut:
-    return await bm_service.bulk_remove_pages_from_system_user(db, bm_id, payload, bm_client)

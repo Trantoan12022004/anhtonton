@@ -243,7 +243,7 @@ export interface PagesOverviewResponse {
   pages: PageMasterItem[];
 }
 
-// --- Business Manager Admin Center (Independent Tab) ---
+// --- Business Manager Read-Only Directory & Local Exclusion ---
 
 export interface BmConnection {
   id: number;
@@ -253,8 +253,6 @@ export interface BmConnection {
   admin_fb_user_id: string;
   admin_fb_user_name: string;
   admin_role: string;
-  primary_app_id: string | null;
-  primary_app_name: string | null;
   masked_token: string;
   granted_scopes: string[];
   status: string;
@@ -263,7 +261,6 @@ export interface BmConnection {
   last_error: string | null;
   last_synced_at: string | null;
   total_system_users: number;
-  total_apps: number;
   total_pages: number;
   unassigned_pages_count: number;
   excluded_pages_count: number;
@@ -274,33 +271,10 @@ export interface BmConnection {
 export interface BmSyncResponse {
   connection: BmConnection;
   system_users_count: number;
-  apps_count: number;
   pages_count: number;
   unassigned_pages_count: number;
   excluded_pages_count: number;
   message: string;
-}
-
-export interface BmAppAssignedUser {
-  user_id: string;
-  name: string;
-  tasks: string[];
-}
-
-export interface BmAppItem {
-  id: number;
-  bm_id: number;
-  fb_app_id: string;
-  name: string;
-  ownership_type: string;
-  link: string | null;
-  icon_url: string | null;
-  is_primary_admin_app: boolean;
-  has_app_secret: boolean;
-  masked_app_secret: string | null;
-  app_secret_verified: boolean;
-  assigned_users: BmAppAssignedUser[];
-  last_synced_at: string | null;
 }
 
 export interface BmSystemUserPageAsset {
@@ -312,13 +286,6 @@ export interface BmSystemUserPageAsset {
   is_excluded: boolean;
 }
 
-export interface BmSystemUserAppAsset {
-  fb_app_id: string;
-  name: string;
-  ownership_type: string;
-  tasks: string[];
-}
-
 export interface BmSystemUser {
   id: number;
   bm_id: number;
@@ -327,20 +294,8 @@ export interface BmSystemUser {
   role: string;
   meta_created_time: string | null;
   pages_count: number;
-  apps_count: number;
   pages: BmSystemUserPageAsset[];
-  apps: BmSystemUserAppAsset[];
   last_synced_at: string | null;
-}
-
-export interface BmGenTokenResponse {
-  fb_system_user_id: string;
-  system_user_name: string;
-  fb_app_id: string;
-  app_name: string;
-  scopes: string[];
-  access_token: string;
-  masked_token: string;
 }
 
 export interface BmPageAssignedUser {
@@ -367,24 +322,4 @@ export interface BmPageItem {
   excluded_at: string | null;
   excluded_reason: string | null;
   last_synced_at: string | null;
-}
-
-export interface BmPageMutationItemResult {
-  fb_page_id: string;
-  page_name: string;
-  status: "succeeded" | "failed" | "stopped";
-  message: string;
-}
-
-export interface BmPagesBatchResult {
-  action: "assign" | "remove";
-  fb_system_user_id: string;
-  system_user_name: string;
-  total_requested: number;
-  succeeded_count: number;
-  failed_count: number;
-  stopped_count: number;
-  stopped_due_to_block: boolean;
-  stop_reason: string | null;
-  results: BmPageMutationItemResult[];
 }

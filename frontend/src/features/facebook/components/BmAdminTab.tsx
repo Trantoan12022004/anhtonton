@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AppWindow,
   Building2,
+  Eye,
   Layers,
   Loader2,
   Plus,
@@ -14,17 +14,15 @@ import {
 import {
   createBmConnection,
   deleteBmConnection,
-  fetchBmApps,
   fetchBmConnections,
   fetchBmSystemUsers,
   syncBmConnection,
 } from "../api";
 import { AddBmConnectionModal } from "./AddBmConnectionModal";
-import { BmAppsPanel } from "./BmAppsPanel";
 import { BmSystemUsersPanel } from "./BmSystemUsersPanel";
 import { BmUnassignedPagesPanel } from "./BmUnassignedPagesPanel";
 
-type BmSubTab = "system_users" | "pages" | "apps";
+type BmSubTab = "system_users" | "pages";
 
 export function BmAdminTab() {
   const queryClient = useQueryClient();
@@ -58,17 +56,10 @@ export function BmAdminTab() {
     enabled: Boolean(activeConn),
   });
 
-  const appsQuery = useQuery({
-    queryKey: ["fb-bm-apps", activeConn?.id],
-    queryFn: () => fetchBmApps(activeConn!.id),
-    enabled: Boolean(activeConn),
-  });
-
   const invalidateBm = (bmId?: number) => {
     void queryClient.invalidateQueries({ queryKey: ["fb-bm-connections"] });
     if (bmId) {
       void queryClient.invalidateQueries({ queryKey: ["fb-bm-system-users", bmId] });
-      void queryClient.invalidateQueries({ queryKey: ["fb-bm-apps", bmId] });
       void queryClient.invalidateQueries({ queryKey: ["fb-bm-pages", bmId] });
     }
   };
@@ -128,27 +119,25 @@ export function BmAdminTab() {
                     {activeConn.admin_fb_user_name} ({activeConn.admin_role})
                   </span>
                 )}
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
+                  <Eye className="h-3 w-3" />
+                  Chỉ đọc (An toàn BM)
+                </span>
               </div>
               {activeConn && (
                 <div className="text-[11px] text-zinc-400">
                   Admin Token: <code className="text-zinc-300">{activeConn.masked_token}</code>
-                  {activeConn.primary_app_name && (
-                    <span>
-                      {" "}
-                      · App gốc: <strong className="text-zinc-200">{activeConn.primary_app_name}</strong> (
-                      {activeConn.primary_app_id})
-                    </span>
-                  )}
+                  <span> · Không thực hiện gán/gỡ hay ghi thay đổi lên Meta BM</span>
                 </div>
               )}
             </div>
           ) : (
             <div>
               <div className="text-sm font-semibold text-white">
-                Quản trị Business Manager (Độc lập)
+                Tra cứu Business Manager (Chỉ đọc — An toàn BM)
               </div>
               <div className="text-xs text-zinc-400">
-                Kết nối Admin System User Token để quét System Users, Apps, Fanpage chưa chỉ định &amp; Gen Token.
+                Nhập Admin System User Token để tải danh sách Người dùng hệ thống, Page đang sở hữu và lọc/loại cục bộ.
               </div>
             </div>
           )}
@@ -224,15 +213,14 @@ export function BmAdminTab() {
           <Building2 className="mx-auto h-10 w-10 text-emerald-400/70" />
           <h3 className="mt-3 text-base font-semibold text-white">Chưa kết nối BM Admin nào</h3>
           <p className="mx-auto mt-1 max-w-md text-xs text-zinc-400">
-            Bấm <strong>Thêm BM Admin Token</strong> để quét danh sách Người dùng hệ thống, tài sản đang giữ, App BM, các Fanpage chưa chỉ định (kèm số FL) và Gen Token.
+            Bấm <strong>Thêm BM Admin Token</strong> để tải danh sách Người dùng hệ thống, Fanpage đang sở hữu và lọc/loại Page cục bộ (chế độ chỉ đọc an toàn cho BM).
           </p>
         </div>
       ) : (
         <>
           {/* Summary Cards */}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <StatCard label="Người dùng hệ thống" value={activeConn.total_system_users} />
-            <StatCard label="App trong BM" value={activeConn.total_apps} />
             <StatCard label="Tổng Page BM" value={activeConn.total_pages} />
             <StatCard
               label="Page chưa chỉ định"
@@ -256,13 +244,8 @@ export function BmAdminTab() {
               },
               {
                 id: "pages" as const,
-                label: `Page chưa chỉ định (${activeConn.unassigned_pages_count})`,
+                label: `Danh sách Page BM (${activeConn.total_pages})`,
                 icon: <Layers className="h-3.5 w-3.5" />,
-              },
-              {
-                id: "apps" as const,
-                label: `App của BM (${activeConn.total_apps})`,
-                icon: <AppWindow className="h-3.5 w-3.5" />,
               },
             ].map((t) => (
               <button
@@ -282,24 +265,12 @@ export function BmAdminTab() {
           </div>
 
           {subTab === "system_users" ? (
-            <BmSystemUsersPanel
-              bmId={activeConn.id}
-              primaryAppId={activeConn.primary_app_id}
-              systemUsers={systemUsersQuery.data ?? []}
-              apps={appsQuery.data ?? []}
-            />
-          ) : subTab === "pages" ? (
+            <BmSystemUsersPanel systemUsers={systemUsersQuery.data ?? []} />
+          ) : (
             <BmUnassignedPagesPanel
               bmId={activeConn.id}
-              systemUsers={systemUsersQuery.data ?? []}
               unassignedCount={activeConn.unassigned_pages_count}
               excludedCount={activeConn.excluded_pages_count}
-            />
-          ) : (
-            <BmAppsPanel
-              bmId={activeConn.id}
-              apps={appsQuery.data ?? []}
-              systemUsers={systemUsersQuery.data ?? []}
             />
           )}
         </>

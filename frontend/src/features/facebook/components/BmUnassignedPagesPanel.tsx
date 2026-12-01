@@ -1,36 +1,29 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Ban,
   CheckCircle2,
-  Clock,
   Loader2,
   RotateCcw,
   Search,
-  Send,
-  Users,
 } from "lucide-react";
 import {
-  bulkAssignBmPages,
   bulkSetBmPagesExcluded,
   fetchBmPages,
   setBmPageExcluded,
 } from "../api";
-import type { BmPagesBatchResult, BmSystemUser } from "../types";
 
 type PageSubFilter = "unassigned" | "excluded" | "assigned" | "all";
 
 interface BmUnassignedPagesPanelProps {
   bmId: number;
-  systemUsers: BmSystemUser[];
   unassignedCount: number;
   excludedCount: number;
 }
 
 export function BmUnassignedPagesPanel({
   bmId,
-  systemUsers,
   unassignedCount,
   excludedCount,
 }: BmUnassignedPagesPanelProps) {
@@ -41,17 +34,7 @@ export function BmUnassignedPagesPanel({
     "followers_desc",
   );
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
-  const [targetSuId, setTargetSuId] = useState<string>("");
-  const [delaySeconds, setDelaySeconds] = useState<string>("2.5");
-  const [batchResult, setBatchResult] = useState<BmPagesBatchResult | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-
-  useEffect(() => {
-    if (!targetSuId && systemUsers.length > 0) {
-      const firstEmp = systemUsers.find((s) => s.role !== "ADMIN") ?? systemUsers[0];
-      setTargetSuId(firstEmp.fb_system_user_id);
-    }
-  }, [targetSuId, systemUsers]);
 
   const pagesQuery = useQuery({
     queryKey: ["fb-bm-pages", bmId, filterMode, search, sortBy],
@@ -96,23 +79,6 @@ export function BmUnassignedPagesPanel({
           ? `Đã loại ${res.updated_count} Page khỏi danh sách BM sẵn sàng (chỉ trong hệ thống).`
           : `Đã khôi phục ${res.updated_count} Page.`,
       });
-      invalidate();
-    },
-    onError: (err: Error) => setNotice({ tone: "error", text: err.message }),
-  });
-
-  const bulkAssignMutation = useMutation({
-    mutationFn: () => {
-      if (!targetSuId) throw new Error("Hãy chọn System User đích trước khi gán.");
-      return bulkAssignBmPages(bmId, {
-        fb_system_user_id: targetSuId,
-        fb_page_ids: selectedPageIds,
-        delay_seconds: Math.max(0, Number(delaySeconds) || 0),
-      });
-    },
-    onSuccess: (res) => {
-      setBatchResult(res);
-      setSelectedPageIds([]);
       invalidate();
     },
     onError: (err: Error) => setNotice({ tone: "error", text: err.message }),
@@ -188,93 +154,36 @@ export function BmUnassignedPagesPanel({
         </div>
       </div>
 
-      {/* Action bar for selected pages */}
+      {/* Action bar for local exclude / restore */}
       {selectedPageIds.length > 0 && (
-        <div className="space-y-2 rounded-2xl border border-indigo-500/40 bg-indigo-950/20 p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-xs font-semibold text-white">
-              Đã chọn <span className="text-indigo-300">{selectedPageIds.length}</span> Fanpage
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {filterMode !== "excluded" ? (
-                <>
-                  <div className="flex items-center gap-1.5 text-xs text-zinc-300">
-                    <Users className="h-3.5 w-3.5 text-indigo-400" />
-                    <select
-                      value={targetSuId}
-                      onChange={(e) => setTargetSuId(e.target.value)}
-                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-white"
-                    >
-                      {systemUsers.map((su) => (
-                        <option key={su.fb_system_user_id} value={su.fb_system_user_id}>
-                          {su.name} ({su.role} · {su.pages_count} Page)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <label className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300">
-                    <Clock className="h-3 w-3 text-amber-400" />
-                    <span>Delay (s):</span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0"
-                      max="15"
-                      value={delaySeconds}
-                      onChange={(e) => setDelaySeconds(e.target.value)}
-                      className="w-11 bg-transparent text-center text-white outline-none"
-                    />
-                  </label>
-
-                  <button
-                    type="button"
-                    disabled={bulkAssignMutation.isPending || !targetSuId}
-                    onClick={() => bulkAssignMutation.mutate()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                  >
-                    {bulkAssignMutation.isPending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Send className="h-3.5 w-3.5" />
-                    )}
-                    Gán cho System User
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={bulkExcludeMutation.isPending}
-                    onClick={() => bulkExcludeMutation.mutate(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
-                  >
-                    <Ban className="h-3.5 w-3.5" />
-                    Loại khỏi list
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  disabled={bulkExcludeMutation.isPending}
-                  onClick={() => bulkExcludeMutation.mutate(false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Khôi phục {selectedPageIds.length} Page
-                </button>
-              )}
-            </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-500/40 bg-indigo-950/20 p-3.5">
+          <div className="text-xs font-semibold text-white">
+            Đã chọn <span className="text-indigo-300">{selectedPageIds.length}</span> Fanpage
           </div>
 
-          {selectedPageIds.length > 10 && filterMode !== "excluded" && (
-            <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-              <span>
-                Bạn đang chọn <strong>{selectedPageIds.length} Page (&gt;10 Page)</strong>. Hệ thống khuyên mỗi đợt ≤10 Page và sẽ chạy giãn cách{" "}
-                <strong>{delaySeconds}s/Page</strong>, tự dừng ngay lập tức nếu Meta trả lỗi #368.
-              </span>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {filterMode !== "excluded" ? (
+              <button
+                type="button"
+                disabled={bulkExcludeMutation.isPending}
+                onClick={() => bulkExcludeMutation.mutate(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                <Ban className="h-3.5 w-3.5" />
+                Loại khỏi danh sách (cục bộ)
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={bulkExcludeMutation.isPending}
+                onClick={() => bulkExcludeMutation.mutate(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Khôi phục {selectedPageIds.length} Page
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -292,51 +201,6 @@ export function BmUnassignedPagesPanel({
             <AlertTriangle className="h-4 w-4 shrink-0" />
           )}
           <span>{notice.text}</span>
-        </div>
-      )}
-
-      {batchResult && (
-        <div
-          className={`space-y-2 rounded-xl border p-3.5 text-xs ${
-            batchResult.stopped_due_to_block
-              ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
-              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-          }`}
-        >
-          <div className="flex items-center justify-between font-semibold">
-            <span>
-              Kết quả gán cho {batchResult.system_user_name}: Thành công{" "}
-              {batchResult.succeeded_count}/{batchResult.total_requested}
-              {batchResult.failed_count > 0 ? ` · Lỗi: ${batchResult.failed_count}` : ""}
-              {batchResult.stopped_count > 0 ? ` · Dừng an toàn: ${batchResult.stopped_count}` : ""}
-            </span>
-            <button
-              type="button"
-              onClick={() => setBatchResult(null)}
-              className="text-[11px] opacity-80 hover:opacity-100"
-            >
-              Đóng
-            </button>
-          </div>
-          {batchResult.stop_reason && <p>{batchResult.stop_reason}</p>}
-          <div className="max-h-36 space-y-1 overflow-y-auto pt-1 text-[11px]">
-            {batchResult.results.map((r) => (
-              <div key={r.fb_page_id} className="flex items-center justify-between gap-2">
-                <span className="truncate">{r.page_name}</span>
-                <span
-                  className={
-                    r.status === "succeeded"
-                      ? "text-emerald-300"
-                      : r.status === "failed"
-                        ? "text-rose-300"
-                        : "text-amber-300"
-                  }
-                >
-                  {r.message}
-                </span>
-              </div>
-            ))}
-          </div>
         </div>
       )}
 
@@ -366,8 +230,8 @@ export function BmUnassignedPagesPanel({
                   <th className="px-3 py-2.5 font-medium">Fanpage</th>
                   <th className="px-3 py-2.5 font-medium">Followers (FL)</th>
                   <th className="px-3 py-2.5 font-medium">Loại</th>
-                  <th className="px-3 py-2.5 font-medium">Đang chỉ định</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Thao tác</th>
+                  <th className="px-3 py-2.5 font-medium">Đang sở hữu</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Thao tác cục bộ</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">

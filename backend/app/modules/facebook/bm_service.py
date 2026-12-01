@@ -1,7 +1,5 @@
-import asyncio
 from datetime import datetime, timezone
 import json
-import random
 import re
 from typing import Any
 from fastapi import HTTPException, status
@@ -9,36 +7,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
-from app.modules.facebook.bm_client import (
-    DEFAULT_APP_TASKS,
-    DEFAULT_PAGE_TASKS,
-    MetaBmClient,
-    is_action_block_error,
-)
+from app.modules.facebook.bm_client import MetaBmClient
 from app.modules.facebook.graph_client import MetaGraphError
-from app.modules.facebook.models import FbBmApp, FbBmConnection, FbBmPage, FbBmSystemUser
+from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
 from app.modules.facebook.schemas import (
-    BmAppAssignedUserOut,
-    BmAppCreateRequest,
-    BmAppOut,
-    BmAppSecretSaveRequest,
-    BmAppUserActionRequest,
     BmConnectionCreate,
     BmConnectionOut,
     BmConnectionUpdate,
-    BmGenTokenRequest,
-    BmGenTokenResponse,
     BmPageAssignedUserOut,
     BmPageExcludeRequest,
-    BmPageMutationItemResult,
     BmPageOut,
-    BmPagesBatchResultOut,
-    BmPagesBulkAssignRequest,
     BmPagesBulkExcludeRequest,
-    BmPagesBulkRemoveRequest,
     BmSyncResponse,
-    BmSystemUserAppAssetOut,
-    BmSystemUserCreateRequest,
     BmSystemUserOut,
     BmSystemUserPageAssetOut,
 )
@@ -74,7 +54,6 @@ def _serialize_connection(db: Session, conn: FbBmConnection) -> BmConnectionOut:
         .scalars()
         .all()
     )
-    apps = db.execute(select(FbBmApp).where(FbBmApp.bm_id == conn.id)).scalars().all()
     pages = db.execute(select(FbBmPage).where(FbBmPage.bm_id == conn.id)).scalars().all()
 
     excluded_c = 0
@@ -93,8 +72,6 @@ def _serialize_connection(db: Session, conn: FbBmConnection) -> BmConnectionOut:
         admin_fb_user_id=conn.admin_fb_user_id,
         admin_fb_user_name=conn.admin_fb_user_name,
         admin_role=conn.admin_role,
-        primary_app_id=conn.primary_app_id,
-        primary_app_name=conn.primary_app_name,
         masked_token=conn.masked_token,
         granted_scopes=scopes,
         status=conn.status,
@@ -103,7 +80,6 @@ def _serialize_connection(db: Session, conn: FbBmConnection) -> BmConnectionOut:
         last_error=conn.last_error,
         last_synced_at=conn.last_synced_at,
         total_system_users=len(sys_users),
-        total_apps=len(apps),
         total_pages=len(pages),
         unassigned_pages_count=unassigned_c,
         excluded_pages_count=excluded_c,
@@ -116,7 +92,6 @@ def _extract_business_id(raw_value: str | None) -> str | None:
     raw = (raw_value or "").strip()
     if not raw:
         return None
-    # Support pasting a full Meta Business Suite / Business Settings URL containing ?business_id=...
     match = re.search(r"[?&#]business_id=(\d+)", raw, flags=re.IGNORECASE)
     if match:
         return match.group(1)
@@ -220,8 +195,6 @@ async def _validate_admin_token_and_resolve_bm(
 
     matched_su = next((su for su in sys_users if su.fb_system_user_id == uid), None)
     if matched_su is None:
-        # /me returns the app-scoped System User ID (e.g. 122098...), whereas /{business_id}/system_users
-        # may return the business-scoped System User ID (e.g. 615970...). Fall back to unique exact name match.
         name_matches = [
             su for su in sys_users if su.name.strip().lower() == uname.strip().lower()
         ]
@@ -239,7 +212,6 @@ async def _validate_admin_token_and_resolve_bm(
             ),
         )
 
-    app_info = await bm_client.fetch_token_app_info(raw_token)
     return {
         "uid": uid,
         "uname": uname,
@@ -247,7 +219,6 @@ async def _validate_admin_token_and_resolve_bm(
         "business_id": bid,
         "business_name": bname,
         "role": matched_su.role.upper(),
-        "primary_app": app_info,
         "system_users": sys_users,
     }
 
@@ -260,6 +231,7 @@ async def _run_full_bm_sync(
     *,
     prefetched_system_users: list[Any] | None = None,
 ) -> BmSyncResponse:
+    """Read-only sync of BM System Users, BM Pages, and each System User's owned/assigned Pages."""
     now = _utcnow()
     bid = conn.business_id
 
@@ -268,16 +240,9 @@ async def _run_full_bm_sync(
         if prefetched_system_users is not None
         else await bm_client.fetch_system_users(raw_token, bid)
     )
-    remote_apps = await bm_client.fetch_bm_apps(raw_token, bid)
-    # Also ensure the primary_app is present in apps list if Meta omitted it from owned/client
-    if conn.primary_app_id and not any(a.fb_app_id == conn.primary_app_id for a in remote_apps):
-        app_detail = await bm_client.fetch_token_app_info(raw_token)
-        if app_detail is not None:
-            remote_apps.append(app_detail)
-
     remote_pages = await bm_client.fetch_bm_pages(raw_token, bid)
 
-    # Fetch assigned_pages per System User (O(S) instead of O(P)) -> build Page <-> SU matrix!
+    # Fetch assigned_pages per System User (read-only) -> build Page <-> SU ownership map
     su_pages_map: dict[str, list[str]] = {}
     page_users_map: dict[str, list[dict[str, Any]]] = {}
     for su in sys_users:
@@ -288,53 +253,6 @@ async def _run_full_bm_sync(
             su_pids.append(pid)
             page_users_map.setdefault(pid, []).append({"user_id": su_id, "tasks": tasks})
         su_pages_map[su_id] = su_pids
-
-    # Fetch assigned_users per App -> build App <-> SU matrix!
-    su_apps_map: dict[str, list[str]] = {}
-    existing_apps = {
-        a.fb_app_id: a
-        for a in db.execute(select(FbBmApp).where(FbBmApp.bm_id == conn.id)).scalars().all()
-    }
-    # Keep manually added apps as well so we don't drop them unless deleted
-    seen_app_ids: set[str] = set()
-    for app_item in remote_apps:
-        seen_app_ids.add(app_item.fb_app_id)
-        assigned_app_users = await bm_client.fetch_app_assigned_users(
-            raw_token, app_item.fb_app_id, bid
-        )
-        for au in assigned_app_users:
-            su_apps_map.setdefault(au["user_id"], []).append(app_item.fb_app_id)
-
-        row = existing_apps.get(app_item.fb_app_id)
-        if row is None:
-            row = FbBmApp(
-                bm_id=conn.id,
-                fb_app_id=app_item.fb_app_id,
-                name=app_item.name,
-                ownership_type=app_item.ownership_type,
-                link=app_item.link,
-                icon_url=app_item.icon_url,
-                assigned_users_json=json.dumps(assigned_app_users, ensure_ascii=False),
-                last_synced_at=now,
-            )
-            db.add(row)
-        else:
-            row.name = app_item.name
-            row.ownership_type = app_item.ownership_type
-            row.link = app_item.link
-            row.icon_url = app_item.icon_url
-            row.assigned_users_json = json.dumps(assigned_app_users, ensure_ascii=False)
-            row.last_synced_at = now
-
-    for app_id, row in existing_apps.items():
-        if app_id not in seen_app_ids and row.ownership_type == "manual":
-            assigned_app_users = await bm_client.fetch_app_assigned_users(raw_token, app_id, bid)
-            for au in assigned_app_users:
-                su_apps_map.setdefault(au["user_id"], []).append(app_id)
-            row.assigned_users_json = json.dumps(assigned_app_users, ensure_ascii=False)
-            row.last_synced_at = now
-        elif app_id not in seen_app_ids:
-            db.delete(row)
 
     # Upsert System Users
     existing_sus = {
@@ -348,7 +266,6 @@ async def _run_full_bm_sync(
         seen_su_ids.add(su.fb_system_user_id)
         row = existing_sus.get(su.fb_system_user_id)
         p_ids = su_pages_map.get(su.fb_system_user_id, [])
-        a_ids = su_apps_map.get(su.fb_system_user_id, [])
         if row is None:
             row = FbBmSystemUser(
                 bm_id=conn.id,
@@ -357,7 +274,7 @@ async def _run_full_bm_sync(
                 role=su.role,
                 meta_created_time=su.created_time,
                 assigned_page_ids_json=json.dumps(p_ids),
-                assigned_app_ids_json=json.dumps(a_ids),
+                assigned_app_ids_json="[]",
                 last_synced_at=now,
             )
             db.add(row)
@@ -366,7 +283,6 @@ async def _run_full_bm_sync(
             row.role = su.role
             row.meta_created_time = su.created_time
             row.assigned_page_ids_json = json.dumps(p_ids)
-            row.assigned_app_ids_json = json.dumps(a_ids)
             row.last_synced_at = now
 
     for su_id, row in existing_sus.items():
@@ -422,13 +338,12 @@ async def _run_full_bm_sync(
     return BmSyncResponse(
         connection=out,
         system_users_count=out.total_system_users,
-        apps_count=out.total_apps,
         pages_count=out.total_pages,
         unassigned_pages_count=out.unassigned_pages_count,
         excluded_pages_count=out.excluded_pages_count,
         message=(
-            f"Đã quét BM '{conn.business_name}': {out.total_system_users} System User, "
-            f"{out.total_apps} App, {out.total_pages} Page ({out.unassigned_pages_count} chưa chỉ định)."
+            f"Đã quét BM '{conn.business_name}' (chỉ đọc): {out.total_system_users} Người dùng hệ thống, "
+            f"{out.total_pages} Page ({out.unassigned_pages_count} chưa chỉ định)."
         ),
     )
 
@@ -458,7 +373,6 @@ async def create_bm_connection(
             detail=f"BM '{info['business_name']}' ({info['business_id']}) đã được kết nối dưới tên '{existing.name}'.",
         )
 
-    primary_app = info["primary_app"]
     conn = FbBmConnection(
         name=(payload.name or "").strip() or info["business_name"],
         business_id=info["business_id"],
@@ -466,8 +380,6 @@ async def create_bm_connection(
         admin_fb_user_id=info["uid"],
         admin_fb_user_name=info["uname"],
         admin_role=info["role"],
-        primary_app_id=primary_app.fb_app_id if primary_app else None,
-        primary_app_name=primary_app.name if primary_app else None,
         token_hash=hash_secret(raw_token),
         encrypted_token=encrypt_secret(raw_token),
         masked_token=mask_secret(raw_token),
@@ -506,8 +418,6 @@ async def update_bm_connection(
         conn.admin_fb_user_id = info["uid"]
         conn.admin_fb_user_name = info["uname"]
         conn.admin_role = info["role"]
-        conn.primary_app_id = info["primary_app"].fb_app_id if info["primary_app"] else conn.primary_app_id
-        conn.primary_app_name = info["primary_app"].name if info["primary_app"] else conn.primary_app_name
         conn.token_hash = hash_secret(raw_token)
         conn.encrypted_token = encrypt_secret(raw_token)
         conn.masked_token = mask_secret(raw_token)
@@ -548,7 +458,7 @@ async def sync_bm_connection(
         ) from exc
 
 
-# --- System Users + Assets + Gen Token ---
+# --- System Users (Read-Only) ---
 
 
 def list_bm_system_users(db: Session, bm_id: int) -> list[BmSystemUserOut]:
@@ -566,12 +476,7 @@ def list_bm_system_users(db: Session, bm_id: int) -> list[BmSystemUserOut]:
         p.fb_page_id: p
         for p in db.execute(select(FbBmPage).where(FbBmPage.bm_id == bm_id)).scalars().all()
     }
-    apps_by_aid = {
-        a.fb_app_id: a
-        for a in db.execute(select(FbBmApp).where(FbBmApp.bm_id == bm_id)).scalars().all()
-    }
 
-    # Build quick lookup from page_users & app_users for accurate tasks per SU
     page_tasks_for: dict[tuple[str, str], list[str]] = {}
     for p in pages_by_pid.values():
         for au in _loads_json(p.assigned_users_json, []):
@@ -580,18 +485,9 @@ def list_bm_system_users(db: Session, bm_id: int) -> list[BmSystemUserOut]:
                     str(t) for t in (au.get("tasks") or [])
                 ]
 
-    app_tasks_for: dict[tuple[str, str], list[str]] = {}
-    for a in apps_by_aid.values():
-        for au in _loads_json(a.assigned_users_json, []):
-            if isinstance(au, dict) and au.get("user_id"):
-                app_tasks_for[(str(au["user_id"]), a.fb_app_id)] = [
-                    str(t) for t in (au.get("tasks") or [])
-                ]
-
     result: list[BmSystemUserOut] = []
     for su in sus:
         pids = [str(pid) for pid in _loads_json(su.assigned_page_ids_json, [])]
-        aids = [str(aid) for aid in _loads_json(su.assigned_app_ids_json, [])]
 
         page_assets: list[BmSystemUserPageAssetOut] = []
         for pid in pids:
@@ -608,18 +504,6 @@ def list_bm_system_users(db: Session, bm_id: int) -> list[BmSystemUserOut]:
             )
         page_assets.sort(key=lambda x: (-x.followers_count, x.name.lower()))
 
-        app_assets: list[BmSystemUserAppAssetOut] = []
-        for aid in aids:
-            a_row = apps_by_aid.get(aid)
-            app_assets.append(
-                BmSystemUserAppAssetOut(
-                    fb_app_id=aid,
-                    name=a_row.name if a_row else f"App {aid}",
-                    ownership_type=a_row.ownership_type if a_row else "owned",
-                    tasks=app_tasks_for.get((su.fb_system_user_id, aid), []),
-                )
-            )
-
         result.append(
             BmSystemUserOut(
                 id=su.id,
@@ -629,364 +513,14 @@ def list_bm_system_users(db: Session, bm_id: int) -> list[BmSystemUserOut]:
                 role=su.role,
                 meta_created_time=su.meta_created_time,
                 pages_count=len(page_assets),
-                apps_count=len(app_assets),
                 pages=page_assets,
-                apps=app_assets,
                 last_synced_at=su.last_synced_at,
             )
         )
     return result
 
 
-async def create_bm_system_user(
-    db: Session,
-    bm_id: int,
-    payload: BmSystemUserCreateRequest,
-    bm_client: MetaBmClient,
-) -> BmSystemUserOut:
-    conn = _get_bm_or_404(db, bm_id)
-    raw_token = decrypt_secret(conn.encrypted_token)
-    try:
-        created = await bm_client.create_system_user(
-            raw_token, conn.business_id, payload.name.strip(), payload.role
-        )
-    except MetaGraphError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Không tạo được Người dùng hệ thống trên BM: {exc.format_short()}",
-        ) from exc
-
-    row = FbBmSystemUser(
-        bm_id=conn.id,
-        fb_system_user_id=created.fb_system_user_id,
-        name=created.name,
-        role=created.role,
-        meta_created_time=created.created_time,
-        assigned_page_ids_json="[]",
-        assigned_app_ids_json="[]",
-        last_synced_at=_utcnow(),
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return BmSystemUserOut(
-        id=row.id,
-        bm_id=row.bm_id,
-        fb_system_user_id=row.fb_system_user_id,
-        name=row.name,
-        role=row.role,
-        meta_created_time=row.meta_created_time,
-        pages_count=0,
-        apps_count=0,
-        pages=[],
-        apps=[],
-        last_synced_at=row.last_synced_at,
-    )
-
-
-async def generate_bm_system_user_token(
-    db: Session,
-    bm_id: int,
-    fb_system_user_id: str,
-    payload: BmGenTokenRequest,
-    bm_client: MetaBmClient,
-) -> BmGenTokenResponse:
-    conn = _get_bm_or_404(db, bm_id)
-    su = db.execute(
-        select(FbBmSystemUser).where(
-            FbBmSystemUser.bm_id == bm_id,
-            FbBmSystemUser.fb_system_user_id == fb_system_user_id,
-        )
-    ).scalar_one_or_none()
-    if su is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy System User trong BM.")
-
-    app_row = db.execute(
-        select(FbBmApp).where(
-            FbBmApp.bm_id == bm_id,
-            FbBmApp.fb_app_id == payload.fb_app_id.strip(),
-        )
-    ).scalar_one_or_none()
-    if app_row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy App này trong BM.")
-
-    app_secret = (payload.app_secret_override or "").strip()
-    if not app_secret:
-        if not app_row.encrypted_app_secret:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"App '{app_row.name}' chưa lưu App Secret. Hãy vào mục 'App của BM' để nhập & kiểm chứng App Secret trước.",
-            )
-        app_secret = decrypt_secret(app_row.encrypted_app_secret)
-
-    scopes = [s.strip() for s in payload.scopes if s.strip()]
-    if not scopes:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Hãy chọn ít nhất 1 quyền (scope) để tạo Token.")
-
-    raw_admin_token = decrypt_secret(conn.encrypted_token)
-
-    # Guard against Meta #100 Invalid appsecret_proof when the selected App differs or secret mismatches
-    if conn.primary_app_id and conn.primary_app_id != app_row.fb_app_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"BM Admin Token hiện tại thuộc về App ID {conn.primary_app_id}, "
-                f"không khớp App ID {app_row.fb_app_id} đã chọn để Gen Token (sẽ gây lỗi Meta #100 appsecret_proof)."
-            ),
-        )
-
-    try:
-        new_token = await bm_client.generate_system_user_token(
-            raw_admin_token,
-            su.fb_system_user_id,
-            app_row.fb_app_id,
-            app_secret,
-            scopes,
-            expiring_token=payload.expiring_token,
-        )
-    except MetaGraphError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Gen Token thất bại cho '{su.name}': {exc.format_short()}",
-        ) from exc
-
-    return BmGenTokenResponse(
-        fb_system_user_id=su.fb_system_user_id,
-        system_user_name=su.name,
-        fb_app_id=app_row.fb_app_id,
-        app_name=app_row.name,
-        scopes=scopes,
-        access_token=new_token,
-        masked_token=mask_secret(new_token),
-    )
-
-
-# --- Apps Management ---
-
-
-def _serialize_app(conn: FbBmConnection, row: FbBmApp) -> BmAppOut:
-    raw_users = _loads_json(row.assigned_users_json, [])
-    users = [
-        BmAppAssignedUserOut(
-            user_id=str(u.get("user_id") or ""),
-            name=str(u.get("name") or ""),
-            tasks=[str(t) for t in (u.get("tasks") or [])],
-        )
-        for u in raw_users
-        if isinstance(u, dict) and u.get("user_id")
-    ]
-    return BmAppOut(
-        id=row.id,
-        bm_id=row.bm_id,
-        fb_app_id=row.fb_app_id,
-        name=row.name,
-        ownership_type=row.ownership_type,
-        link=row.link,
-        icon_url=row.icon_url,
-        is_primary_admin_app=bool(conn.primary_app_id and conn.primary_app_id == row.fb_app_id),
-        has_app_secret=bool(row.encrypted_app_secret),
-        masked_app_secret=row.masked_app_secret,
-        app_secret_verified=bool(row.app_secret_verified),
-        assigned_users=users,
-        last_synced_at=row.last_synced_at,
-    )
-
-
-def list_bm_apps(db: Session, bm_id: int) -> list[BmAppOut]:
-    conn = _get_bm_or_404(db, bm_id)
-    rows = (
-        db.execute(select(FbBmApp).where(FbBmApp.bm_id == bm_id).order_by(FbBmApp.name.asc()))
-        .scalars()
-        .all()
-    )
-    items = [_serialize_app(conn, r) for r in rows]
-    items.sort(key=lambda a: (0 if a.is_primary_admin_app else 1, a.name.lower()))
-    return items
-
-
-async def add_manual_bm_app(
-    db: Session, bm_id: int, payload: BmAppCreateRequest, bm_client: MetaBmClient
-) -> BmAppOut:
-    conn = _get_bm_or_404(db, bm_id)
-    aid = payload.fb_app_id.strip()
-    existing = db.execute(
-        select(FbBmApp).where(FbBmApp.bm_id == bm_id, FbBmApp.fb_app_id == aid)
-    ).scalar_one_or_none()
-    if existing is not None:
-        return _serialize_app(conn, existing)
-
-    raw_token = decrypt_secret(conn.encrypted_token)
-    try:
-        detail = await bm_client.fetch_app_detail(raw_token, aid)
-        assigned = await bm_client.fetch_app_assigned_users(raw_token, aid, conn.business_id)
-    except MetaGraphError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Không truy xuất được thông tin App ID '{aid}': {exc.format_short()}",
-        ) from exc
-
-    row = FbBmApp(
-        bm_id=conn.id,
-        fb_app_id=detail.fb_app_id,
-        name=detail.name,
-        ownership_type="manual",
-        link=detail.link,
-        icon_url=detail.icon_url,
-        assigned_users_json=json.dumps(assigned, ensure_ascii=False),
-        last_synced_at=_utcnow(),
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return _serialize_app(conn, row)
-
-
-async def save_bm_app_secret(
-    db: Session,
-    bm_id: int,
-    fb_app_id: str,
-    payload: BmAppSecretSaveRequest,
-    bm_client: MetaBmClient,
-) -> BmAppOut:
-    conn = _get_bm_or_404(db, bm_id)
-    row = db.execute(
-        select(FbBmApp).where(FbBmApp.bm_id == bm_id, FbBmApp.fb_app_id == fb_app_id.strip())
-    ).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy App trong BM.")
-
-    secret = payload.app_secret.strip()
-    verified = False
-    if payload.verify_with_meta:
-        raw_token = decrypt_secret(conn.encrypted_token)
-        if conn.primary_app_id and conn.primary_app_id != row.fb_app_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"Admin Token hiện thuộc App ID {conn.primary_app_id}, nên chỉ xác thực được App Secret "
-                    f"cho App {conn.primary_app_id}. Để Gen Token bằng App {row.fb_app_id}, hãy dùng Admin Token của chính App đó."
-                ),
-            )
-        try:
-            ok = await bm_client.verify_app_secret_for_token(raw_token, row.fb_app_id, secret)
-        except MetaGraphError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"App Secret không hợp lệ với App '{row.name}' ({row.fb_app_id}): {exc.format_short()}",
-            ) from exc
-        if not ok:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"App Secret không khớp với App ID {row.fb_app_id}.",
-            )
-        verified = True
-
-    row.encrypted_app_secret = encrypt_secret(secret)
-    row.masked_app_secret = mask_secret(secret)
-    row.app_secret_verified = verified
-    db.commit()
-    db.refresh(row)
-    return _serialize_app(conn, row)
-
-
-async def assign_system_user_to_app(
-    db: Session,
-    bm_id: int,
-    fb_app_id: str,
-    payload: BmAppUserActionRequest,
-    bm_client: MetaBmClient,
-) -> BmAppOut:
-    conn = _get_bm_or_404(db, bm_id)
-    app_row = db.execute(
-        select(FbBmApp).where(FbBmApp.bm_id == bm_id, FbBmApp.fb_app_id == fb_app_id.strip())
-    ).scalar_one_or_none()
-    su = db.execute(
-        select(FbBmSystemUser).where(
-            FbBmSystemUser.bm_id == bm_id,
-            FbBmSystemUser.fb_system_user_id == payload.fb_system_user_id.strip(),
-        )
-    ).scalar_one_or_none()
-    if app_row is None or su is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy App hoặc System User trong BM.")
-
-    raw_token = decrypt_secret(conn.encrypted_token)
-    tasks = payload.tasks or DEFAULT_APP_TASKS
-    try:
-        await bm_client.assign_user_to_app(
-            raw_token, app_row.fb_app_id, su.fb_system_user_id, conn.business_id, tasks
-        )
-    except MetaGraphError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Không gán được System User '{su.name}' vào App '{app_row.name}': {exc.format_short()}",
-        ) from exc
-
-    # Update local cache mirrors
-    app_users = [
-        u
-        for u in _loads_json(app_row.assigned_users_json, [])
-        if isinstance(u, dict) and u.get("user_id") != su.fb_system_user_id
-    ]
-    app_users.append({"user_id": su.fb_system_user_id, "name": su.name, "tasks": tasks})
-    app_row.assigned_users_json = json.dumps(app_users, ensure_ascii=False)
-
-    su_apps = [str(x) for x in _loads_json(su.assigned_app_ids_json, [])]
-    if app_row.fb_app_id not in su_apps:
-        su_apps.append(app_row.fb_app_id)
-        su.assigned_app_ids_json = json.dumps(su_apps)
-
-    db.commit()
-    db.refresh(app_row)
-    return _serialize_app(conn, app_row)
-
-
-async def remove_system_user_from_app(
-    db: Session,
-    bm_id: int,
-    fb_app_id: str,
-    fb_system_user_id: str,
-    bm_client: MetaBmClient,
-) -> BmAppOut:
-    conn = _get_bm_or_404(db, bm_id)
-    app_row = db.execute(
-        select(FbBmApp).where(FbBmApp.bm_id == bm_id, FbBmApp.fb_app_id == fb_app_id.strip())
-    ).scalar_one_or_none()
-    su = db.execute(
-        select(FbBmSystemUser).where(
-            FbBmSystemUser.bm_id == bm_id,
-            FbBmSystemUser.fb_system_user_id == fb_system_user_id.strip(),
-        )
-    ).scalar_one_or_none()
-    if app_row is None or su is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy App hoặc System User trong BM.")
-
-    raw_token = decrypt_secret(conn.encrypted_token)
-    try:
-        await bm_client.remove_user_from_app(
-            raw_token, app_row.fb_app_id, su.fb_system_user_id, conn.business_id
-        )
-    except MetaGraphError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Không gỡ được System User '{su.name}' khỏi App '{app_row.name}': {exc.format_short()}",
-        ) from exc
-
-    app_users = [
-        u
-        for u in _loads_json(app_row.assigned_users_json, [])
-        if isinstance(u, dict) and u.get("user_id") != su.fb_system_user_id
-    ]
-    app_row.assigned_users_json = json.dumps(app_users, ensure_ascii=False)
-
-    su_apps = [str(x) for x in _loads_json(su.assigned_app_ids_json, []) if x != app_row.fb_app_id]
-    su.assigned_app_ids_json = json.dumps(su_apps)
-
-    db.commit()
-    db.refresh(app_row)
-    return _serialize_app(conn, app_row)
-
-
-# --- Pages Pool, Local Exclude ("Loại"), and #368-Safe Assign / Remove ---
+# --- Pages Pool & Local-Only Exclude ("Loại") ---
 
 
 def _serialize_bm_page(
@@ -1118,198 +652,3 @@ def bulk_set_bm_pages_excluded(
         row.excluded_reason = (payload.reason or "").strip() or None if payload.exclude else None
     db.commit()
     return {"updated_count": len(rows)}
-
-
-def _update_local_page_su_cache(
-    db: Session,
-    bm_id: int,
-    fb_page_id: str,
-    su_id: str,
-    *,
-    action: str,
-    tasks: list[str] | None = None,
-) -> None:
-    page_row = db.execute(
-        select(FbBmPage).where(FbBmPage.bm_id == bm_id, FbBmPage.fb_page_id == fb_page_id)
-    ).scalar_one_or_none()
-    su_row = db.execute(
-        select(FbBmSystemUser).where(
-            FbBmSystemUser.bm_id == bm_id, FbBmSystemUser.fb_system_user_id == su_id
-        )
-    ).scalar_one_or_none()
-
-    if page_row is not None:
-        cur_au = [
-            item
-            for item in _loads_json(page_row.assigned_users_json, [])
-            if isinstance(item, dict) and str(item.get("user_id") or "") != su_id
-        ]
-        if action == "assign":
-            cur_au.append({"user_id": su_id, "tasks": tasks or DEFAULT_PAGE_TASKS})
-        page_row.assigned_users_json = json.dumps(cur_au, ensure_ascii=False)
-
-    if su_row is not None:
-        cur_pids = [str(pid) for pid in _loads_json(su_row.assigned_page_ids_json, [])]
-        if action == "assign" and fb_page_id not in cur_pids:
-            cur_pids.append(fb_page_id)
-        elif action == "remove":
-            cur_pids = [pid for pid in cur_pids if pid != fb_page_id]
-        su_row.assigned_page_ids_json = json.dumps(cur_pids)
-
-
-async def _run_throttled_page_user_batch(
-    db: Session,
-    bm_id: int,
-    *,
-    action: str,
-    fb_system_user_id: str,
-    fb_page_ids: list[str],
-    tasks: list[str],
-    delay_seconds: float,
-    bm_client: MetaBmClient,
-) -> BmPagesBatchResultOut:
-    conn = _get_bm_or_404(db, bm_id)
-    su = db.execute(
-        select(FbBmSystemUser).where(
-            FbBmSystemUser.bm_id == bm_id,
-            FbBmSystemUser.fb_system_user_id == fb_system_user_id.strip(),
-        )
-    ).scalar_one_or_none()
-    if su is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy Người dùng hệ thống trong BM.",
-        )
-
-    unique_pids = list(dict.fromkeys(p.strip() for p in fb_page_ids if p.strip()))
-    pages_by_pid = {
-        p.fb_page_id: p
-        for p in db.execute(
-            select(FbBmPage).where(FbBmPage.bm_id == bm_id, FbBmPage.fb_page_id.in_(unique_pids))
-        )
-        .scalars()
-        .all()
-    }
-    page_names = {
-        pid: (pages_by_pid[pid].name if pid in pages_by_pid else f"Page {pid}")
-        for pid in unique_pids
-    }
-
-    raw_token = decrypt_secret(conn.encrypted_token)
-    business_id = conn.business_id
-    su_id = su.fb_system_user_id
-    su_name = su.name
-    # Release any active SQLite read snapshot before async HTTP loop
-    db.commit()
-
-    results: list[BmPageMutationItemResult] = []
-    succeeded = 0
-    failed = 0
-    stopped = 0
-    stopped_due_to_block = False
-    stop_reason: str | None = None
-
-    for idx, pid in enumerate(unique_pids):
-        if stopped_due_to_block:
-            stopped += 1
-            results.append(
-                BmPageMutationItemResult(
-                    fb_page_id=pid,
-                    page_name=page_names[pid],
-                    status="stopped",
-                    message="Đã tạm dừng để tránh bị Meta chặn (#368).",
-                )
-            )
-            continue
-
-        if idx > 0 and delay_seconds > 0:
-            jitter = min(0.5, delay_seconds * 0.2)
-            await asyncio.sleep(delay_seconds + random.uniform(0.0, jitter))
-
-        try:
-            if action == "assign":
-                await bm_client.assign_user_to_page(
-                    raw_token, pid, su_id, business_id, tasks or DEFAULT_PAGE_TASKS
-                )
-            else:
-                await bm_client.remove_user_from_page(raw_token, pid, su_id, business_id)
-
-            _update_local_page_su_cache(
-                db, bm_id, pid, su_id, action=action, tasks=tasks
-            )
-            db.commit()
-            succeeded += 1
-            results.append(
-                BmPageMutationItemResult(
-                    fb_page_id=pid,
-                    page_name=page_names[pid],
-                    status="succeeded",
-                    message="Gán Page thành công." if action == "assign" else "Gỡ Page thành công.",
-                )
-            )
-        except MetaGraphError as exc:
-            err_msg = exc.format_short()
-            failed += 1
-            results.append(
-                BmPageMutationItemResult(
-                    fb_page_id=pid,
-                    page_name=page_names[pid],
-                    status="failed",
-                    message=err_msg,
-                )
-            )
-            if is_action_block_error(exc):
-                stopped_due_to_block = True
-                stop_reason = (
-                    f"Phát hiện giới hạn tốc độ / khóa tạm thời từ Meta ({err_msg}). "
-                    "Hệ thống đã dừng ngay các Page còn lại để bảo vệ BM Admin."
-                )
-
-    return BmPagesBatchResultOut(
-        action=action,  # type: ignore[arg-type]
-        fb_system_user_id=su_id,
-        system_user_name=su_name,
-        total_requested=len(unique_pids),
-        succeeded_count=succeeded,
-        failed_count=failed,
-        stopped_count=stopped,
-        stopped_due_to_block=stopped_due_to_block,
-        stop_reason=stop_reason,
-        results=results,
-    )
-
-
-async def bulk_assign_pages_to_system_user(
-    db: Session,
-    bm_id: int,
-    payload: BmPagesBulkAssignRequest,
-    bm_client: MetaBmClient,
-) -> BmPagesBatchResultOut:
-    return await _run_throttled_page_user_batch(
-        db,
-        bm_id,
-        action="assign",
-        fb_system_user_id=payload.fb_system_user_id,
-        fb_page_ids=payload.fb_page_ids,
-        tasks=payload.tasks or DEFAULT_PAGE_TASKS,
-        delay_seconds=payload.delay_seconds,
-        bm_client=bm_client,
-    )
-
-
-async def bulk_remove_pages_from_system_user(
-    db: Session,
-    bm_id: int,
-    payload: BmPagesBulkRemoveRequest,
-    bm_client: MetaBmClient,
-) -> BmPagesBatchResultOut:
-    return await _run_throttled_page_user_batch(
-        db,
-        bm_id,
-        action="remove",
-        fb_system_user_id=payload.fb_system_user_id,
-        fb_page_ids=payload.fb_page_ids,
-        tasks=[],
-        delay_seconds=payload.delay_seconds,
-        bm_client=bm_client,
-    )
