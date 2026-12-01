@@ -277,13 +277,19 @@ def test_analytics_sync_growth_viral_and_page_groups() -> None:
             assert len(top_viral) == 1
             assert top_viral[0]["fb_reel_id"] == "reel_a1"
 
-            # Settings update
+            # Settings update: intervals < 60 minutes must be rejected to protect BM
+            bad_cfg = client.patch(
+                "/api/v1/analytics/settings",
+                json={"auto_sync_enabled": True, "sync_interval_minutes": 15},
+            )
+            assert bad_cfg.status_code == 422
+
             cfg = client.patch(
                 "/api/v1/analytics/settings",
-                json={"auto_sync_enabled": False, "sync_interval_minutes": 30, "reels_limit_per_page": 50},
+                json={"auto_sync_enabled": False, "sync_interval_minutes": 120, "reels_limit_per_page": 50},
             ).json()
             assert cfg["auto_sync_enabled"] is False
-            assert cfg["sync_interval_minutes"] == 30
+            assert cfg["sync_interval_minutes"] == 120
             assert cfg["reels_limit_per_page"] == 50
     finally:
         app.dependency_overrides.clear()
@@ -563,5 +569,58 @@ def test_page_post_error_lock_and_verify_unlock() -> None:
             assert r_ok.json()["unlocked"] is True
             assert r_ok.json()["page"]["effective_status"]["status"] == "ready"
             assert len(vgraph.deleted) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_analytics_sync_aborts_immediately_on_auth_or_rate_limit_error() -> None:
+    from app.modules.facebook.graph_client import MetaGraphError
+
+    class MultiPageGraphSetup(FakeGraphForSetup):
+        def __init__(self) -> None:
+            self.pages = [
+                MetaManagedPage(
+                    fb_page_id=f"300{i}",
+                    name=f"Page Test {i}",
+                    access_token=f"ptok_300{i}",
+                    category="Media",
+                    followers_count=1000 * i,
+                    fan_count=900 * i,
+                    tasks=["MANAGE", "ANALYZE"],
+                )
+                for i in range(1, 6)
+            ]
+
+    class FatalRateLimitAnalyticsClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def fetch_page_basic_stats(self, page_access_token: str, fb_page_id: str) -> RemotePageStats:
+            self.calls.append(fb_page_id)
+            raise MetaGraphError(
+                "Error validating application. Application has been deleted.",
+                code=190,
+                status_code=400,
+            )
+
+        async def fetch_page_reels(self, page_access_token: str, fb_page_id: str, limit: int = 30):
+            return []
+
+    fake_setup = MultiPageGraphSetup()
+    fatal_client = FatalRateLimitAnalyticsClient()
+    client, _ = _build_client(fake_setup, fatal_client)
+    try:
+        with client:
+            client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok Abort", "access_token": "EAA_ABORT_SYNC_001"},
+            )
+            res = client.post("/api/v1/analytics/sync?inline=true", json={})
+            assert res.status_code == 202, res.text
+            job = res.json()
+            assert job["status"] == "failed"
+            assert job["skipped_pages"] >= 3
+            assert len(fatal_client.calls) <= analytics_service.SYNC_PAGE_CONCURRENCY
+            assert "dừng đồng bộ khẩn cấp" in (job["error_summary"] or "").lower()
     finally:
         app.dependency_overrides.clear()

@@ -4,6 +4,12 @@ from typing import Any
 import httpx
 
 from app.core.config import get_settings
+from app.core.meta_rate_guard import (
+    ensure_token_ready,
+    inspect_response_usage,
+    is_sync_abort_error,
+    record_meta_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 # Valid Reels video_insights metrics (post_impressions_unique was deprecated by Meta and caused 400 fallback loops)
@@ -147,8 +153,8 @@ class MetaAnalyticsClient:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout, connect=8.0),
                 limits=httpx.Limits(
-                    max_connections=30,
-                    max_keepalive_connections=20,
+                    max_connections=6,
+                    max_keepalive_connections=4,
                     keepalive_expiry=30.0,
                 ),
             )
@@ -196,6 +202,7 @@ class MetaAnalyticsClient:
         token: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        ensure_token_ready(token)
         client = self._get_client()
         try:
             response = await client.get(url, headers=self._headers(token), params=params)
@@ -203,7 +210,13 @@ class MetaAnalyticsClient:
             raise MetaGraphError("Hết thời gian kết nối tới Meta Graph API (timeout).") from exc
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi gọi Meta Graph API: {exc}") from exc
-        return self._parse_response(response)
+        try:
+            data = self._parse_response(response)
+        except MetaGraphError as exc:
+            record_meta_error(token, exc)
+            raise
+        inspect_response_usage(token, response.headers, raise_on_cooldown=True)
+        return data
 
     async def fetch_page_basic_stats(
         self, page_access_token: str, fb_page_id: str
@@ -244,7 +257,7 @@ class MetaAnalyticsClient:
             )
             nested_ok = True
         except MetaGraphError as exc:
-            if exc.is_auth_error:
+            if exc.is_auth_error or is_sync_abort_error(exc):
                 raise
             # Retry /video_reels without nested video_insights, then fall back to /videos
             try:
@@ -254,7 +267,7 @@ class MetaAnalyticsClient:
                     params={"fields": base_fields, "limit": limit},
                 )
             except MetaGraphError as exc2:
-                if exc2.is_auth_error:
+                if exc2.is_auth_error or is_sync_abort_error(exc2):
                     raise
                 payload = await self._get(
                     f"{self.base_url}/{fb_page_id}/videos",
@@ -316,7 +329,7 @@ class MetaAnalyticsClient:
             )
             return _parse_insights_list(payload.get("data"))
         except MetaGraphError as exc:
-            if exc.is_auth_error:
+            if exc.is_auth_error or is_sync_abort_error(exc):
                 raise
             # Probe metrics individually only once and cache unsupported metrics globally
             collected: list[dict[str, Any]] = []
@@ -331,6 +344,8 @@ class MetaAnalyticsClient:
                         if isinstance(item, dict):
                             collected.append(item)
                 except MetaGraphError as single_exc:
+                    if single_exc.is_auth_error or is_sync_abort_error(single_exc):
+                        raise
                     if single_exc.code == 100 and "valid insights metric" in single_exc.message.lower():
                         _UNSUPPORTED_METRICS.add(metric)
                     continue
