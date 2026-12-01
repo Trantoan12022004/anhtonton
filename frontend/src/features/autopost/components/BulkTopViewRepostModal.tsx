@@ -388,7 +388,7 @@ export function BulkTopViewRepostModal({
           <span className="text-xs text-zinc-400">
             Chiến dịch chạy nền tuần tự với giãn cách{" "}
             <strong className="text-zinc-200">
-              {settingsQuery.data?.delay_min_seconds ?? 20}–{settingsQuery.data?.delay_max_seconds ?? 45}s/Page
+              {settingsQuery.data?.delay_min_seconds ?? 60}–{settingsQuery.data?.delay_max_seconds ?? 120}s/Page
             </strong>{" "}
             &amp; nghỉ{" "}
             <strong className="text-zinc-200">

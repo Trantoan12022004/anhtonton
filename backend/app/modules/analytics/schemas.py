@@ -215,7 +215,7 @@ class AnalyticsSettingsOut(BaseModel):
 
 class AnalyticsSettingsUpdate(BaseModel):
     auto_sync_enabled: bool | None = None
-    sync_interval_minutes: int | None = Field(default=None, ge=5, le=1440)
+    sync_interval_minutes: int | None = Field(default=None, ge=60, le=1440)
     reels_limit_per_page: int | None = Field(default=None, ge=10, le=100)
 
 

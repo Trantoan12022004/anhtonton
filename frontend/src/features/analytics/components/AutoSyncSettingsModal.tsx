@@ -3,11 +3,11 @@ import { Settings2, X } from "lucide-react";
 import type { AnalyticsSettings, AnalyticsSettingsUpdate } from "../types";
 
 const INTERVAL_OPTIONS = [
-  { label: "Mỗi 15 phút", value: 15 },
-  { label: "Mỗi 30 phút", value: 30 },
-  { label: "Mỗi 60 phút (Mặc định)", value: 60 },
-  { label: "Mỗi 3 giờ (180 phút)", value: 180 },
+  { label: "Mỗi 60 phút (Mặc định — Tối thiểu an toàn)", value: 60 },
+  { label: "Mỗi 2 giờ (120 phút)", value: 120 },
+  { label: "Mỗi 3 giờ (180 phút — Khuyến nghị)", value: 180 },
   { label: "Mỗi 6 giờ (360 phút)", value: 360 },
+  { label: "Mỗi 12 giờ (720 phút)", value: 720 },
 ];
 
 interface AutoSyncSettingsModalProps {
@@ -26,14 +26,16 @@ export function AutoSyncSettingsModal({
   onSubmit,
 }: AutoSyncSettingsModalProps) {
   const [autoEnabled, setAutoEnabled] = useState(settings.auto_sync_enabled);
-  const [intervalMinutes, setIntervalMinutes] = useState(settings.sync_interval_minutes);
+  const [intervalMinutes, setIntervalMinutes] = useState(
+    Math.max(60, settings.sync_interval_minutes),
+  );
   const [reelsLimit, setReelsLimit] = useState(settings.reels_limit_per_page);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onSubmit({
       auto_sync_enabled: autoEnabled,
-      sync_interval_minutes: intervalMinutes,
+      sync_interval_minutes: Math.max(60, intervalMinutes),
       reels_limit_per_page: Math.min(100, Math.max(10, reelsLimit)),
     });
   };

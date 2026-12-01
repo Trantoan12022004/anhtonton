@@ -36,7 +36,7 @@ class AnalyticsSchedulerManager:
         if enabled:
             self._scheduler.add_job(
                 service.trigger_auto_sync_tick,
-                trigger=IntervalTrigger(minutes=max(5, interval_minutes)),
+                trigger=IntervalTrigger(minutes=max(60, interval_minutes)),
                 id=JOB_ID,
                 replace_existing=True,
                 max_instances=1,

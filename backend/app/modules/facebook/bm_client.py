@@ -1,41 +1,16 @@
-from dataclasses import dataclass, field
-import hashlib
-import hmac
-import json
+import asyncio
+from dataclasses import dataclass
+import random
 from typing import Any
 import httpx
 
 from app.core.config import get_settings
+from app.core.meta_rate_guard import (
+    ensure_token_ready,
+    inspect_response_usage,
+    record_meta_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
-
-ACTION_BLOCK_ERROR_CODES = {368, 4, 17, 32, 613}
-DEFAULT_PAGE_TASKS = ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
-DEFAULT_APP_TASKS = ["MANAGE"]
-
-
-def compute_appsecret_proof(access_token: str, app_secret: str) -> str:
-    return hmac.new(
-        app_secret.strip().encode("utf-8"),
-        access_token.strip().encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def is_action_block_error(exc: MetaGraphError) -> bool:
-    """Detect Meta #368 / rate-limit action blocks so bulk mutations halt immediately."""
-    if exc.code in ACTION_BLOCK_ERROR_CODES:
-        return True
-    msg = (exc.message or "").lower()
-    return any(
-        kw in msg
-        for kw in (
-            "temporarily blocked",
-            "going too fast",
-            "misusing this feature",
-            "rate limit",
-            "too many calls",
-        )
-    )
 
 
 @dataclass
@@ -44,15 +19,6 @@ class MetaBmSystemUserItem:
     name: str
     role: str = "EMPLOYEE"
     created_time: str | None = None
-
-
-@dataclass
-class MetaBmAppItem:
-    fb_app_id: str
-    name: str
-    ownership_type: str = "owned"
-    link: str | None = None
-    icon_url: str | None = None
 
 
 @dataclass
@@ -67,7 +33,7 @@ class MetaBmPageItem:
 
 
 class MetaBmClient:
-    """Official Meta Business Manager Graph API client (v21.0)."""
+    """Read-only official Meta Business Manager Graph API client (safe BM inspection)."""
 
     def __init__(self, api_version: str | None = None, timeout: float | None = None) -> None:
         settings = get_settings()
@@ -116,8 +82,8 @@ class MetaBmClient:
         token: str,
         *,
         params: dict[str, Any] | None = None,
-        data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        ensure_token_ready(token)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.request(
@@ -125,14 +91,20 @@ class MetaBmClient:
                     url,
                     headers=self._headers(token),
                     params=params,
-                    data=data,
                 )
         except httpx.TimeoutException as exc:
             raise MetaGraphError("Hết thời gian kết nối tới Meta Business API (timeout).") from exc
         except httpx.HTTPError as exc:
             raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API: {exc}") from exc
 
-        return self._raise_for_meta_error(response)
+        try:
+            data = self._raise_for_meta_error(response)
+        except MetaGraphError as exc:
+            record_meta_error(token, exc)
+            raise
+
+        inspect_response_usage(token, response.headers, raise_on_cooldown=True)
+        return data
 
     async def _paginate(
         self,
@@ -145,10 +117,14 @@ class MetaBmClient:
         next_url: str | None = url
         cur_params = dict(params) if params else None
         seen: set[str] = set()
+        page_idx = 0
         while next_url and next_url not in seen:
+            if page_idx > 0:
+                await asyncio.sleep(random.uniform(0.35, 0.75))
             seen.add(next_url)
             payload = await self._request("GET", next_url, token, params=cur_params)
             cur_params = None
+            page_idx += 1
             for item in payload.get("data", []):
                 if isinstance(item, dict):
                     rows.append(item)
@@ -174,38 +150,6 @@ class MetaBmClient:
             if isinstance(item, dict) and item.get("status") == "granted" and item.get("permission"):
                 granted.append(str(item["permission"]))
         return sorted(set(granted))
-
-    async def fetch_token_app_info(
-        self, token: str, app_secret: str | None = None
-    ) -> MetaBmAppItem | None:
-        params: dict[str, Any] = {"fields": "id,name,link,logo_url"}
-        if app_secret:
-            params["appsecret_proof"] = compute_appsecret_proof(token, app_secret)
-        try:
-            payload = await self._request("GET", f"{self.base_url}/app", token, params=params)
-        except MetaGraphError:
-            if app_secret:
-                raise
-            return None
-        aid = str(payload.get("id") or "").strip()
-        if not aid:
-            return None
-        return MetaBmAppItem(
-            fb_app_id=aid,
-            name=str(payload.get("name") or f"App {aid}"),
-            ownership_type="owned",
-            link=payload.get("link"),
-            icon_url=payload.get("logo_url"),
-        )
-
-    async def verify_app_secret_for_token(
-        self, token: str, expected_app_id: str, app_secret: str
-    ) -> bool:
-        """Verify App Secret matches the App backing this Admin Token via appsecret_proof."""
-        info = await self.fetch_token_app_info(token, app_secret=app_secret)
-        if info is None:
-            return False
-        return info.fb_app_id == expected_app_id.strip()
 
     async def fetch_businesses(self, token: str) -> list[tuple[str, str]]:
         rows = await self._paginate(
@@ -253,27 +197,10 @@ class MetaBmClient:
             )
         return items
 
-    async def create_system_user(
-        self, token: str, business_id: str, name: str, role: str = "EMPLOYEE"
-    ) -> MetaBmSystemUserItem:
-        payload = await self._request(
-            "POST",
-            f"{self.base_url}/{business_id}/system_users",
-            token,
-            data={"name": name.strip(), "role": role.upper()},
-        )
-        sid = str(payload.get("id") or "").strip()
-        if not sid:
-            raise MetaGraphError("Meta API không trả về ID của Người dùng hệ thống vừa tạo.")
-        return MetaBmSystemUserItem(
-            fb_system_user_id=sid,
-            name=name.strip(),
-            role=role.upper(),
-        )
-
     async def fetch_system_user_assigned_pages(
         self, token: str, su_id: str, business_id: str
     ) -> list[tuple[str, list[str]]]:
+        await asyncio.sleep(random.uniform(0.35, 0.75))
         try:
             rows = await self._paginate(
                 f"{self.base_url}/{su_id}/assigned_pages",
@@ -285,7 +212,6 @@ class MetaBmClient:
                 },
             )
         except MetaGraphError:
-            # Fallback if a field is unsupported on older/restricted responses
             rows = await self._paginate(
                 f"{self.base_url}/{su_id}/assigned_pages",
                 token,
@@ -332,179 +258,6 @@ class MetaBmClient:
                     fan_count=int(r.get("fan_count") or 0),
                 )
         return list(by_id.values())
-
-    async def fetch_bm_apps(self, token: str, business_id: str) -> list[MetaBmAppItem]:
-        fields = "id,name,link,logo_url"
-        by_id: dict[str, MetaBmAppItem] = {}
-        for edge, ownership in (("owned_apps", "owned"), ("client_apps", "client")):
-            try:
-                rows = await self._paginate(
-                    f"{self.base_url}/{business_id}/{edge}",
-                    token,
-                    params={"fields": fields, "limit": 100},
-                )
-            except MetaGraphError:
-                rows = []
-            for r in rows:
-                aid = str(r.get("id") or "").strip()
-                if not aid or aid in by_id:
-                    continue
-                by_id[aid] = MetaBmAppItem(
-                    fb_app_id=aid,
-                    name=str(r.get("name") or f"App {aid}"),
-                    ownership_type=ownership,
-                    link=r.get("link"),
-                    icon_url=r.get("logo_url"),
-                )
-        return list(by_id.values())
-
-    async def fetch_app_detail(self, token: str, app_id: str) -> MetaBmAppItem:
-        payload = await self._request(
-            "GET",
-            f"{self.base_url}/{app_id.strip()}",
-            token,
-            params={"fields": "id,name,link,logo_url"},
-        )
-        aid = str(payload.get("id") or app_id).strip()
-        return MetaBmAppItem(
-            fb_app_id=aid,
-            name=str(payload.get("name") or f"App {aid}"),
-            ownership_type="manual",
-            link=payload.get("link"),
-            icon_url=payload.get("logo_url"),
-        )
-
-    async def fetch_app_assigned_users(
-        self, token: str, app_id: str, business_id: str
-    ) -> list[dict[str, Any]]:
-        try:
-            rows = await self._paginate(
-                f"{self.base_url}/{app_id}/assigned_users",
-                token,
-                params={
-                    "business": business_id,
-                    "fields": "id,name,permitted_tasks,tasks",
-                    "limit": 100,
-                },
-            )
-        except MetaGraphError:
-            return []
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            uid = str(r.get("id") or "").strip()
-            if not uid:
-                continue
-            raw_tasks = r.get("permitted_tasks") or r.get("tasks") or []
-            tasks = [str(t) for t in raw_tasks] if isinstance(raw_tasks, list) else []
-            out.append(
-                {
-                    "user_id": uid,
-                    "name": str(r.get("name") or f"User {uid}"),
-                    "tasks": tasks,
-                }
-            )
-        return out
-
-    async def assign_user_to_page(
-        self,
-        token: str,
-        fb_page_id: str,
-        fb_system_user_id: str,
-        business_id: str,
-        tasks: list[str] | None = None,
-    ) -> bool:
-        use_tasks = tasks or DEFAULT_PAGE_TASKS
-        payload = await self._request(
-            "POST",
-            f"{self.base_url}/{fb_page_id}/assigned_users",
-            token,
-            data={
-                "user": fb_system_user_id,
-                "business": business_id,
-                "tasks": json.dumps(use_tasks),
-            },
-        )
-        return bool(payload.get("success", True))
-
-    async def remove_user_from_page(
-        self,
-        token: str,
-        fb_page_id: str,
-        fb_system_user_id: str,
-        business_id: str,
-    ) -> bool:
-        payload = await self._request(
-            "DELETE",
-            f"{self.base_url}/{fb_page_id}/assigned_users",
-            token,
-            params={"user": fb_system_user_id, "business": business_id},
-        )
-        return bool(payload.get("success", True))
-
-    async def assign_user_to_app(
-        self,
-        token: str,
-        fb_app_id: str,
-        fb_system_user_id: str,
-        business_id: str,
-        tasks: list[str] | None = None,
-    ) -> bool:
-        use_tasks = tasks or DEFAULT_APP_TASKS
-        payload = await self._request(
-            "POST",
-            f"{self.base_url}/{fb_app_id}/assigned_users",
-            token,
-            data={
-                "user": fb_system_user_id,
-                "business": business_id,
-                "tasks": json.dumps(use_tasks),
-            },
-        )
-        return bool(payload.get("success", True))
-
-    async def remove_user_from_app(
-        self,
-        token: str,
-        fb_app_id: str,
-        fb_system_user_id: str,
-        business_id: str,
-    ) -> bool:
-        payload = await self._request(
-            "DELETE",
-            f"{self.base_url}/{fb_app_id}/assigned_users",
-            token,
-            params={"user": fb_system_user_id, "business": business_id},
-        )
-        return bool(payload.get("success", True))
-
-    async def generate_system_user_token(
-        self,
-        admin_token: str,
-        fb_system_user_id: str,
-        fb_app_id: str,
-        app_secret: str,
-        scopes: list[str],
-        *,
-        expiring_token: bool = False,
-    ) -> str:
-        proof = compute_appsecret_proof(admin_token, app_secret)
-        data: dict[str, Any] = {
-            "business_app": fb_app_id.strip(),
-            "scope": ",".join(s.strip() for s in scopes if s.strip()),
-            "appsecret_proof": proof,
-        }
-        if expiring_token:
-            data["expiring_token"] = "true"
-        payload = await self._request(
-            "POST",
-            f"{self.base_url}/{fb_system_user_id.strip()}/access_tokens",
-            admin_token,
-            data=data,
-        )
-        access_token = str(payload.get("access_token") or "").strip()
-        if not access_token:
-            raise MetaGraphError("Meta API không trả về access_token mới khi Gen Token.")
-        return access_token
 
 
 def get_bm_client() -> MetaBmClient:

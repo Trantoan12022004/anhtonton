@@ -16,6 +16,9 @@ export interface AutoPostSettings {
   default_comment_prefix: string;
   delay_min_seconds: number;
   delay_max_seconds: number;
+  comment_delay_min_seconds: number;
+  comment_delay_max_seconds: number;
+  max_posts_per_token_per_hour: number;
   updated_at: string;
 }
 
@@ -26,6 +29,9 @@ export interface AutoPostSettingsUpdatePayload {
   default_comment_prefix?: string;
   delay_min_seconds?: number;
   delay_max_seconds?: number;
+  comment_delay_min_seconds?: number;
+  comment_delay_max_seconds?: number;
+  max_posts_per_token_per_hour?: number;
 }
 
 export interface AutoPostTokenGroup {

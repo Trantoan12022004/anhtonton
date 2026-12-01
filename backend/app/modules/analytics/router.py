@@ -200,7 +200,7 @@ async def post_sync(
 
         inline_factory = sessionmaker(bind=session_factory, autoflush=False, autocommit=False)
         await service.run_sync_job_by_id(
-            job_id, target_ids, analytics_client, session_factory=inline_factory
+            job_id, target_ids, analytics_client, session_factory=inline_factory, skip_delays=True
         )
         db.expire_all()
         return service.get_sync_job(db, job_id)

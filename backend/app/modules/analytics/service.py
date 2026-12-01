@@ -1,11 +1,13 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import random
 from typing import Any
 from fastapi import HTTPException, status
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import SessionLocal
+from app.core.meta_rate_guard import is_sync_abort_error
 from app.core.security import decrypt_secret
 from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
 from app.modules.analytics.models import (
@@ -76,16 +78,23 @@ def _get_or_create_page_state(db: Session, page_id: int) -> FbPageState:
     return state
 
 
+MIN_SYNC_INTERVAL_MINUTES = 60
+
+
 def get_or_create_settings(db: Session) -> AnalyticsSettings:
     settings = db.execute(select(AnalyticsSettings).where(AnalyticsSettings.id == 1)).scalar_one_or_none()
     if settings is None:
         settings = AnalyticsSettings(
             id=1,
             auto_sync_enabled=True,
-            sync_interval_minutes=60,
+            sync_interval_minutes=MIN_SYNC_INTERVAL_MINUTES,
             reels_limit_per_page=30,
         )
         db.add(settings)
+        db.commit()
+        db.refresh(settings)
+    elif settings.sync_interval_minutes < MIN_SYNC_INTERVAL_MINUTES:
+        settings.sync_interval_minutes = MIN_SYNC_INTERVAL_MINUTES
         db.commit()
         db.refresh(settings)
     return settings
@@ -985,7 +994,10 @@ def list_top_reels(
 # --- Sync Engine (Background & Inline) ---
 
 _active_sync_tasks: dict[int, asyncio.Task] = {}
-SYNC_PAGE_CONCURRENCY = 5
+SYNC_PAGE_CONCURRENCY = 2
+REEL_INSIGHTS_CONCURRENCY = 1
+SYNC_REQUEST_DELAY_MIN = 0.5
+SYNC_REQUEST_DELAY_MAX = 1.5
 STALE_ORPHAN_GRACE_SECONDS = 15
 
 
@@ -1093,49 +1105,64 @@ async def _fetch_remote_page_bundle(
     page_tokens: list[str],
     analytics_client: MetaAnalyticsClient,
     reels_limit: int,
-) -> tuple[bool, Any, list[Any], str | None]:
-    """Fetch page stats + reels (+ insights only when not already nested) with zero DB lock held."""
+    *,
+    skip_delays: bool = False,
+) -> tuple[bool, Any, list[Any], str | None, bool]:
+    """Fetch page stats + reels (+ paced insights fallback) with zero DB lock held."""
     if not page_tokens:
-        return False, None, [], "SKIPPED_NO_ACTIVE_TOKEN"
+        return False, None, [], "SKIPPED_NO_ACTIVE_TOKEN", False
 
     last_exc: Exception | None = None
     for page_token in page_tokens:
         try:
-            # Fetch basic stats and reels (+ nested video_insights) concurrently in 2 parallel calls
-            stats, remote_reels = await asyncio.gather(
-                analytics_client.fetch_page_basic_stats(page_token, fb_page_id),
-                analytics_client.fetch_page_reels(page_token, fb_page_id, limit=reels_limit),
+            # Paced sequential calls to avoid Meta burst spikes
+            stats = await analytics_client.fetch_page_basic_stats(page_token, fb_page_id)
+            if not skip_delays:
+                await asyncio.sleep(random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX))
+            remote_reels = await analytics_client.fetch_page_reels(
+                page_token, fb_page_id, limit=reels_limit
             )
 
             # Only call per-reel /video_insights for reels where nested insights were unavailable
             missing_insights = [r for r in remote_reels if not getattr(r, "insights_loaded", False)]
             if missing_insights:
-                sem = asyncio.Semaphore(8)
+                sem = asyncio.Semaphore(REEL_INSIGHTS_CONCURRENCY)
 
-                async def _enrich(r_item):
+                async def _enrich(idx: int, r_item: Any) -> None:
                     async with sem:
+                        if idx > 0 and not skip_delays:
+                            await asyncio.sleep(
+                                random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX)
+                            )
                         try:
-                            ins = await analytics_client.fetch_reel_insights(page_token, r_item.fb_reel_id)
+                            ins = await analytics_client.fetch_reel_insights(
+                                page_token, r_item.fb_reel_id
+                            )
                             r_item.views = max(r_item.views, ins["views"])
                             r_item.plays = max(r_item.plays, ins["plays"])
                             r_item.replays = max(r_item.replays, ins["replays"])
                             r_item.reach = max(r_item.reach, ins["reach"])
-                            r_item.avg_watch_time_ms = max(r_item.avg_watch_time_ms, ins["avg_watch_time_ms"])
+                            r_item.avg_watch_time_ms = max(
+                                r_item.avg_watch_time_ms, ins["avg_watch_time_ms"]
+                            )
                             r_item.shares = max(r_item.shares, ins["shares"])
                             r_item.likes = max(r_item.likes, ins["likes"])
                             r_item.comments = max(r_item.comments, ins["comments"])
-                        except MetaGraphError:
-                            pass
+                        except MetaGraphError as ins_exc:
+                            if is_sync_abort_error(ins_exc):
+                                raise
 
-                await asyncio.gather(*[_enrich(r) for r in missing_insights])
+                await asyncio.gather(*[_enrich(i, r) for i, r in enumerate(missing_insights)])
 
-            return True, stats, remote_reels, None
+            return True, stats, remote_reels, None, False
         except MetaGraphError as exc:
             last_exc = exc
+            if is_sync_abort_error(exc):
+                return False, None, [], exc.format_short(), True
             continue
 
     err_text = last_exc.format_short() if isinstance(last_exc, MetaGraphError) else str(last_exc)
-    return False, None, [], err_text
+    return False, None, [], err_text, False
 
 
 def _persist_page_sync_success(
@@ -1254,7 +1281,7 @@ async def sync_single_page(
 ) -> tuple[bool, str | None]:
     candidates = _pick_candidate_page_tokens(page)
     page_tokens = [tok for _link, tok in candidates]
-    ok, stats, remote_reels, err = await _fetch_remote_page_bundle(
+    ok, stats, remote_reels, err, _fatal = await _fetch_remote_page_bundle(
         page.fb_page_id, page_tokens, analytics_client, reels_limit
     )
     if ok and stats is not None:
@@ -1292,6 +1319,8 @@ async def run_sync_job_by_id(
     target_page_ids: list[int],
     analytics_client: MetaAnalyticsClient,
     session_factory=SessionLocal,
+    *,
+    skip_delays: bool = False,
 ) -> None:
     try:
         with session_factory() as db:
@@ -1331,12 +1360,46 @@ async def run_sync_job_by_id(
 
         sem = asyncio.Semaphore(SYNC_PAGE_CONCURRENCY)
         db_write_lock = asyncio.Lock()
+        abort_event = asyncio.Event()
+        abort_reasons: list[str] = []
         errors: list[str] = []
 
         async def _sync_one_worker(
-            pid: int, fb_page_id: str | None, page_name: str | None, page_tokens: list[str]
+            idx: int,
+            pid: int,
+            fb_page_id: str | None,
+            page_name: str | None,
+            page_tokens: list[str],
         ) -> None:
             async with sem:
+                if abort_event.is_set():
+                    async with db_write_lock:
+                        with session_factory() as db:
+                            job_row = db.execute(
+                                select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)
+                            ).scalar_one_or_none()
+                            if job_row is None or job_row.status != "running":
+                                return
+                            job_row.processed_pages += 1
+                            job_row.skipped_pages += 1
+                            db.commit()
+                    return
+
+                if idx > 0 and not skip_delays:
+                    await asyncio.sleep(random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX))
+                    if abort_event.is_set():
+                        async with db_write_lock:
+                            with session_factory() as db:
+                                job_row = db.execute(
+                                    select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)
+                                ).scalar_one_or_none()
+                                if job_row is None or job_row.status != "running":
+                                    return
+                                job_row.processed_pages += 1
+                                job_row.skipped_pages += 1
+                                db.commit()
+                        return
+
                 if fb_page_id is None:
                     async with db_write_lock:
                         with session_factory() as db:
@@ -1360,9 +1423,18 @@ async def run_sync_job_by_id(
                         job_row.current_page_name = page_name
                         db.commit()
 
-                ok, stats, remote_reels, err = await _fetch_remote_page_bundle(
-                    fb_page_id, page_tokens, analytics_client, reels_limit
+                ok, stats, remote_reels, err, fatal_abort = await _fetch_remote_page_bundle(
+                    fb_page_id,
+                    page_tokens,
+                    analytics_client,
+                    reels_limit,
+                    skip_delays=skip_delays,
                 )
+
+                if fatal_abort:
+                    abort_event.set()
+                    if err:
+                        abort_reasons.append(f"{page_name or pid}: {err}")
 
                 async with db_write_lock:
                     with session_factory() as db:
@@ -1394,7 +1466,10 @@ async def run_sync_job_by_id(
                         db.commit()
 
         await asyncio.gather(
-            *[_sync_one_worker(pid, fb_id, pname, toks) for pid, fb_id, pname, toks in work_specs]
+            *[
+                _sync_one_worker(idx, pid, fb_id, pname, toks)
+                for idx, (pid, fb_id, pname, toks) in enumerate(work_specs)
+            ]
         )
 
         with session_factory() as db:
@@ -1402,10 +1477,18 @@ async def run_sync_job_by_id(
             if job is None or job.status != "running":
                 return
             job.current_page_name = None
-            job.status = "completed"
             job.finished_at = _utcnow()
-            if errors:
-                job.error_summary = " | ".join(errors[:5])
+            if abort_event.is_set():
+                reason_text = abort_reasons[0] if abort_reasons else "Lỗi giới hạn tốc độ / xác thực từ Meta"
+                job.status = "failed" if job.succeeded_pages == 0 else "completed"
+                job.error_summary = (
+                    f"Đã dừng đồng bộ khẩn cấp để bảo vệ BM ({reason_text}). "
+                    f"Bỏ qua {job.skipped_pages} Page còn lại."
+                )
+            else:
+                job.status = "completed"
+                if errors:
+                    job.error_summary = " | ".join(errors[:5])
             if job.trigger_type == "auto":
                 settings = get_or_create_settings(db)
                 settings.last_auto_sync_at = job.finished_at
