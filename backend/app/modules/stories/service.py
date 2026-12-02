@@ -12,6 +12,7 @@ from app.core.database import SessionLocal
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import (
+    CMS_MAX_SEARCH_LEN,
     CmsApiClient,
     CmsApiError,
     build_chapter_batch_html,
@@ -19,6 +20,7 @@ from app.modules.stories.cms_client import (
     choose_unique_series_name_and_slug,
     clean_bearer_token,
     normalize_api_base_url,
+    truncate_cms_text,
 )
 from app.modules.stories.models import (
     ScrapedStory,
@@ -656,7 +658,8 @@ async def publish_story(
 
     # 2. Always create a brand-new Series (auto-append suffix if colliding with existing series)
     try:
-        existing_series = await cms_client.search_series(cfg.api_base_url, api_token, desired_title)
+        search_query = truncate_cms_text(desired_title, CMS_MAX_SEARCH_LEN)
+        existing_series = await cms_client.search_series(cfg.api_base_url, api_token, search_query)
         unique_title, unique_slug = choose_unique_series_name_and_slug(desired_title, existing_series)
 
         series_payload: dict[str, Any] = {

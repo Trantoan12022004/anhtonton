@@ -2,8 +2,9 @@ import re
 from typing import Any
 import httpx
 
-VIETNAMESE_CHARS_RE = re.compile(
-    r"[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]"
+VIETNAMESE_UNIQUE_RE = re.compile(
+    r"[ăđơưĂĐƠƯảạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ"
+    r"ẢẠẰẮẲẴẶẦẤẨẪẬẺẼẸỀẾỂỄỆỈĨỊỎỌỒỐỔỖỘỜỚỞỠỢỦŨỤỪỨỬỮỰỲỶỸỴ]"
 )
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
@@ -23,6 +24,12 @@ SPANISH_STOPWORDS = {
     "cuando", "había", "estaba", "entonces", "capítulo", "ella", "porque",
 }
 
+PORTUGUESE_STOPWORDS = {
+    "não", "uma", "com", "para", "como", "mas", "por", "dos", "das", "seu",
+    "sua", "ele", "ela", "estava", "quando", "capítulo", "tinha", "disse",
+    "pelo", "pela", "sem", "mais", "também", "você", "então", "ainda",
+}
+
 
 def detect_language(text: str) -> str:
     sample = (text or "").strip()
@@ -30,7 +37,7 @@ def detect_language(text: str) -> str:
         return "en"
 
     length = len(sample)
-    if len(VIETNAMESE_CHARS_RE.findall(sample)) >= max(3, int(length * 0.015)):
+    if len(VIETNAMESE_UNIQUE_RE.findall(sample)) >= max(2, int(length * 0.01)):
         return "vi"
     if len(CJK_RE.findall(sample)) >= max(4, int(length * 0.05)):
         return "zh"
@@ -47,8 +54,11 @@ def detect_language(text: str) -> str:
 
     en_hits = sum(1 for w in words if w in ENGLISH_STOPWORDS)
     es_hits = sum(1 for w in words if w in SPANISH_STOPWORDS)
+    pt_hits = sum(1 for w in words if w in PORTUGUESE_STOPWORDS)
     diacritic_hits = len(ROMANCE_DIACRITICS_RE.findall(sample))
 
+    if pt_hits > en_hits and pt_hits >= es_hits and (pt_hits >= 3 or diacritic_hits >= 3):
+        return "pt"
     if es_hits > en_hits and (es_hits >= 3 or diacritic_hits >= 3):
         return "es"
     if diacritic_hits >= max(5, int(length * 0.025)) and en_hits / max(1, len(words)) < 0.06:
