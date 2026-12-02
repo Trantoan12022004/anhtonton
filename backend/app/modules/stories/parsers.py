@@ -74,6 +74,9 @@ DEFAULT_REMOVE_SELECTORS = [
     ".chsp-pnnav",
     ".brpro-actions-bar",
     ".brpro-primary-action",
+    ".ys-mgid-unit",
+    ".readmore-fade-overlay",
+    ".related-posts-section",
     ".author-box",
     ".post-tags",
     ".tag-list",
@@ -190,6 +193,7 @@ STORY_ID_CH_RE = re.compile(r"/story/(?P<sid>\d+)/(?P<num>\d+)(?:/|$|\?)", re.IG
 
 BRPRO_BOOK_LINK_RE = re.compile(r"^/book/(\d+)/?$", re.IGNORECASE)
 BRPRO_CHAPTER_LINK_RE = re.compile(r"/book/chapter/(\d+)/?$", re.IGNORECASE)
+YIELDSTUDIO_POST_CH_RE = re.compile(r"^/(?P<pid>\d+)-(?:chapter|part)[-_](?P<num>\d+)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -953,6 +957,8 @@ def select_builtin_parser_name(url: str, soup: BeautifulSoup | None = None) -> s
         return "wp_chsp"
     if "energy-myhealth.com" in host:
         return "brpro"
+    if "zaply.live" in host:
+        return "yieldstudio"
     if "idolsgift.com" in host:
         return "feji_series"
     if "feji.io" in host:
@@ -972,8 +978,108 @@ def select_builtin_parser_name(url: str, soup: BeautifulSoup | None = None) -> s
             return "wp_chsp"
         if soup.select_one(".novelcontent, .novelread, #chapterlist.chaps-list"):
             return "brpro"
+        if soup.select_one("#readmorePxContent, .post-content-readmore-px, .ys-mgid-unit") or soup.select_one(
+            'a[href*="yieldstudio.com"]'
+        ):
+            return "yieldstudio"
 
     return "universal"
+
+
+def extract_yieldstudio_sitemap_chapters(sitemap_xml: str, current_url: str) -> list[tuple[int, str]]:
+    """Extract all chapter URLs belonging to the same Yield Studio (zaply.live) story cluster from /sitemap.xml.
+
+    Yield Studio publishes every chapter as a standalone post `/<post_id>-chapter-<N>-<title>` with no
+    inter-chapter links in the article HTML. All chapters of a story share a contiguous post-ID batch
+    with unique chapter numbers (1..N).
+    """
+    clean_cur = clean_entry_url(current_url)
+    parsed_cur = urlparse(clean_cur)
+    origin = f"{parsed_cur.scheme}://{parsed_cur.netloc}"
+    m_cur = YIELDSTUDIO_POST_CH_RE.match(parsed_cur.path)
+    if not m_cur:
+        return []
+    cur_pid = int(m_cur.group("pid"))
+    cur_ch = int(m_cur.group("num"))
+
+    blocks = re.findall(
+        r"<url>\s*<loc>([^<]+)</loc>(?:\s*<lastmod>([^<]+)</lastmod>)?",
+        sitemap_xml,
+        re.IGNORECASE,
+    )
+    entries: list[tuple[int, int, str]] = []
+    seen_pids: set[int] = set()
+    for loc, _lm in blocks:
+        norm = normalize_url(origin, loc.strip())
+        if not norm or not norm.startswith(origin):
+            continue
+        m = YIELDSTUDIO_POST_CH_RE.match(urlparse(norm).path)
+        if not m:
+            continue
+        pid = int(m.group("pid"))
+        ch_num = int(m.group("num"))
+        if pid in seen_pids or ch_num < 1:
+            continue
+        seen_pids.add(pid)
+        entries.append((pid, ch_num, norm))
+
+    if not entries:
+        return []
+    entries.sort(key=lambda x: x[0])
+
+    idx = next((i for i, e in enumerate(entries) if e[0] == cur_pid), None)
+    if idx is None:
+        return []
+
+    cluster: list[tuple[int, int, str]] = [entries[idx]]
+    seen_chs: set[int] = {cur_ch}
+
+    # Walk forward FIRST (when user pastes Chapter 1, this fills 1..N so backward walk immediately stops at prior story!)
+    last_pid = cur_pid
+    for j in range(idx + 1, len(entries)):
+        c_pid, c_ch, _c_url = entries[j]
+        if c_pid - last_pid > 15 or c_ch in seen_chs:
+            break
+        cluster.append(entries[j])
+        seen_chs.add(c_ch)
+        last_pid = c_pid
+
+    # Walk backward to catch chapters with lower PIDs (e.g. if user pasted Chapter 5 or Chapter 10)
+    first_pid = cur_pid
+    for j in range(idx - 1, -1, -1):
+        c_pid, c_ch, _c_url = entries[j]
+        if first_pid - c_pid > 15 or c_ch in seen_chs:
+            break
+        cluster.append(entries[j])
+        seen_chs.add(c_ch)
+        first_pid = c_pid
+
+    return sorted([(c[1], c[2]) for c in cluster], key=lambda x: x[0])
+
+
+def extract_page_story_title_signature(html: str) -> str:
+    """Return normalized og:title (minus site suffix) for cross-chapter story verification."""
+    soup = BeautifulSoup(fix_mojibake(html), "lxml")
+    og = soup.find("meta", attrs={"property": "og:title"})
+    if isinstance(og, Tag) and isinstance(og.get("content"), str) and og["content"].strip():
+        return _strip_site_suffix(og["content"], soup)
+    return ""
+
+
+def titles_belong_to_same_story(title_a: str, title_b: str) -> bool:
+    """Check whether two story title strings refer to the same story (robust to punctuation/truncation)."""
+    a = re.sub(r"[^a-z0-9]+", " ", (title_a or "").lower()).strip()
+    b = re.sub(r"[^a-z0-9]+", " ", (title_b or "").lower()).strip()
+    if not a or not b:
+        return True
+    if a == b or a.startswith(b[:60]) or b.startswith(a[:60]):
+        return True
+    wa = set(a.split())
+    wb = set(b.split())
+    if not wa or not wb:
+        return True
+    overlap = len(wa & wb) / min(len(wa), len(wb))
+    return overlap >= 0.65
 
 
 def _strip_leading_chapter_prefix(title: str) -> str:
@@ -1112,6 +1218,11 @@ def parse_story_entry(
         if isinstance(h1, Tag) and h1.get_text(strip=True):
             title = _strip_leading_chapter_prefix(_strip_site_suffix(h1.get_text(" ", strip=True), soup))
 
+    if not title and parser_name == "yieldstudio":
+        og = soup.find("meta", attrs={"property": "og:title"})
+        if isinstance(og, Tag) and isinstance(og.get("content"), str) and og["content"].strip():
+            title = _strip_site_suffix(og["content"], soup)
+
     if not title and parser_name == "brpro":
         if BRPRO_BOOK_LINK_RE.match(parsed_url.path):
             h1 = soup.find("h1")
@@ -1154,12 +1265,16 @@ def parse_story_entry(
     link_sel = recipe.get("chapter_link_selector") if recipe else None
     found_links = _collect_chapter_links(soup, clean_url, link_selector=link_sel)
 
-    # BRPro landing/chapter pages link to a dedicated public /book/<id> TOC page
+    # BRPro & Yield Studio discover full chapter lists via a secondary public index (/book/<id> or /sitemap.xml)
     toc_url: str | None = None
     canonical_url: str | None = None
     if parser_name == "brpro":
         if not found_links:
             toc_url = _extract_brpro_book_url(soup, clean_url)
+        canonical_url = _extract_canonical_chapter_url(soup, clean_url)
+    elif parser_name == "yieldstudio":
+        if not found_links and YIELDSTUDIO_POST_CH_RE.match(parsed_url.path):
+            toc_url = f"{origin}/sitemap.xml"
         canonical_url = _extract_canonical_chapter_url(soup, clean_url)
 
     # Synthesize /chapter-1..N sequence if TreeIQ / AHCMS / recipe pattern detected
