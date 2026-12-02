@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -38,6 +39,7 @@ from app.modules.studio.models import (
 )
 from app.modules.studio.render_engine import (
     RenderPresetSpec,
+    extract_video_frame_at_percent,
     is_nvenc_available,
     render_video_with_preset,
 )
@@ -472,6 +474,38 @@ def render_filter_preview_frame(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
 
 
+def render_video_frame_preview(
+    db: Session,
+    *,
+    video_path: str | None,
+    time_percent: float = 5.0,
+) -> Path:
+    """Return a cached JPEG frame extracted at `time_percent`% of the given video for live Canvas preview."""
+    settings = get_settings()
+    previews_dir = settings.resolved_studio_previews_dir
+
+    if not video_path or not video_path.strip():
+        return ensure_sample_reference_image(previews_dir)
+
+    vp = Path(video_path.strip())
+    if not vp.is_file():
+        return ensure_sample_reference_image(previews_dir)
+
+    pct = round(max(0.0, min(100.0, float(time_percent))), 1)
+    st = vp.stat()
+    key = hashlib.sha256(f"{vp.resolve()}|{st.st_mtime_ns}|{st.st_size}|{pct:.1f}".encode("utf-8")).hexdigest()[:16]
+    cached_out = previews_dir / f"vframe_{key}.jpg"
+    if cached_out.is_file() and cached_out.stat().st_size > 200:
+        return cached_out
+
+    meta = probe_video_metadata(vp, settings.ffprobe_path)
+    dur = float(meta.duration_seconds or 0.0)
+    extracted = extract_video_frame_at_percent(settings.ffmpeg_path, vp, dur, pct, cached_out)
+    if extracted is not None:
+        return extracted
+    return media_service.get_video_thumbnail_path(db, str(vp))
+
+
 # --- Icon Library ---
 
 
@@ -705,6 +739,7 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
         outro_id=row.outro_id,
         outro_name=outro_name,
         zoom_percent=row.zoom_percent,
+        offset_x_percent=float(getattr(row, "offset_x_percent", 0.0) or 0.0),
         offset_y_percent=row.offset_y_percent,
         background_mode=row.background_mode,
         speed=row.speed,
@@ -752,6 +787,7 @@ def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
         filter_intensity=payload.filter_intensity,
         outro_id=payload.outro_id,
         zoom_percent=payload.zoom_percent,
+        offset_x_percent=payload.offset_x_percent,
         offset_y_percent=payload.offset_y_percent,
         background_mode=payload.background_mode,
         speed=payload.speed,
@@ -788,6 +824,8 @@ def update_preset(db: Session, preset_id: int, payload: StudioPresetUpdate) -> S
         row.outro_id = payload.outro_id
     if payload.zoom_percent is not None:
         row.zoom_percent = payload.zoom_percent
+    if payload.offset_x_percent is not None:
+        row.offset_x_percent = payload.offset_x_percent
     if payload.offset_y_percent is not None:
         row.offset_y_percent = payload.offset_y_percent
     if payload.background_mode is not None:
@@ -820,6 +858,7 @@ def duplicate_preset(db: Session, preset_id: int) -> StudioPresetOut:
         filter_intensity=src.filter_intensity,
         outro_id=src.outro_id,
         zoom_percent=src.zoom_percent,
+        offset_x_percent=float(getattr(src, "offset_x_percent", 0.0) or 0.0),
         offset_y_percent=src.offset_y_percent,
         background_mode=src.background_mode,
         speed=src.speed,
@@ -881,6 +920,7 @@ def build_render_spec_from_preset(
     preset: StudioPreset,
     *,
     max_duration_seconds: float | None = None,
+    story_cover_path: Path | None = None,
 ) -> RenderPresetSpec:
     st = ensure_studio_settings(db)
     lut_path: Path | None = None
@@ -912,6 +952,7 @@ def build_render_spec_from_preset(
         filter_cube_path=lut_path,
         filter_intensity=preset.filter_intensity,
         zoom_percent=preset.zoom_percent,
+        offset_x_percent=float(getattr(preset, "offset_x_percent", 0.0) or 0.0),
         offset_y_percent=preset.offset_y_percent,
         background_mode=preset.background_mode,
         speed=preset.speed,
@@ -922,6 +963,7 @@ def build_render_spec_from_preset(
         subtitle_config=_parse_subtitle_cfg(preset.subtitle_config_json),
         overlays=overlays,
         icon_paths_by_id=icon_map,
+        story_cover_path=story_cover_path,
         outro_video_path=outro_path,
         realesrgan_bin_path=st.realesrgan_bin_path,
         use_nvenc=bool(st.use_nvenc),

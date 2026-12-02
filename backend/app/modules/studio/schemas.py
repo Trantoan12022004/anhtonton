@@ -117,6 +117,10 @@ class CanvasOverlayItem(BaseModel):
     font_size: int = Field(default=48, ge=14, le=180)
     font_name: str = Field(default="Arial", max_length=80)
     bold: bool = True
+    italic: bool = False
+    uppercase: bool = False
+    shadow_enabled: bool = False
+    line_height: float = Field(default=1.18, ge=0.85, le=2.0)
     text_color: str = Field(default="#FFFFFF", max_length=16)
     bg_color: str | None = Field(default="#000000", max_length=16)
     bg_opacity: float = Field(default=0.65, ge=0.0, le=1.0)
@@ -124,14 +128,19 @@ class CanvasOverlayItem(BaseModel):
     padding_x: int = Field(default=24, ge=0, le=80)
     padding_y: int = Field(default=12, ge=0, le=60)
     stroke_color: str | None = Field(default="#000000", max_length=16)
-    stroke_width: int = Field(default=2, ge=0, le=10)
-    max_width_percent: float = Field(default=86.0, ge=15.0, le=98.0)
+    stroke_width: int = Field(default=2, ge=0, le=28)
+    max_width_percent: float = Field(default=86.0, ge=15.0, le=100.0)
     fixed_width: bool = False
 
-    # Icon overlay properties
+    # Image / Banner / Icon overlay properties
     icon_id: int | None = None
-    width_percent: float = Field(default=22.0, ge=4.0, le=95.0)
-    height_percent: float | None = Field(default=None, ge=4.0, le=95.0)
+    image_source: Literal["icon", "video_frame", "story_cover"] = "icon"
+    frame_time_percent: float = Field(default=5.0, ge=0.0, le=100.0)
+    fit_mode: Literal["contain", "cover", "stretch"] = "contain"
+    crop_x_percent: float = Field(default=50.0, ge=0.0, le=100.0)
+    crop_y_percent: float = Field(default=50.0, ge=0.0, le=100.0)
+    width_percent: float = Field(default=22.0, ge=4.0, le=100.0)
+    height_percent: float | None = Field(default=None, ge=4.0, le=100.0)
 
 
 # --- Studio Presets ---
@@ -143,8 +152,9 @@ class StudioPresetCreate(BaseModel):
     filter_id: int | None = None
     filter_intensity: float = Field(default=100.0, ge=0.0, le=100.0)
     outro_id: int | None = None
-    zoom_percent: float = Field(default=100.0, ge=100.0, le=250.0)
-    offset_y_percent: float = Field(default=0.0, ge=-50.0, le=50.0)
+    zoom_percent: float = Field(default=100.0, ge=30.0, le=300.0)
+    offset_x_percent: float = Field(default=0.0, ge=-100.0, le=100.0)
+    offset_y_percent: float = Field(default=0.0, ge=-100.0, le=100.0)
     background_mode: BackgroundModeLiteral = "blur"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     enhance_mode: EnhanceModeLiteral = "none"
@@ -163,8 +173,9 @@ class StudioPresetUpdate(BaseModel):
     filter_intensity: float | None = Field(default=None, ge=0.0, le=100.0)
     outro_id: int | None = None
     clear_outro: bool = False
-    zoom_percent: float | None = Field(default=None, ge=100.0, le=250.0)
-    offset_y_percent: float | None = Field(default=None, ge=-50.0, le=50.0)
+    zoom_percent: float | None = Field(default=None, ge=30.0, le=300.0)
+    offset_x_percent: float | None = Field(default=None, ge=-100.0, le=100.0)
+    offset_y_percent: float | None = Field(default=None, ge=-100.0, le=100.0)
     background_mode: BackgroundModeLiteral | None = None
     speed: float | None = Field(default=None, ge=0.5, le=2.0)
     enhance_mode: EnhanceModeLiteral | None = None
@@ -185,6 +196,7 @@ class StudioPresetOut(BaseModel):
     outro_id: int | None = None
     outro_name: str | None = None
     zoom_percent: float
+    offset_x_percent: float = 0.0
     offset_y_percent: float
     background_mode: str
     speed: float

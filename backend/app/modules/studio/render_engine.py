@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.modules.media.video_utils import probe_video_metadata
 from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
@@ -23,6 +23,7 @@ class RenderPresetSpec:
     filter_cube_path: Path | None = None
     filter_intensity: float = 100.0
     zoom_percent: float = 100.0
+    offset_x_percent: float = 0.0
     offset_y_percent: float = 0.0
     background_mode: str = "blur"  # "blur" | "black"
     speed: float = 1.0
@@ -33,6 +34,7 @@ class RenderPresetSpec:
     subtitle_config: SubtitleConfigSchema | None = None
     overlays: list[CanvasOverlayItem] | None = None
     icon_paths_by_id: dict[int, Path] | None = None
+    story_cover_path: Path | None = None
     outro_video_path: Path | None = None
     realesrgan_bin_path: str | None = None
     use_nvenc: bool = True
@@ -100,32 +102,127 @@ def _hex_to_rgba(hex_color: str | None, opacity: float = 1.0) -> tuple[int, int,
     return (r, g, b, a)
 
 
-def _resolve_windows_font(font_name: str, bold: bool, size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def extract_video_frame_at_percent(
+    ffmpeg_path: str,
+    video_path: Path,
+    duration_seconds: float,
+    time_percent: float,
+    out_path: Path,
+) -> Path | None:
+    """Extract a single frame JPEG/PNG from a video at a percentage of its duration."""
+    if not video_path.is_file():
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pct = max(0.0, min(100.0, float(time_percent)))
+    dur = max(0.0, float(duration_seconds or 0.0))
+    ts = max(0.0, min(max(0.0, dur - 0.15), dur * (pct / 100.0))) if dur > 0.2 else 0.0
+
+    for seek_ts in (ts, 0.0):
+        try:
+            cmd = [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{seek_ts:.3f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(out_path),
+            ]
+            subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            if out_path.is_file() and out_path.stat().st_size > 200:
+                return out_path
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_windows_font(
+    font_name: str,
+    bold: bool,
+    size_px: int,
+    *,
+    italic: bool = False,
+) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool]:
+    """Return (font, needs_synthetic_italic)."""
     win_fonts = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
     lname = (font_name or "arial").strip().lower()
 
-    candidates: list[str] = []
-    if "impact" in lname:
-        candidates = ["impact.ttf", "arialbd.ttf"]
+    # Each candidate is (filename, is_natively_italic)
+    candidates: list[tuple[str, bool]] = []
+    if "arial black" in lname or "ariblk" in lname:
+        candidates = [("ariblk.ttf", False), ("impact.ttf", False), ("arialbd.ttf", False)]
+    elif "impact" in lname:
+        candidates = [("impact.ttf", False), ("ariblk.ttf", False), ("arialbd.ttf", False)]
     elif "segoe" in lname:
-        candidates = ["segoeuib.ttf" if bold else "segoeui.ttf", "arialbd.ttf"]
+        if bold and italic:
+            candidates = [("segoeuiz.ttf", True), ("segoeuii.ttf", True), ("segoeuib.ttf", False)]
+        elif italic:
+            candidates = [("segoeuii.ttf", True), ("segoeui.ttf", False)]
+        else:
+            candidates = [("segoeuib.ttf" if bold else "segoeui.ttf", False), ("arialbd.ttf", False)]
     elif "georgia" in lname or "serif" in lname:
-        candidates = ["georgiab.ttf" if bold else "georgia.ttf", "timesbd.ttf"]
+        if bold and italic:
+            candidates = [("georgiaz.ttf", True), ("georgiai.ttf", True), ("georgiab.ttf", False)]
+        elif italic:
+            candidates = [("georgiai.ttf", True), ("georgia.ttf", False)]
+        else:
+            candidates = [("georgiab.ttf" if bold else "georgia.ttf", False), ("timesbd.ttf", False)]
     elif "tahoma" in lname:
-        candidates = ["tahomabd.ttf" if bold else "tahoma.ttf"]
+        candidates = [("tahomabd.ttf" if bold else "tahoma.ttf", False)]
+    elif "trebuchet" in lname:
+        if bold and italic:
+            candidates = [("trebucbi.ttf", True), ("trebucit.ttf", True), ("trebucbd.ttf", False)]
+        elif italic:
+            candidates = [("trebucit.ttf", True), ("trebuc.ttf", False)]
+        else:
+            candidates = [("trebucbd.ttf" if bold else "trebuc.ttf", False)]
     elif "verdana" in lname:
-        candidates = ["verdanab.ttf" if bold else "verdana.ttf"]
+        if bold and italic:
+            candidates = [("verdanaz.ttf", True), ("verdanai.ttf", True), ("verdanab.ttf", False)]
+        elif italic:
+            candidates = [("verdanai.ttf", True), ("verdana.ttf", False)]
+        else:
+            candidates = [("verdanab.ttf" if bold else "verdana.ttf", False)]
     else:
-        candidates = ["arialbd.ttf" if bold else "arial.ttf", "segoeuib.ttf", "segoeui.ttf"]
+        if bold and italic:
+            candidates = [("arialbi.ttf", True), ("ariali.ttf", True), ("arialbd.ttf", False)]
+        elif italic:
+            candidates = [("ariali.ttf", True), ("arial.ttf", False)]
+        else:
+            candidates = [("arialbd.ttf" if bold else "arial.ttf", False), ("segoeuib.ttf", False)]
 
-    for fname in candidates:
+    for fname, is_native_italic in candidates:
         p = win_fonts / fname
         if p.is_file():
             try:
-                return ImageFont.truetype(str(p), size=max(12, size_px))
+                return ImageFont.truetype(str(p), size=max(12, size_px)), (italic and not is_native_italic)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    return ImageFont.load_default(), italic
+
+
+def _apply_rounded_corners(img: Image.Image, radius: int) -> Image.Image:
+    if radius <= 0:
+        return img
+    w, h = img.size
+    rad = min(radius, w // 2, h // 2)
+    if rad <= 0:
+        return img
+    mask = Image.new("L", (w, h), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle([0, 0, w, h], radius=rad, fill=255)
+    out = img.copy()
+    alpha = out.getchannel("A")
+    combined = Image.composite(alpha, Image.new("L", (w, h), 0), mask)
+    out.putalpha(combined)
+    return out
 
 
 def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font, max_px: int) -> list[str]:
@@ -154,8 +251,10 @@ def render_overlays_rgba_png(
     overlays: list[CanvasOverlayItem],
     icon_paths_by_id: dict[int, Path],
     out_png_path: Path,
+    *,
+    overlay_image_paths_by_id: dict[str, Path] | None = None,
 ) -> Path | None:
-    """Composite all Text boxes and Icon stickers onto one RGBA PNG matching the Frontend Canvas."""
+    """Composite all Text boxes, Banner images, and Icon stickers onto one RGBA PNG matching the Frontend Canvas."""
     if not overlays:
         return None
 
@@ -165,13 +264,16 @@ def render_overlays_rgba_png(
 
     ordered = sorted(overlays, key=lambda item: item.z_index)
     drew_anything = False
+    dyn_img_map = overlay_image_paths_by_id or {}
 
     for item in ordered:
         cx = int(round(canvas_w * (item.x_percent / 100.0)))
         cy = int(round(canvas_h * (item.y_percent / 100.0)))
 
-        if item.kind == "icon" and item.icon_id is not None:
-            icon_file = icon_paths_by_id.get(item.icon_id)
+        if item.kind == "icon":
+            icon_file = dyn_img_map.get(item.id) or (
+                icon_paths_by_id.get(item.icon_id) if item.icon_id is not None else None
+            )
             if not icon_file or not icon_file.is_file():
                 continue
             try:
@@ -180,10 +282,34 @@ def render_overlays_rgba_png(
                 target_w = max(16, int(round(canvas_w * (item.width_percent / 100.0))))
                 if item.height_percent is not None:
                     target_h = max(16, int(round(canvas_h * (item.height_percent / 100.0))))
+                    fit_mode = getattr(item, "fit_mode", "contain") or "contain"
+                    if fit_mode == "cover":
+                        crop_x = max(0.0, min(1.0, float(getattr(item, "crop_x_percent", 50.0)) / 100.0))
+                        crop_y = max(0.0, min(1.0, float(getattr(item, "crop_y_percent", 50.0)) / 100.0))
+                        ico = ImageOps.fit(
+                            ico,
+                            (target_w, target_h),
+                            method=Image.Resampling.LANCZOS,
+                            centering=(crop_x, crop_y),
+                        )
+                    elif fit_mode == "contain":
+                        contained = ImageOps.contain(ico, (target_w, target_h), method=Image.Resampling.LANCZOS)
+                        box_img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+                        ox = (target_w - contained.width) // 2
+                        oy = (target_h - contained.height) // 2
+                        box_img.alpha_composite(contained, (ox, oy))
+                        ico = box_img
+                    else:
+                        ico = ico.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 else:
                     ratio = ico.height / max(1, ico.width)
                     target_h = max(16, int(round(target_w * ratio)))
-                ico = ico.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    ico = ico.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+                rad = max(0, int(round(getattr(item, "border_radius", 0) * scale_factor)))
+                if rad > 0:
+                    ico = _apply_rounded_corners(ico, rad)
+
                 if item.opacity < 0.99:
                     alpha = ico.getchannel("A").point(lambda v: int(v * item.opacity))
                     ico.putalpha(alpha)
@@ -195,13 +321,19 @@ def render_overlays_rgba_png(
                 continue
 
         elif item.kind == "text" and item.text and item.text.strip():
+            raw_text = item.text.strip()
+            if getattr(item, "uppercase", False):
+                raw_text = raw_text.upper()
             font_px = max(14, int(round(item.font_size * scale_factor)))
-            font = _resolve_windows_font(item.font_name, item.bold, font_px)
+            is_italic = bool(getattr(item, "italic", False))
+            font, synthetic_italic = _resolve_windows_font(
+                item.font_name, item.bold, font_px, italic=is_italic
+            )
             pad_x = int(round(item.padding_x * scale_factor))
             pad_y = int(round(item.padding_y * scale_factor))
             max_box_outer_w = max(96, int(round(canvas_w * (item.max_width_percent / 100.0))))
             max_inner_w = max(48, max_box_outer_w - pad_x * 2)
-            lines = _wrap_text_lines(draw, item.text.strip(), font, max_inner_w)
+            lines = _wrap_text_lines(draw, raw_text, font, max_inner_w)
 
             line_heights: list[int] = []
             line_widths: list[int] = []
@@ -211,7 +343,8 @@ def render_overlays_rgba_png(
                 line_widths.append(bbox[2] - bbox[0])
                 line_heights.append(max(font_px, bbox[3] - bbox[1]))
 
-            line_gap = max(4, int(round(font_px * 0.22)))
+            lh_mult = float(getattr(item, "line_height", 1.18) or 1.18)
+            line_gap = max(2, int(round(font_px * max(0.0, lh_mult - 0.96))))
             total_text_w = max(line_widths) if line_widths else 0
             total_text_h = sum(line_heights) + line_gap * max(0, len(lines) - 1)
 
@@ -231,20 +364,78 @@ def render_overlays_rgba_png(
                 )
 
             text_rgba = _hex_to_rgba(item.text_color, item.opacity)
-            stroke_rgba = _hex_to_rgba(item.stroke_color, item.opacity) if item.stroke_color and stroke_w > 0 else None
+            stroke_rgba = (
+                _hex_to_rgba(item.stroke_color, item.opacity)
+                if item.stroke_color and stroke_w > 0
+                else None
+            )
+            shadow_on = bool(getattr(item, "shadow_enabled", False))
+            shadow_rgba = (0, 0, 0, max(0, min(255, int(round(200 * item.opacity)))))
+            shadow_dx = max(2, int(round(4 * scale_factor)))
+            shadow_dy = max(3, int(round(5 * scale_factor)))
 
-            cur_y = top + pad_y
-            for ln, lw, lh in zip(lines, line_widths, line_heights):
-                tx = int(round(cx - lw / 2.0))
-                draw.text(
-                    (tx, cur_y),
-                    ln,
-                    font=font,
-                    fill=text_rgba,
-                    stroke_width=stroke_w if stroke_rgba else 0,
-                    stroke_fill=stroke_rgba,
+            if synthetic_italic:
+                # Render text into an offscreen buffer and apply clean CapCut-style italic shear
+                margin = max(24, stroke_w * 2 + int(round(total_text_h * 0.28)) + 16)
+                buf_w = max(16, total_text_w + margin * 2)
+                buf_h = max(16, total_text_h + margin * 2)
+                txt_layer = Image.new("RGBA", (buf_w, buf_h), (0, 0, 0, 0))
+                tdraw = ImageDraw.Draw(txt_layer, "RGBA")
+                cur_y = margin
+                for ln, lw, lh in zip(lines, line_widths, line_heights):
+                    tx = int(round(buf_w / 2.0 - lw / 2.0))
+                    if shadow_on:
+                        tdraw.text(
+                            (tx + shadow_dx, cur_y + shadow_dy),
+                            ln,
+                            font=font,
+                            fill=shadow_rgba,
+                            stroke_width=stroke_w if stroke_rgba else 0,
+                            stroke_fill=shadow_rgba if stroke_rgba else None,
+                        )
+                    tdraw.text(
+                        (tx, cur_y),
+                        ln,
+                        font=font,
+                        fill=text_rgba,
+                        stroke_width=stroke_w if stroke_rgba else 0,
+                        stroke_fill=stroke_rgba,
+                    )
+                    cur_y += lh + line_gap
+
+                shear = 0.20
+                x_shift = -shear * (buf_h / 2.0)
+                slanted = txt_layer.transform(
+                    (buf_w, buf_h),
+                    Image.Transform.AFFINE,
+                    (1.0, shear, x_shift, 0.0, 1.0, 0.0),
+                    resample=Image.Resampling.BICUBIC,
                 )
-                cur_y += lh + line_gap
+                paste_x = int(round(cx - buf_w / 2.0))
+                paste_y = int(round(cy - buf_h / 2.0))
+                canvas.alpha_composite(slanted, (paste_x, paste_y))
+            else:
+                cur_y = top + pad_y
+                for ln, lw, lh in zip(lines, line_widths, line_heights):
+                    tx = int(round(cx - lw / 2.0))
+                    if shadow_on:
+                        draw.text(
+                            (tx + shadow_dx, cur_y + shadow_dy),
+                            ln,
+                            font=font,
+                            fill=shadow_rgba,
+                            stroke_width=stroke_w if stroke_rgba else 0,
+                            stroke_fill=shadow_rgba if stroke_rgba else None,
+                        )
+                    draw.text(
+                        (tx, cur_y),
+                        ln,
+                        font=font,
+                        fill=text_rgba,
+                        stroke_width=stroke_w if stroke_rgba else 0,
+                        stroke_fill=stroke_rgba,
+                    )
+                    cur_y += lh + line_gap
             drew_anything = True
 
     if not drew_anything:
@@ -376,16 +567,47 @@ def render_video_with_preset(
             if subtitle_count > 0 and cand_ass.is_file():
                 ass_path = cand_ass
 
-        # Step 3: Composite Text + Icon overlays into a single RGBA PNG
+        # Step 3: Resolve dynamic Banner/Frame images & composite all Text + Image/Icon overlays into one RGBA PNG
         overlay_png: Path | None = None
         if spec.overlays:
-            _emit(enc_start, "Đang tổng hợp lớp Text & Icon...")
+            _emit(enc_start, "Đang tổng hợp lớp Ảnh/Banner & Text...")
+            dyn_overlay_paths: dict[str, Path] = {}
+            frame_cache: dict[float, Path] = {}
+            for ov in spec.overlays:
+                if ov.kind != "icon":
+                    continue
+                img_src = getattr(ov, "image_source", "icon") or "icon"
+                if img_src == "story_cover":
+                    if spec.story_cover_path is not None and spec.story_cover_path.is_file():
+                        dyn_overlay_paths[ov.id] = spec.story_cover_path
+                        continue
+                    # Graceful fallback when running outside Option 2 Auto Pipeline: static icon -> video frame
+                    if ov.icon_id is not None and (spec.icon_paths_by_id or {}).get(ov.icon_id):
+                        continue
+                    img_src = "video_frame"
+
+                if img_src == "video_frame":
+                    t_pct = round(max(0.0, min(100.0, float(getattr(ov, "frame_time_percent", 5.0)))), 1)
+                    if t_pct not in frame_cache:
+                        extracted = extract_video_frame_at_percent(
+                            ffmpeg_path,
+                            working_video,
+                            src_duration,
+                            t_pct,
+                            tmp_dir / f"vframe_{int(round(t_pct * 10))}.jpg",
+                        )
+                        if extracted is not None:
+                            frame_cache[t_pct] = extracted
+                    if t_pct in frame_cache:
+                        dyn_overlay_paths[ov.id] = frame_cache[t_pct]
+
             overlay_png = render_overlays_rgba_png(
                 target_w,
                 target_h,
                 spec.overlays,
                 spec.icon_paths_by_id or {},
                 tmp_dir / "overlays.png",
+                overlay_image_paths_by_id=dyn_overlay_paths,
             )
 
         # Step 4: Build FFmpeg filter_complex graph
@@ -405,9 +627,10 @@ def render_video_with_preset(
             graph_parts.append(f"{v_cur}setpts=PTS/{spd:.5f}[v_spd]")
             v_cur = "[v_spd]"
 
-        # 4b. Normalize base frame size & Zoom + Offset Y + Blur/Black background
-        zoom = max(100.0, min(250.0, float(spec.zoom_percent or 100.0)))
-        offset_y = max(-50.0, min(50.0, float(spec.offset_y_percent or 0.0)))
+        # 4b. Normalize base frame size & Zoom (30..300%) + Offset X/Y + Blur/Black background
+        zoom = max(30.0, min(300.0, float(spec.zoom_percent or 100.0)))
+        offset_x = max(-100.0, min(100.0, float(spec.offset_x_percent or 0.0)))
+        offset_y = max(-100.0, min(100.0, float(spec.offset_y_percent or 0.0)))
 
         graph_parts.append(
             f"{v_cur}scale={target_w}:{target_h}:flags=lanczos:force_original_aspect_ratio=decrease,"
@@ -415,11 +638,12 @@ def render_video_with_preset(
         )
         v_cur = "[v_base]"
 
-        if zoom > 100.1 or abs(offset_y) > 0.1:
-            fg_w = int(round(target_w * zoom / 100.0))
-            fg_h = int(round(target_h * zoom / 100.0))
+        if abs(zoom - 100.0) > 0.1 or abs(offset_x) > 0.1 or abs(offset_y) > 0.1:
+            fg_w = max(16, int(round(target_w * zoom / 100.0)))
+            fg_h = max(16, int(round(target_h * zoom / 100.0)))
             fg_w -= fg_w % 2
             fg_h -= fg_h % 2
+            shift_x_px = int(round(target_w * (offset_x / 100.0)))
             shift_y_px = int(round(target_h * (offset_y / 100.0)))
 
             if spec.background_mode == "blur":
@@ -435,7 +659,7 @@ def render_video_with_preset(
 
             graph_parts.append(f"[v_fg_src]scale={fg_w}:{fg_h}:flags=lanczos[v_fg]")
             graph_parts.append(
-                f"[v_bg][v_fg]overlay=(W-w)/2:(H-h)/2+({shift_y_px}):shortest=1[v_pos]"
+                f"[v_bg][v_fg]overlay=(W-w)/2+({shift_x_px}):(H-h)/2+({shift_y_px}):shortest=1[v_pos]"
             )
             v_cur = "[v_pos]"
 

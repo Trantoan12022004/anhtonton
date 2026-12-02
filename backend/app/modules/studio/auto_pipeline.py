@@ -20,6 +20,7 @@ from app.modules.media.downloader import (
     get_video_downloader,
 )
 from app.modules.stories import service as stories_service
+from app.modules.stories.models import ScrapedStory
 from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.schemas import StoryScrapeAndPublishRequest, StoryScrapeRequest
@@ -601,6 +602,13 @@ async def _run_item_from_stage(
                 source_story_url = it.story_url
                 total_chapters = it.total_chapters
                 cover_image_url = it.cover_image_url
+                story_cover_local: Path | None = None
+                if it.scraped_story_id is not None:
+                    story_row = db.get(ScrapedStory, it.scraped_story_id)
+                    if story_row and story_row.cover_local_path:
+                        cand_cov = Path(story_row.cover_local_path)
+                        if cand_cov.is_file():
+                            story_cover_local = cand_cov
 
                 is_type2_caption_only = len(preset_ids) == 0
                 src_row = content_service.create_content_source_record(
@@ -651,7 +659,11 @@ async def _run_item_from_stage(
                     with session_factory() as db_p:
                         preset = studio_service.get_preset_or_404(db_p, pid)
                         preset_name = preset.name
-                        spec = studio_service.build_render_spec_from_preset(db_p, preset)
+                        spec = studio_service.build_render_spec_from_preset(
+                            db_p,
+                            preset,
+                            story_cover_path=story_cover_local,
+                        )
 
                     base_pct = 58.0 + (p_idx / total_presets) * 40.0
                     span_pct = 40.0 / total_presets

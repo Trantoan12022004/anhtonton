@@ -1,16 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowDown,
+  ArrowUp,
+  Bold,
   Check,
   Copy,
   Download,
   Film,
   Image as ImageIcon,
+  Italic,
   Layers,
+  LayoutTemplate,
   Palette,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Sliders,
   Sparkles,
@@ -44,6 +50,8 @@ import type {
   BackgroundMode,
   CanvasOverlayItem,
   EnhanceMode,
+  ImageFitMode,
+  OverlayImageSource,
   PresetTestRenderResult,
   StudioPresetItem,
   StudioPresetPayload,
@@ -54,8 +62,42 @@ import type {
 
 type EditorPanelTab = "filter" | "transform" | "enhance" | "subtitle" | "overlays";
 
+const VIDEO_LAYER_ID = "__video__";
+
+const FONT_OPTIONS = [
+  { value: "Arial Black", label: "Arial Black (Siêu đậm — Reels)" },
+  { value: "Impact", label: "Impact (Cao đậm — Meme/CTA)" },
+  { value: "Arial", label: "Arial (Cơ bản)" },
+  { value: "Segoe UI", label: "Segoe UI (Hiện đại)" },
+  { value: "Trebuchet MS", label: "Trebuchet MS" },
+  { value: "Verdana", label: "Verdana (Rộng dễ đọc)" },
+  { value: "Tahoma", label: "Tahoma" },
+  { value: "Georgia", label: "Georgia (Serif)" },
+];
+
 type CanvasDragState =
-  | { mode: "move-overlay"; id: string }
+  | {
+      mode: "move-video";
+      startClientX: number;
+      startClientY: number;
+      startOffsetX: number;
+      startOffsetY: number;
+    }
+  | {
+      mode: "resize-video-corner";
+      centerX: number;
+      centerY: number;
+      startDist: number;
+      startZoom: number;
+    }
+  | {
+      mode: "move-overlay";
+      id: string;
+      startClientX: number;
+      startClientY: number;
+      startX: number;
+      startY: number;
+    }
   | { mode: "move-subtitle" }
   | {
       mode: "resize-text-width";
@@ -121,6 +163,7 @@ function makeEmptyDraft(defaultName = "Preset mới"): StudioPresetPayload {
     filter_intensity: 100,
     outro_id: null,
     zoom_percent: 100,
+    offset_x_percent: 0,
     offset_y_percent: 0,
     background_mode: "blur",
     speed: 1.0,
@@ -141,6 +184,7 @@ function presetToDraft(p: StudioPresetItem): StudioPresetPayload {
     filter_intensity: p.filter_intensity,
     outro_id: p.outro_id,
     zoom_percent: p.zoom_percent,
+    offset_x_percent: p.offset_x_percent ?? 0,
     offset_y_percent: p.offset_y_percent,
     background_mode: p.background_mode,
     speed: p.speed,
@@ -151,6 +195,28 @@ function presetToDraft(p: StudioPresetItem): StudioPresetPayload {
     subtitle_config: { ...DEFAULT_SUBTITLE_CFG, ...p.subtitle_config },
     overlays: p.overlays.map((o) => ({ ...o })),
   };
+}
+
+function buildTextOutlineShadow(
+  strokeColor: string | null | undefined,
+  strokePx: number,
+  shadowEnabled?: boolean,
+): string | undefined {
+  const parts: string[] = [];
+  if (strokeColor && strokePx > 0.3) {
+    const r = Math.min(10, strokePx);
+    const steps = 12;
+    for (let i = 0; i < steps; i++) {
+      const angle = (i * 2 * Math.PI) / steps;
+      const dx = (Math.cos(angle) * r).toFixed(1);
+      const dy = (Math.sin(angle) * r).toFixed(1);
+      parts.push(`${dx}px ${dy}px 0 ${strokeColor}`);
+    }
+  }
+  if (shadowEnabled) {
+    parts.push("2px 3px 4px rgba(0,0,0,0.85)");
+  }
+  return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 function hexWithOpacity(hex: string | null | undefined, opacity: number): string {
@@ -182,11 +248,12 @@ export function VideoStudioEditorView() {
 
   // Drag & resize state on interactive Canvas
   const [dragState, setDragState] = useState<CanvasDragState | null>(null);
+  const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({ x: false, y: false });
 
-  // Icon upload state
+  // Icon / Banner Image upload state
   const [iconName, setIconName] = useState("");
   const [iconFile, setIconFile] = useState<File | null>(null);
-  const [iconRemoveBg, setIconRemoveBg] = useState(true);
+  const [iconRemoveBg, setIconRemoveBg] = useState(false);
 
   // Outro upload state
   const [outroName, setOutroName] = useState("");
@@ -451,7 +518,29 @@ export function VideoStudioEditorView() {
   }, [icons]);
 
   const selectedOverlay =
-    draft.overlays.find((o) => o.id === selectedOverlayId) ?? null;
+    selectedOverlayId && selectedOverlayId !== VIDEO_LAYER_ID
+      ? draft.overlays.find((o) => o.id === selectedOverlayId) ?? null
+      : null;
+  const isVideoSelected = selectedOverlayId === VIDEO_LAYER_ID;
+
+  const getNextZIndex = (overlays: CanvasOverlayItem[]) =>
+    overlays.reduce((acc, o) => Math.max(acc, o.z_index || 0), 0) + 1;
+
+  const resolveOverlayPreviewUrl = (ov: CanvasOverlayItem): string | null => {
+    const srcMode = ov.image_source ?? "icon";
+    if (srcMode === "icon") {
+      const ico = ov.icon_id ? iconById.get(ov.icon_id) : null;
+      return ico ? `${backendUrl}${ico.image_url}` : null;
+    }
+    if (srcMode === "story_cover" && ov.icon_id) {
+      const ico = iconById.get(ov.icon_id);
+      if (ico) return `${backendUrl}${ico.image_url}`;
+    }
+    const pct = Math.round((ov.frame_time_percent ?? 5) * 2) / 2;
+    const params = new URLSearchParams({ time_percent: String(pct) });
+    if (sampleVideoPath) params.set("video_path", sampleVideoPath);
+    return `${backendUrl}/api/v1/studio/video-frame?${params.toString()}`;
+  };
 
   const updateOverlay = (id: string, patch: Partial<CanvasOverlayItem>) => {
     setDraft((prev) => ({
@@ -465,22 +554,26 @@ export function VideoStudioEditorView() {
       id: `txt_${Date.now()}`,
       kind: "text",
       x_percent: 50,
-      y_percent: 18,
+      y_percent: 80,
       opacity: 1,
-      z_index: draft.overlays.length + 1,
-      text: "PART 1 - WATCH TILL END",
-      font_size: 46,
-      font_name: "Arial",
+      z_index: getNextZIndex(draft.overlays),
+      text: "Click the\nPINNED LINK\nto read the full story",
+      font_size: 56,
+      font_name: "Arial Black",
       bold: true,
+      italic: true,
+      uppercase: false,
+      shadow_enabled: true,
+      line_height: 1.12,
       text_color: "#FFFFFF",
-      bg_color: "#E11D48",
-      bg_opacity: 0.85,
-      border_radius: 14,
-      padding_x: 24,
-      padding_y: 12,
+      bg_color: "#000000",
+      bg_opacity: 0,
+      border_radius: 12,
+      padding_x: 16,
+      padding_y: 8,
       stroke_color: "#000000",
-      stroke_width: 2,
-      max_width_percent: 78,
+      stroke_width: 14,
+      max_width_percent: 92,
       fixed_width: false,
       width_percent: 40,
       height_percent: null,
@@ -494,10 +587,10 @@ export function VideoStudioEditorView() {
     const newItem: CanvasOverlayItem = {
       id: `ico_${Date.now()}`,
       kind: "icon",
-      x_percent: 82,
-      y_percent: 14,
+      x_percent: 50,
+      y_percent: 25,
       opacity: 1,
-      z_index: draft.overlays.length + 1,
+      z_index: getNextZIndex(draft.overlays),
       font_size: 40,
       font_name: "Arial",
       bold: true,
@@ -512,7 +605,12 @@ export function VideoStudioEditorView() {
       max_width_percent: 80,
       fixed_width: false,
       icon_id: iconId,
-      width_percent: 24,
+      image_source: "icon",
+      frame_time_percent: 5,
+      fit_mode: "cover",
+      crop_x_percent: 50,
+      crop_y_percent: 50,
+      width_percent: 32,
       height_percent: null,
     };
     setDraft((prev) => ({ ...prev, overlays: [...prev.overlays, newItem] }));
@@ -520,18 +618,210 @@ export function VideoStudioEditorView() {
     setActiveTab("overlays");
   };
 
+  const addBannerOverlay = (position: "top" | "bottom") => {
+    const heightPct = position === "top" ? 13 : 25;
+    const yPct = position === "top" ? heightPct / 2 : 100 - heightPct / 2;
+    const newItem: CanvasOverlayItem = {
+      id: `banner_${position}_${Date.now()}`,
+      kind: "icon",
+      x_percent: 50,
+      y_percent: yPct,
+      opacity: 1,
+      z_index: getNextZIndex(draft.overlays),
+      font_size: 40,
+      font_name: "Arial",
+      bold: true,
+      text_color: "#FFFFFF",
+      bg_color: null,
+      bg_opacity: 0,
+      border_radius: 0,
+      padding_x: 0,
+      padding_y: 0,
+      stroke_color: null,
+      stroke_width: 0,
+      max_width_percent: 100,
+      fixed_width: false,
+      icon_id: icons[0]?.id ?? null,
+      image_source: "video_frame",
+      frame_time_percent: position === "top" ? 5 : 85,
+      fit_mode: "cover",
+      crop_x_percent: 50,
+      crop_y_percent: 35,
+      width_percent: 100,
+      height_percent: heightPct,
+    };
+    setDraft((prev) => ({ ...prev, overlays: [...prev.overlays, newItem] }));
+    setSelectedOverlayId(newItem.id);
+    setActiveTab("overlays");
+  };
+
+  const applyThreeTierTemplate = () => {
+    const now = Date.now();
+    const topBanner: CanvasOverlayItem = {
+      id: `banner_top_${now}`,
+      kind: "icon",
+      x_percent: 50,
+      y_percent: 6.5,
+      opacity: 1,
+      z_index: 1,
+      font_size: 40,
+      font_name: "Arial",
+      bold: true,
+      text_color: "#FFFFFF",
+      bg_color: null,
+      bg_opacity: 0,
+      border_radius: 0,
+      padding_x: 0,
+      padding_y: 0,
+      stroke_color: null,
+      stroke_width: 0,
+      max_width_percent: 100,
+      fixed_width: false,
+      icon_id: icons[0]?.id ?? null,
+      image_source: "video_frame",
+      frame_time_percent: 5,
+      fit_mode: "cover",
+      crop_x_percent: 50,
+      crop_y_percent: 30,
+      width_percent: 100,
+      height_percent: 13,
+    };
+    const bottomBanner: CanvasOverlayItem = {
+      id: `banner_bottom_${now + 1}`,
+      kind: "icon",
+      x_percent: 50,
+      y_percent: 87.5,
+      opacity: 1,
+      z_index: 2,
+      font_size: 40,
+      font_name: "Arial",
+      bold: true,
+      text_color: "#FFFFFF",
+      bg_color: null,
+      bg_opacity: 0,
+      border_radius: 0,
+      padding_x: 0,
+      padding_y: 0,
+      stroke_color: null,
+      stroke_width: 0,
+      max_width_percent: 100,
+      fixed_width: false,
+      icon_id: icons[1]?.id ?? icons[0]?.id ?? null,
+      image_source: "video_frame",
+      frame_time_percent: 85,
+      fit_mode: "cover",
+      crop_x_percent: 50,
+      crop_y_percent: 35,
+      width_percent: 100,
+      height_percent: 25,
+    };
+    const ctaText: CanvasOverlayItem = {
+      id: `cta_text_${now + 2}`,
+      kind: "text",
+      x_percent: 50,
+      y_percent: 81,
+      opacity: 1,
+      z_index: 5,
+      text: "Click the\nPINNED LINK\nto read the full story",
+      font_size: 56,
+      font_name: "Arial Black",
+      bold: true,
+      italic: true,
+      uppercase: false,
+      shadow_enabled: true,
+      line_height: 1.1,
+      text_color: "#FFFFFF",
+      bg_color: "#000000",
+      bg_opacity: 0,
+      border_radius: 0,
+      padding_x: 16,
+      padding_y: 8,
+      stroke_color: "#000000",
+      stroke_width: 14,
+      max_width_percent: 94,
+      fixed_width: false,
+      width_percent: 40,
+      height_percent: null,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      overlays: [topBanner, bottomBanner, ctaText],
+    }));
+    setSelectedOverlayId(ctaText.id);
+    setActiveTab("overlays");
+    setBanner({
+      tone: "ok",
+      text: "Đã áp dụng Mẫu 3 tầng (Ảnh trên + Video giữa + Ảnh dưới + CTA). Bạn có thể kéo thả trực tiếp Video, Ảnh, Text trên khung preview!",
+    });
+  };
+
+  const duplicateOverlay = (id: string) => {
+    const src = draft.overlays.find((o) => o.id === id);
+    if (!src) return;
+    const copy: CanvasOverlayItem = {
+      ...src,
+      id: `${src.kind}_${Date.now()}`,
+      y_percent: Math.min(95, src.y_percent + 5),
+      z_index: getNextZIndex(draft.overlays),
+    };
+    setDraft((prev) => ({ ...prev, overlays: [...prev.overlays, copy] }));
+    setSelectedOverlayId(copy.id);
+  };
+
+  const moveOverlayLayer = (id: string, direction: "up" | "down") => {
+    setDraft((prev) => {
+      const sorted = [...prev.overlays].sort((a, b) => a.z_index - b.z_index);
+      const idx = sorted.findIndex((o) => o.id === id);
+      if (idx === -1) return prev;
+      const swapIdx = direction === "up" ? idx + 1 : idx - 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return prev;
+      [sorted[idx], sorted[swapIdx]] = [sorted[swapIdx], sorted[idx]];
+      const reindexed = sorted.map((o, i) => ({ ...o, z_index: i + 1 }));
+      return { ...prev, overlays: reindexed };
+    });
+  };
+
   const removeOverlay = (id: string) => {
     setDraft((prev) => ({ ...prev, overlays: prev.overlays.filter((o) => o.id !== id) }));
     if (selectedOverlayId === id) setSelectedOverlayId(null);
   };
 
-  // Window-level pointer move/up while dragging or resizing on Canvas so handles never drop
+  // Window-level pointer move/up while dragging or resizing on Canvas (CapCut-style Video + Image + Text)
   useEffect(() => {
     if (!dragState) return;
 
     const onMove = (e: PointerEvent) => {
       if (!canvasRef.current) return;
       const rect = canvasRef.current.getBoundingClientRect();
+
+      if (dragState.mode === "move-video") {
+        const dxPct = ((e.clientX - dragState.startClientX) / rect.width) * 100;
+        const dyPct = ((e.clientY - dragState.startClientY) / rect.height) * 100;
+        let nextX = Math.max(-100, Math.min(100, dragState.startOffsetX + dxPct));
+        let nextY = Math.max(-100, Math.min(100, dragState.startOffsetY + dyPct));
+        const snapX = Math.abs(nextX) <= 1.8;
+        const snapY = Math.abs(nextY) <= 1.8;
+        if (snapX) nextX = 0;
+        if (snapY) nextY = 0;
+        setSnapGuides({ x: snapX, y: snapY });
+        setDraft((prev) => ({
+          ...prev,
+          offset_x_percent: Math.round(nextX * 10) / 10,
+          offset_y_percent: Math.round(nextY * 10) / 10,
+        }));
+        return;
+      }
+
+      if (dragState.mode === "resize-video-corner") {
+        const curDist = Math.max(
+          10,
+          Math.hypot(e.clientX - dragState.centerX, e.clientY - dragState.centerY),
+        );
+        const ratio = curDist / Math.max(10, dragState.startDist);
+        const nextZoom = Math.max(30, Math.min(300, Math.round(dragState.startZoom * ratio)));
+        setDraft((prev) => ({ ...prev, zoom_percent: nextZoom }));
+        return;
+      }
 
       if (dragState.mode === "move-subtitle") {
         const yPct = Math.max(5, Math.min(95, ((e.clientY - rect.top) / rect.height) * 100));
@@ -546,11 +836,25 @@ export function VideoStudioEditorView() {
       }
 
       if (dragState.mode === "move-overlay") {
-        const xPct = Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100));
-        const yPct = Math.max(4, Math.min(96, ((e.clientY - rect.top) / rect.height) * 100));
+        const dxPct = ((e.clientX - dragState.startClientX) / rect.width) * 100;
+        const dyPct = ((e.clientY - dragState.startClientY) / rect.height) * 100;
+        let nextX = Math.max(0, Math.min(100, dragState.startX + dxPct));
+        let nextY = Math.max(0, Math.min(100, dragState.startY + dyPct));
+        const snapX = Math.abs(nextX - 50) <= 1.8;
+        const snapY = Math.abs(nextY - 50) <= 1.8;
+        if (snapX) nextX = 50;
+        if (snapY) nextY = 50;
+        // Snap full-width banners cleanly to top/bottom edge
+        const curOv = draft.overlays.find((o) => o.id === dragState.id);
+        if (curOv && curOv.kind === "icon" && curOv.height_percent != null) {
+          const halfH = curOv.height_percent / 2;
+          if (Math.abs(nextY - halfH) <= 1.8) nextY = halfH;
+          if (Math.abs(nextY - (100 - halfH)) <= 1.8) nextY = 100 - halfH;
+        }
+        setSnapGuides({ x: snapX, y: snapY });
         updateOverlay(dragState.id, {
-          x_percent: Math.round(xPct * 10) / 10,
-          y_percent: Math.round(yPct * 10) / 10,
+          x_percent: Math.round(nextX * 10) / 10,
+          y_percent: Math.round(nextY * 10) / 10,
         });
         return;
       }
@@ -559,7 +863,7 @@ export function VideoStudioEditorView() {
         const dxPx = e.clientX - dragState.startClientX;
         const signedDx = dragState.side === "right" ? dxPx : -dxPx;
         const deltaPct = (signedDx * 2 / rect.width) * 100;
-        const nextW = Math.max(16, Math.min(96, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
+        const nextW = Math.max(15, Math.min(100, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
         updateOverlay(dragState.id, { max_width_percent: nextW, fixed_width: true });
         return;
       }
@@ -570,12 +874,12 @@ export function VideoStudioEditorView() {
           Math.hypot(e.clientX - dragState.centerX, e.clientY - dragState.centerY),
         );
         const ratio = curDist / Math.max(10, dragState.startDist);
-        const nextFont = Math.max(16, Math.min(140, Math.round(dragState.startFontSize * ratio)));
+        const nextFont = Math.max(14, Math.min(180, Math.round(dragState.startFontSize * ratio)));
         const patch: Partial<CanvasOverlayItem> = { font_size: nextFont };
         if (dragState.wasFixedWidth) {
           patch.max_width_percent = Math.max(
-            16,
-            Math.min(96, Math.round(dragState.startWidthPct * ratio * 10) / 10),
+            15,
+            Math.min(100, Math.round(dragState.startWidthPct * ratio * 10) / 10),
           );
         }
         updateOverlay(dragState.id, patch);
@@ -588,10 +892,10 @@ export function VideoStudioEditorView() {
           Math.hypot(e.clientX - dragState.centerX, e.clientY - dragState.centerY),
         );
         const ratio = curDist / Math.max(10, dragState.startDist);
-        const nextW = Math.max(5, Math.min(94, Math.round(dragState.startWidthPct * ratio * 10) / 10));
+        const nextW = Math.max(4, Math.min(100, Math.round(dragState.startWidthPct * ratio * 10) / 10));
         const nextH =
           dragState.startHeightPct != null
-            ? Math.max(4, Math.min(94, Math.round(dragState.startHeightPct * ratio * 10) / 10))
+            ? Math.max(4, Math.min(100, Math.round(dragState.startHeightPct * ratio * 10) / 10))
             : null;
         updateOverlay(dragState.id, { width_percent: nextW, height_percent: nextH });
         return;
@@ -601,7 +905,7 @@ export function VideoStudioEditorView() {
         const dxPx = e.clientX - dragState.startClientX;
         const signedDx = dragState.side === "right" ? dxPx : -dxPx;
         const deltaPct = (signedDx * 2 / rect.width) * 100;
-        const nextW = Math.max(5, Math.min(94, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
+        const nextW = Math.max(4, Math.min(100, Math.round((dragState.startWidthPct + deltaPct) * 10) / 10));
         updateOverlay(dragState.id, {
           width_percent: nextW,
           height_percent: dragState.lockedHeightPct,
@@ -613,19 +917,22 @@ export function VideoStudioEditorView() {
         const dyPx = e.clientY - dragState.startClientY;
         const signedDy = dragState.side === "bottom" ? dyPx : -dyPx;
         const deltaPct = (signedDy * 2 / rect.height) * 100;
-        const nextH = Math.max(4, Math.min(94, Math.round((dragState.startHeightPct + deltaPct) * 10) / 10));
+        const nextH = Math.max(4, Math.min(100, Math.round((dragState.startHeightPct + deltaPct) * 10) / 10));
         updateOverlay(dragState.id, { height_percent: nextH });
       }
     };
 
-    const onUp = () => setDragState(null);
+    const onUp = () => {
+      setDragState(null);
+      setSnapGuides({ x: false, y: false });
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [dragState]);
+  }, [dragState, draft.overlays]);
 
   const openPresetPreviewModal = (p: StudioPresetItem) => {
     if (!p.preview_video_path || !p.preview_stream_url || !p.preview_thumbnail_url) return;
@@ -964,13 +1271,13 @@ export function VideoStudioEditorView() {
             </div>
           )}
 
-          {/* 9:16 Interactive Canvas Stage */}
+          {/* 9:16 Interactive Canvas Stage (CapCut-style: Video + Images/Banners + Text draggable & resizable) */}
           <div
             ref={canvasRef}
             onClick={() => setSelectedOverlayId(null)}
             className="relative aspect-[9/16] w-[315px] select-none overflow-hidden rounded-2xl border-2 border-zinc-700 bg-black shadow-2xl"
           >
-            {/* Background layer when offset_y or zoom reveals edges */}
+            {/* Background layer when video is moved or shrunk */}
             {draft.background_mode === "blur" && (
               <img
                 src={framePreviewUrl}
@@ -980,22 +1287,113 @@ export function VideoStudioEditorView() {
               />
             )}
 
-            {/* Main Video Frame with Zoom + Offset Y */}
-            <img
-              key={framePreviewUrl}
-              src={framePreviewUrl}
-              alt="Canvas preview"
-              draggable={false}
-              style={{
-                transform: `translateY(${draft.offset_y_percent}%) scale(${draft.zoom_percent / 100})`,
+            {/* Interactive Main Video Layer (Drag X/Y + 4 Corner Zoom Handles like CapCut) */}
+            <div
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setSelectedOverlayId(VIDEO_LAYER_ID);
+                setDragState({
+                  mode: "move-video",
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  startOffsetX: draft.offset_x_percent,
+                  startOffsetY: draft.offset_y_percent,
+                });
               }}
-              className="pointer-events-none relative h-full w-full object-contain transition-transform duration-75"
-            />
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setDraft((p) => ({
+                  ...p,
+                  zoom_percent: 100,
+                  offset_x_percent: 0,
+                  offset_y_percent: 0,
+                }));
+              }}
+              onClick={(e) => e.stopPropagation()}
+              title="Kéo thả để di chuyển Video chính · Kéo 4 góc để phóng to/thu nhỏ · Nhấp đúp để đặt lại"
+              style={{
+                left: `${50 + draft.offset_x_percent}%`,
+                top: `${50 + draft.offset_y_percent}%`,
+                width: `${draft.zoom_percent}%`,
+                height: `${draft.zoom_percent}%`,
+                transform: "translate(-50%, -50%)",
+                zIndex: 5,
+              }}
+              className={`absolute cursor-move ${
+                isVideoSelected
+                  ? "ring-2 ring-cyan-400/90"
+                  : "hover:ring-1 hover:ring-cyan-300/40"
+              }`}
+            >
+              <img
+                key={framePreviewUrl}
+                src={framePreviewUrl}
+                alt="Canvas preview"
+                draggable={false}
+                className="pointer-events-none h-full w-full object-contain"
+              />
+              {isVideoSelected && (
+                <>
+                  <div className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-cyan-500/90 px-1.5 py-0.5 text-[9px] font-semibold text-black shadow">
+                    Video {Math.round(draft.zoom_percent)}%
+                  </div>
+                  {(
+                    [
+                      { pos: "-left-1.5 -top-1.5", cursor: "cursor-nwse-resize" },
+                      { pos: "-right-1.5 -top-1.5", cursor: "cursor-nesw-resize" },
+                      { pos: "-bottom-1.5 -left-1.5", cursor: "cursor-nesw-resize" },
+                      { pos: "-bottom-1.5 -right-1.5", cursor: "cursor-nwse-resize" },
+                    ] as const
+                  ).map((h) => (
+                    <div
+                      key={h.pos}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const parentRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                        if (!parentRect) return;
+                        const centerX = parentRect.left + parentRect.width / 2;
+                        const centerY = parentRect.top + parentRect.height / 2;
+                        const startDist = Math.max(
+                          10,
+                          Math.hypot(e.clientX - centerX, e.clientY - centerY),
+                        );
+                        setDragState({
+                          mode: "resize-video-corner",
+                          centerX,
+                          centerY,
+                          startDist,
+                          startZoom: draft.zoom_percent,
+                        });
+                      }}
+                      title="Kéo góc để phóng to / thu nhỏ Video chính"
+                      className={`absolute ${h.pos} h-3.5 w-3.5 ${h.cursor} rounded-full border-2 border-cyan-500 bg-white shadow`}
+                    />
+                  ))}
+                </>
+              )}
+            </div>
 
-            {/* Draggable & Resizable Text & Icon Overlays */}
+            {/* CapCut-style Magnetic Center Alignment Guides */}
+            {snapGuides.x && (
+              <div className="pointer-events-none absolute inset-y-0 left-1/2 z-50 w-px -translate-x-1/2 bg-amber-400/90 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
+            )}
+            {snapGuides.y && (
+              <div className="pointer-events-none absolute inset-x-0 top-1/2 z-50 h-px -translate-y-1/2 bg-amber-400/90 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
+            )}
+
+            {/* Draggable & Resizable Text, Banner & Icon Overlays */}
             {draft.overlays.map((ov) => {
               const selected = selectedOverlayId === ov.id;
-              const ico = ov.kind === "icon" && ov.icon_id ? iconById.get(ov.icon_id) : null;
+              const imgPreviewSrc = ov.kind === "icon" ? resolveOverlayPreviewUrl(ov) : null;
+              const fitMode: ImageFitMode = ov.fit_mode ?? (ov.height_percent != null ? "stretch" : "contain");
+              const imgFitClass =
+                ov.height_percent == null
+                  ? "object-contain"
+                  : fitMode === "cover"
+                    ? "object-cover"
+                    : fitMode === "contain"
+                      ? "object-contain"
+                      : "object-fill";
 
               const startTextWidthResize = (
                 e: React.PointerEvent<HTMLDivElement>,
@@ -1008,7 +1406,7 @@ export function VideoStudioEditorView() {
                 const currentW = ov.fixed_width
                   ? ov.max_width_percent
                   : elRect
-                    ? Math.min(96, Math.max(16, (elRect.width / canvasRect.width) * 100))
+                    ? Math.min(100, Math.max(15, (elRect.width / canvasRect.width) * 100))
                     : ov.max_width_percent;
                 setDragState({
                   mode: "resize-text-width",
@@ -1067,7 +1465,7 @@ export function VideoStudioEditorView() {
                 const lockedH =
                   ov.height_percent ??
                   (elRect
-                    ? Math.max(4, Math.min(94, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
+                    ? Math.max(4, Math.min(100, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
                     : Math.round(ov.width_percent * (9 / 16) * 10) / 10);
                 setDragState({
                   mode: "resize-icon-x",
@@ -1090,7 +1488,7 @@ export function VideoStudioEditorView() {
                 const startH =
                   ov.height_percent ??
                   (elRect
-                    ? Math.max(4, Math.min(94, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
+                    ? Math.max(4, Math.min(100, Math.round((elRect.height / canvasRect.height) * 1000) / 10))
                     : Math.round(ov.width_percent * (9 / 16) * 10) / 10);
                 setDragState({
                   mode: "resize-icon-y",
@@ -1108,7 +1506,14 @@ export function VideoStudioEditorView() {
                     e.stopPropagation();
                     setSelectedOverlayId(ov.id);
                     setActiveTab("overlays");
-                    setDragState({ mode: "move-overlay", id: ov.id });
+                    setDragState({
+                      mode: "move-overlay",
+                      id: ov.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startX: ov.x_percent,
+                      startY: ov.y_percent,
+                    });
                   }}
                   onClick={(e) => e.stopPropagation()}
                   style={{
@@ -1140,35 +1545,58 @@ export function VideoStudioEditorView() {
                       style={{
                         fontFamily: ov.font_name,
                         fontSize: `${Math.max(10, Math.round(ov.font_size * previewScale))}px`,
-                        fontWeight: ov.bold ? 700 : 400,
+                        fontWeight: ov.bold ? 800 : 400,
+                        fontStyle: ov.italic ? "italic" : "normal",
+                        textTransform: ov.uppercase ? "uppercase" : "none",
                         color: ov.text_color,
-                        backgroundColor: ov.bg_color
-                          ? hexWithOpacity(ov.bg_color, ov.bg_opacity)
-                          : "transparent",
+                        backgroundColor:
+                          ov.bg_color && ov.bg_opacity > 0.01
+                            ? hexWithOpacity(ov.bg_color, ov.bg_opacity)
+                            : "transparent",
                         borderRadius: `${Math.round(ov.border_radius * previewScale)}px`,
                         padding: `${Math.round(ov.padding_y * previewScale)}px ${Math.round(
                           ov.padding_x * previewScale,
                         )}px`,
-                        textShadow:
-                          ov.stroke_width > 0 && ov.stroke_color
-                            ? `0 0 ${Math.max(1, ov.stroke_width)}px ${ov.stroke_color}`
-                            : undefined,
-                        lineHeight: 1.2,
+                        textShadow: buildTextOutlineShadow(
+                          ov.stroke_color,
+                          ov.stroke_width * previewScale,
+                          ov.shadow_enabled,
+                        ),
+                        lineHeight: ov.line_height ?? 1.18,
                       }}
                       className="w-full whitespace-pre-wrap break-words text-center"
                     >
                       {ov.text || "Text"}
                     </div>
-                  ) : ico ? (
-                    <img
-                      src={`${backendUrl}${ico.image_url}`}
-                      alt={ico.name}
-                      draggable={false}
-                      className={`h-full w-full ${ov.height_percent != null ? "object-fill" : "object-contain"}`}
-                    />
+                  ) : imgPreviewSrc ? (
+                    <div
+                      className="relative h-full w-full overflow-hidden"
+                      style={{
+                        borderRadius: `${Math.round((ov.border_radius || 0) * previewScale)}px`,
+                      }}
+                    >
+                      <img
+                        src={imgPreviewSrc}
+                        alt="Overlay"
+                        draggable={false}
+                        style={{
+                          objectPosition: `${ov.crop_x_percent ?? 50}% ${ov.crop_y_percent ?? 50}%`,
+                        }}
+                        className={`h-full w-full ${imgFitClass}`}
+                      />
+                      {selected && (
+                        <div className="pointer-events-none absolute left-1 top-1 rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-medium text-amber-300">
+                          {ov.image_source === "video_frame"
+                            ? `Frame ${Math.round(ov.frame_time_percent ?? 5)}%`
+                            : ov.image_source === "story_cover"
+                              ? "Ảnh bìa Auto"
+                              : "Ảnh tĩnh"}
+                        </div>
+                      )}
+                    </div>
                   ) : (
-                    <div className="rounded bg-rose-600/80 px-2 py-1 text-[10px] text-white">
-                      Icon #{ov.icon_id}
+                    <div className="flex h-full w-full items-center justify-center rounded border border-dashed border-amber-400/70 bg-amber-500/15 px-2 py-2 text-center text-[10px] text-amber-200">
+                      Chọn ảnh ở bảng bên phải
                     </div>
                   )}
 
@@ -1447,38 +1875,102 @@ export function VideoStudioEditorView() {
               </div>
             )}
 
-            {/* TAB 2: ZOOM, SPEED, OFFSET Y */}
+            {/* TAB 2: ZOOM, SPEED, OFFSET X/Y */}
             {activeTab === "transform" && (
               <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-[11px] text-cyan-200">
+                  <span>Mẹo: Nhấn trực tiếp vào Video trên Canvas để kéo thả 2D & kéo 4 góc phóng to/thu nhỏ như CapCut.</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((p) => ({
+                        ...p,
+                        zoom_percent: 100,
+                        offset_x_percent: 0,
+                        offset_y_percent: 0,
+                      }))
+                    }
+                    className="ml-2 inline-flex shrink-0 items-center gap-1 rounded bg-cyan-500/20 px-2 py-1 text-[10px] font-medium text-cyan-100 hover:bg-cyan-500/30"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset
+                  </button>
+                </div>
+
                 <div className="space-y-1.5">
                   <div className="flex justify-between">
-                    <span className="text-zinc-300">Zoom video (%)</span>
-                    <span className="font-mono text-indigo-300">{draft.zoom_percent}%</span>
+                    <span className="text-zinc-300">Zoom / Tỷ lệ video (%)</span>
+                    <span className="font-mono text-indigo-300">{Math.round(draft.zoom_percent)}%</span>
                   </div>
                   <input
                     type="range"
-                    min={100}
-                    max={220}
-                    step={2}
+                    min={30}
+                    max={300}
+                    step={1}
                     value={draft.zoom_percent}
                     onChange={(e) =>
                       setDraft((p) => ({ ...p, zoom_percent: Number(e.target.value) }))
                     }
                     className="w-full accent-indigo-500"
                   />
+                  <div className="flex justify-between text-[10px] text-zinc-500">
+                    <span>Thu nhỏ (30%)</span>
+                    <button
+                      type="button"
+                      onClick={() => setDraft((p) => ({ ...p, zoom_percent: 100 }))}
+                      className="text-indigo-400 hover:underline"
+                    >
+                      100%
+                    </button>
+                    <span>Phóng to (300%)</span>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
                   <div className="flex justify-between">
-                    <span className="text-zinc-300">Dịch video lên / xuống (Offset Y)</span>
+                    <span className="text-zinc-300">Dịch ngang trái / phải (Offset X)</span>
+                    <span className="font-mono text-indigo-300">
+                      {draft.offset_x_percent > 0
+                        ? `+${draft.offset_x_percent}`
+                        : draft.offset_x_percent}
+                      %
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-100}
+                    max={100}
+                    step={1}
+                    value={draft.offset_x_percent}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, offset_x_percent: Number(e.target.value) }))
+                    }
+                    className="w-full accent-indigo-500"
+                  />
+                  <div className="flex justify-between text-[10px] text-zinc-500">
+                    <span>Trái (-100%)</span>
+                    <button
+                      type="button"
+                      onClick={() => setDraft((p) => ({ ...p, offset_x_percent: 0 }))}
+                      className="text-indigo-400 hover:underline"
+                    >
+                      Giữa (0%)
+                    </button>
+                    <span>Phải (+100%)</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <span className="text-zinc-300">Dịch dọc lên / xuống (Offset Y)</span>
                     <span className="font-mono text-indigo-300">
                       {draft.offset_y_percent > 0 ? `+${draft.offset_y_percent}` : draft.offset_y_percent}%
                     </span>
                   </div>
                   <input
                     type="range"
-                    min={-40}
-                    max={40}
+                    min={-100}
+                    max={100}
                     step={1}
                     value={draft.offset_y_percent}
                     onChange={(e) =>
@@ -1487,15 +1979,15 @@ export function VideoStudioEditorView() {
                     className="w-full accent-indigo-500"
                   />
                   <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Dịch lên (-40%)</span>
+                    <span>Lên (-100%)</span>
                     <button
                       type="button"
                       onClick={() => setDraft((p) => ({ ...p, offset_y_percent: 0 }))}
                       className="text-indigo-400 hover:underline"
                     >
-                      Về giữa (0%)
+                      Giữa (0%)
                     </button>
-                    <span>Dịch xuống (+40%)</span>
+                    <span>Xuống (+100%)</span>
                   </div>
                 </div>
 
@@ -1980,26 +2472,224 @@ export function VideoStudioEditorView() {
               </div>
             )}
 
-            {/* TAB 5: TEXT & ICON OVERLAYS */}
+            {/* TAB 5: TEXT, BANNER & IMAGE OVERLAYS (CAPCUT-STYLE LAYERS) */}
             {activeTab === "overlays" && (
-              <div className="space-y-4">
-                <div className="flex items-center gap-2">
+              <div className="space-y-3.5">
+                {/* 1-Click 3-Tier Reels Template + Quick Add Buttons */}
+                <div className="space-y-2">
                   <button
                     type="button"
-                    onClick={addTextOverlay}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+                    onClick={applyThreeTierTemplate}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 px-3 py-2 text-xs font-semibold text-white shadow hover:brightness-110"
                   >
-                    <Type className="h-3.5 w-3.5" />
-                    + Thêm lớp Text
+                    <LayoutTemplate className="h-3.5 w-3.5" />
+                    ✨ Mẫu 3 tầng + CTA (Ảnh trên · Video giữa · Ảnh dưới)
                   </button>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => addBannerOverlay("top")}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                    >
+                      <ImageIcon className="h-3 w-3" />+ Banner Trên
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addBannerOverlay("bottom")}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                    >
+                      <ImageIcon className="h-3 w-3" />+ Banner Dưới
+                    </button>
+                    <button
+                      type="button"
+                      onClick={addTextOverlay}
+                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500"
+                    >
+                      <Type className="h-3 w-3" />+ Text CTA
+                    </button>
+                  </div>
                 </div>
 
-                {/* Selected Layer Editor */}
+                {/* Layer Stack Manager (CapCut-style Z-index ordering + Video selection) */}
+                <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950 p-2.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-300">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers className="h-3.5 w-3.5 text-indigo-400" />
+                      Các lớp trên Canvas ({draft.overlays.length + 1})
+                    </span>
+                    <span className="text-[10px] font-normal text-zinc-500">Trên cùng đè dưới</span>
+                  </div>
+                  <div className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                    {[...draft.overlays]
+                      .sort((a, b) => b.z_index - a.z_index)
+                      .map((ov) => {
+                        const active = selectedOverlayId === ov.id;
+                        const label =
+                          ov.kind === "text"
+                            ? (ov.text || "Text").replace(/\s+/g, " ").slice(0, 26)
+                            : ov.image_source === "video_frame"
+                              ? `Ảnh Frame (${Math.round(ov.frame_time_percent ?? 5)}%)`
+                              : ov.image_source === "story_cover"
+                                ? "Ảnh bìa truyện (Auto)"
+                                : icons.find((i) => i.id === ov.icon_id)?.name || "Lớp Ảnh/Banner";
+                        return (
+                          <div
+                            key={ov.id}
+                            className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
+                              active
+                                ? "border-indigo-500 bg-indigo-500/15 text-white"
+                                : "border-zinc-800/80 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedOverlayId(ov.id)}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                            >
+                              {ov.kind === "text" ? (
+                                <Type className="h-3 w-3 shrink-0 text-indigo-400" />
+                              ) : (
+                                <ImageIcon className="h-3 w-3 shrink-0 text-amber-400" />
+                              )}
+                              <span className="truncate">{label}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveOverlayLayer(ov.id, "up")}
+                              title="Đưa lên trên"
+                              className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveOverlayLayer(ov.id, "down")}
+                              title="Đưa xuống dưới"
+                              className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => duplicateOverlay(ov.id)}
+                              title="Nhân bản lớp"
+                              className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                            >
+                              <Copy className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeOverlay(ov.id)}
+                              title="Xóa lớp"
+                              className="rounded p-0.5 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedOverlayId(VIDEO_LAYER_ID)}
+                      className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-[11px] transition ${
+                        isVideoSelected
+                          ? "border-cyan-500 bg-cyan-500/15 text-cyan-200"
+                          : "border-zinc-800/80 bg-zinc-900/50 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Film className="h-3 w-3 text-cyan-400" />
+                        Video chính (Kéo thả & Zoom)
+                      </span>
+                      <span className="font-mono text-[10px]">{Math.round(draft.zoom_percent)}%</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Selected Video Layer Quick Inspector */}
+                {isVideoSelected && (
+                  <div className="space-y-2 rounded-xl border border-cyan-500/40 bg-cyan-500/5 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-cyan-300">Đang chọn: Video chính</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((p) => ({
+                            ...p,
+                            zoom_percent: 100,
+                            offset_x_percent: 0,
+                            offset_y_percent: 0,
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-cyan-500/20 px-2 py-0.5 text-[10px] text-cyan-200 hover:bg-cyan-500/30"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Đặt lại
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Zoom Video (kéo 4 góc trên Canvas)</span>
+                        <span className="font-mono text-white">{Math.round(draft.zoom_percent)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={30}
+                        max={300}
+                        step={1}
+                        value={draft.zoom_percent}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, zoom_percent: Number(e.target.value) }))
+                        }
+                        className="w-full accent-cyan-400"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Dịch X</span>
+                          <span className="font-mono text-white">{draft.offset_x_percent}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={draft.offset_x_percent}
+                          onChange={(e) =>
+                            setDraft((p) => ({ ...p, offset_x_percent: Number(e.target.value) }))
+                          }
+                          className="w-full accent-cyan-400"
+                        />
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Dịch Y</span>
+                          <span className="font-mono text-white">{draft.offset_y_percent}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-100}
+                          max={100}
+                          step={1}
+                          value={draft.offset_y_percent}
+                          onChange={(e) =>
+                            setDraft((p) => ({ ...p, offset_y_percent: Number(e.target.value) }))
+                          }
+                          className="w-full accent-cyan-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Selected Text / Image Overlay Editor */}
                 {selectedOverlay && (
                   <div className="space-y-2.5 rounded-xl border border-indigo-500/40 bg-indigo-500/5 p-3">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-indigo-300">
-                        Đang chọn: {selectedOverlay.kind === "text" ? "Lớp Text" : "Lớp Icon"}
+                        Đang chọn:{" "}
+                        {selectedOverlay.kind === "text" ? "Lớp Text" : "Lớp Ảnh / Banner"}
                       </span>
                       <button
                         type="button"
@@ -2014,13 +2704,91 @@ export function VideoStudioEditorView() {
                     {selectedOverlay.kind === "text" ? (
                       <>
                         <textarea
-                          rows={2}
+                          rows={3}
                           value={selectedOverlay.text ?? ""}
                           onChange={(e) =>
                             updateOverlay(selectedOverlay.id, { text: e.target.value })
                           }
+                          placeholder="Nhập chữ (nhấn Enter để xuống dòng)..."
                           className="w-full rounded-lg border border-zinc-700 bg-zinc-950 p-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
                         />
+
+                        {/* Font & Style Toggles (Bold / Italic / Uppercase / Shadow) */}
+                        <div className="space-y-1.5">
+                          <select
+                            value={selectedOverlay.font_name}
+                            onChange={(e) =>
+                              updateOverlay(selectedOverlay.id, { font_name: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-[11px] text-white"
+                          >
+                            {FONT_OPTIONS.map((f) => (
+                              <option key={f.value} value={f.value}>
+                                {f.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOverlay(selectedOverlay.id, { bold: !selectedOverlay.bold })
+                              }
+                              className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1 text-[11px] font-bold ${
+                                selectedOverlay.bold
+                                  ? "border-indigo-500 bg-indigo-500/25 text-white"
+                                  : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                              }`}
+                            >
+                              <Bold className="h-3 w-3" /> Đậm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOverlay(selectedOverlay.id, {
+                                  italic: !selectedOverlay.italic,
+                                })
+                              }
+                              className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1 text-[11px] italic ${
+                                selectedOverlay.italic
+                                  ? "border-indigo-500 bg-indigo-500/25 text-white"
+                                  : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                              }`}
+                            >
+                              <Italic className="h-3 w-3" /> Nghiêng
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOverlay(selectedOverlay.id, {
+                                  uppercase: !selectedOverlay.uppercase,
+                                })
+                              }
+                              className={`rounded-lg border py-1 text-[11px] font-semibold ${
+                                selectedOverlay.uppercase
+                                  ? "border-indigo-500 bg-indigo-500/25 text-white"
+                                  : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                              }`}
+                            >
+                              AA Hoa
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateOverlay(selectedOverlay.id, {
+                                  shadow_enabled: !selectedOverlay.shadow_enabled,
+                                })
+                              }
+                              className={`rounded-lg border py-1 text-[11px] ${
+                                selectedOverlay.shadow_enabled
+                                  ? "border-indigo-500 bg-indigo-500/25 text-white"
+                                  : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                              }`}
+                            >
+                              Bóng đổ
+                            </button>
+                          </div>
+                        </div>
 
                         <div className="space-y-1">
                           <div className="flex justify-between text-[11px]">
@@ -2029,8 +2797,8 @@ export function VideoStudioEditorView() {
                           </div>
                           <input
                             type="range"
-                            min={16}
-                            max={140}
+                            min={14}
+                            max={180}
                             step={2}
                             value={selectedOverlay.font_size}
                             onChange={(e) =>
@@ -2042,40 +2810,52 @@ export function VideoStudioEditorView() {
                           />
                         </div>
 
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-zinc-400">Độ dài hộp chữ (kéo cạnh trái/phải)</span>
-                            <span className="font-mono text-white">
-                              {Math.round(selectedOverlay.max_width_percent)}%
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={16}
-                            max={96}
-                            step={1}
-                            value={selectedOverlay.max_width_percent}
-                            onChange={(e) =>
-                              updateOverlay(selectedOverlay.id, {
-                                max_width_percent: Number(e.target.value),
-                                fixed_width: true,
-                              })
-                            }
-                            className="w-full accent-indigo-500"
-                          />
-                          <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-zinc-400">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Độ dày viền chữ</span>
+                              <span className="font-mono text-white">
+                                {selectedOverlay.stroke_width}px
+                              </span>
+                            </div>
                             <input
-                              type="checkbox"
-                              checked={Boolean(selectedOverlay.fixed_width)}
+                              type="range"
+                              min={0}
+                              max={28}
+                              step={1}
+                              value={selectedOverlay.stroke_width}
                               onChange={(e) =>
-                                updateOverlay(selectedOverlay.id, { fixed_width: e.target.checked })
+                                updateOverlay(selectedOverlay.id, {
+                                  stroke_width: Number(e.target.value),
+                                })
                               }
+                              className="w-full accent-indigo-500"
                             />
-                            <span>Cố định độ dài nền hộp chữ theo khung kéo</span>
-                          </label>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Giãn dòng</span>
+                              <span className="font-mono text-white">
+                                {(selectedOverlay.line_height ?? 1.18).toFixed(2)}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.9}
+                              max={1.8}
+                              step={0.05}
+                              value={selectedOverlay.line_height ?? 1.18}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  line_height: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-indigo-500"
+                            />
+                          </div>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-2">
+                        <div className="grid grid-cols-4 gap-2">
                           <div>
                             <label className="text-[10px] text-zinc-400">Màu chữ</label>
                             <input
@@ -2088,7 +2868,18 @@ export function VideoStudioEditorView() {
                             />
                           </div>
                           <div>
-                            <label className="text-[10px] text-zinc-400">Nền chữ</label>
+                            <label className="text-[10px] text-zinc-400">Màu viền</label>
+                            <input
+                              type="color"
+                              value={selectedOverlay.stroke_color ?? "#000000"}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, { stroke_color: e.target.value })
+                              }
+                              className="mt-1 h-7 w-full cursor-pointer rounded border border-zinc-700 bg-zinc-950"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-zinc-400">Nền hộp</label>
                             <input
                               type="color"
                               value={selectedOverlay.bg_color ?? "#000000"}
@@ -2099,7 +2890,9 @@ export function VideoStudioEditorView() {
                             />
                           </div>
                           <div>
-                            <label className="text-[10px] text-zinc-400">Độ đậm nền</label>
+                            <label className="text-[10px] text-zinc-400">
+                              Đậm nền ({Math.round(selectedOverlay.bg_opacity * 100)}%)
+                            </label>
                             <input
                               type="range"
                               min={0}
@@ -2115,75 +2908,372 @@ export function VideoStudioEditorView() {
                             />
                           </div>
                         </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px]">
+                            <span className="text-zinc-400">Độ rộng tối đa hộp chữ</span>
+                            <span className="font-mono text-white">
+                              {Math.round(selectedOverlay.max_width_percent)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={15}
+                            max={100}
+                            step={1}
+                            value={selectedOverlay.max_width_percent}
+                            onChange={(e) =>
+                              updateOverlay(selectedOverlay.id, {
+                                max_width_percent: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-indigo-500"
+                          />
+                        </div>
                       </>
                     ) : (
                       <div className="space-y-2.5">
+                        {/* Image Source Mode */}
                         <div className="space-y-1">
-                          <div className="flex justify-between text-[11px]">
-                            <span className="text-zinc-400">Chiều rộng Icon (% khung)</span>
-                            <span className="font-mono text-white">
-                              {Math.round(selectedOverlay.width_percent)}%
-                            </span>
+                          <label className="text-[10px] font-medium text-zinc-400">
+                            Nguồn ảnh cho lớp này
+                          </label>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { id: "icon", label: "Ảnh tĩnh" },
+                                { id: "video_frame", label: "Frame Video" },
+                                { id: "story_cover", label: "Bìa truyện" },
+                              ] as { id: OverlayImageSource; label: string }[]
+                            ).map((srcOpt) => {
+                              const curSrc = selectedOverlay.image_source ?? "icon";
+                              return (
+                                <button
+                                  key={srcOpt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    updateOverlay(selectedOverlay.id, { image_source: srcOpt.id })
+                                  }
+                                  className={`rounded-lg border py-1 text-[10px] font-medium ${
+                                    curSrc === srcOpt.id
+                                      ? "border-amber-500 bg-amber-500/20 text-amber-200"
+                                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-white"
+                                  }`}
+                                >
+                                  {srcOpt.label}
+                                </button>
+                              );
+                            })}
                           </div>
-                          <input
-                            type="range"
-                            min={5}
-                            max={94}
-                            step={1}
-                            value={selectedOverlay.width_percent}
-                            onChange={(e) =>
-                              updateOverlay(selectedOverlay.id, {
-                                width_percent: Number(e.target.value),
-                              })
-                            }
-                            className="w-full accent-amber-500"
-                          />
                         </div>
 
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-zinc-400">Chiều cao Icon (% khung)</span>
-                            <span className="font-mono text-white">
-                              {selectedOverlay.height_percent != null
-                                ? `${Math.round(selectedOverlay.height_percent)}%`
-                                : "Tự động (tỷ lệ gốc)"}
-                            </span>
+                        {(selectedOverlay.image_source ?? "icon") === "video_frame" && (
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-zinc-400">Mốc cắt frame từ Video</span>
+                              <span className="font-mono text-amber-300">
+                                {Math.round(selectedOverlay.frame_time_percent ?? 5)}% thời lượng
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={selectedOverlay.frame_time_percent ?? 5}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  frame_time_percent: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-amber-500"
+                            />
                           </div>
-                          <input
-                            type="range"
-                            min={4}
-                            max={94}
-                            step={1}
-                            value={selectedOverlay.height_percent ?? Math.round(selectedOverlay.width_percent * 0.6)}
-                            onChange={(e) =>
+                        )}
+
+                        {(selectedOverlay.image_source ?? "icon") === "story_cover" && (
+                          <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 px-2 py-1.5 text-[10px] text-amber-200/90">
+                            Khi chạy <b>Auto Pipeline (Option 2)</b> sẽ tự lấy ảnh bìa truyện vừa cào. Nếu chạy Batch thường sẽ tự dự phòng bằng ảnh tĩnh đã chọn (hoặc Frame Video).
+                          </div>
+                        )}
+
+                        {((selectedOverlay.image_source ?? "icon") === "icon" ||
+                          (selectedOverlay.image_source ?? "icon") === "story_cover") &&
+                          icons.length > 0 && (
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-zinc-400">
+                                {(selectedOverlay.image_source ?? "icon") === "icon"
+                                  ? "Chọn ảnh từ Kho ảnh"
+                                  : "Ảnh dự phòng (tùy chọn)"}
+                              </label>
+                              <div className="grid grid-cols-5 gap-1.5">
+                                {icons.map((ico) => (
+                                  <button
+                                    key={ico.id}
+                                    type="button"
+                                    onClick={() =>
+                                      updateOverlay(selectedOverlay.id, { icon_id: ico.id })
+                                    }
+                                    title={ico.name}
+                                    className={`aspect-square overflow-hidden rounded border bg-zinc-900 p-0.5 ${
+                                      selectedOverlay.icon_id === ico.id
+                                        ? "border-amber-400 ring-1 ring-amber-400"
+                                        : "border-zinc-800 hover:border-zinc-600"
+                                    }`}
+                                  >
+                                    <img
+                                      src={`${backendUrl}${ico.image_url}`}
+                                      alt={ico.name}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                        {/* Quick Snap & Full Width Buttons */}
+                        <div className="grid grid-cols-3 gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
                               updateOverlay(selectedOverlay.id, {
-                                height_percent: Number(e.target.value),
+                                width_percent: 100,
+                                x_percent: 50,
+                                fit_mode: "cover",
                               })
                             }
-                            className="w-full accent-amber-500"
-                          />
-                          {selectedOverlay.height_percent != null && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateOverlay(selectedOverlay.id, { height_percent: null })
-                              }
-                              className="text-[10px] text-amber-400 hover:underline"
-                            >
-                              Khôi phục đúng tỷ lệ ảnh gốc
-                            </button>
-                          )}
+                            className="rounded border border-zinc-700 bg-zinc-900 py-1 text-[10px] text-zinc-200 hover:border-amber-500"
+                          >
+                            Full ngang 100%
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const h = selectedOverlay.height_percent ?? 13;
+                              updateOverlay(selectedOverlay.id, {
+                                width_percent: 100,
+                                height_percent: h,
+                                x_percent: 50,
+                                y_percent: h / 2,
+                                fit_mode: "cover",
+                              });
+                            }}
+                            className="rounded border border-zinc-700 bg-zinc-900 py-1 text-[10px] text-zinc-200 hover:border-amber-500"
+                          >
+                            Sát mép Trên
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const h = selectedOverlay.height_percent ?? 25;
+                              updateOverlay(selectedOverlay.id, {
+                                width_percent: 100,
+                                height_percent: h,
+                                x_percent: 50,
+                                y_percent: 100 - h / 2,
+                                fit_mode: "cover",
+                              });
+                            }}
+                            className="rounded border border-zinc-700 bg-zinc-900 py-1 text-[10px] text-zinc-200 hover:border-amber-500"
+                          >
+                            Sát mép Dưới
+                          </button>
                         </div>
+
+                        {/* Fit Mode */}
+                        <div className="space-y-1">
+                          <label className="text-[10px] text-zinc-400">Chế độ cắt ảnh vào khung</label>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { id: "cover", label: "Phủ kín (Cover)" },
+                                { id: "contain", label: "Tỷ lệ gốc" },
+                                { id: "stretch", label: "Kéo giãn" },
+                              ] as { id: ImageFitMode; label: string }[]
+                            ).map((fm) => (
+                              <button
+                                key={fm.id}
+                                type="button"
+                                onClick={() =>
+                                  updateOverlay(selectedOverlay.id, { fit_mode: fm.id })
+                                }
+                                className={`rounded-lg border py-1 text-[10px] ${
+                                  (selectedOverlay.fit_mode ?? "contain") === fm.id
+                                    ? "border-amber-500 bg-amber-500/20 text-white"
+                                    : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                                }`}
+                              >
+                                {fm.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Rộng (%)</span>
+                              <span className="font-mono text-white">
+                                {Math.round(selectedOverlay.width_percent)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={4}
+                              max={100}
+                              step={1}
+                              value={selectedOverlay.width_percent}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  width_percent: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-amber-500"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Cao (%)</span>
+                              <span className="font-mono text-white">
+                                {selectedOverlay.height_percent != null
+                                  ? `${Math.round(selectedOverlay.height_percent)}%`
+                                  : "Tự động"}
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={4}
+                              max={100}
+                              step={1}
+                              value={
+                                selectedOverlay.height_percent ??
+                                Math.round(selectedOverlay.width_percent * 0.56)
+                              }
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  height_percent: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-amber-500"
+                            />
+                          </div>
+                        </div>
+
+                        {(selectedOverlay.fit_mode ?? "contain") === "cover" &&
+                          selectedOverlay.height_percent != null && (
+                            <div className="grid grid-cols-2 gap-2">
+                              <div className="space-y-0.5">
+                                <div className="flex justify-between text-[10px]">
+                                  <span className="text-zinc-400">Lấy vùng dọc (Crop Y)</span>
+                                  <span className="font-mono text-white">
+                                    {Math.round(selectedOverlay.crop_y_percent ?? 50)}%
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  step={1}
+                                  value={selectedOverlay.crop_y_percent ?? 50}
+                                  onChange={(e) =>
+                                    updateOverlay(selectedOverlay.id, {
+                                      crop_y_percent: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-amber-500"
+                                />
+                              </div>
+                              <div className="space-y-0.5">
+                                <div className="flex justify-between text-[10px]">
+                                  <span className="text-zinc-400">Lấy vùng ngang (Crop X)</span>
+                                  <span className="font-mono text-white">
+                                    {Math.round(selectedOverlay.crop_x_percent ?? 50)}%
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  step={1}
+                                  value={selectedOverlay.crop_x_percent ?? 50}
+                                  onChange={(e) =>
+                                    updateOverlay(selectedOverlay.id, {
+                                      crop_x_percent: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-amber-500"
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Độ rõ (Opacity)</span>
+                              <span className="font-mono text-white">
+                                {Math.round(selectedOverlay.opacity * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.1}
+                              max={1}
+                              step={0.05}
+                              value={selectedOverlay.opacity}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  opacity: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-amber-500"
+                            />
+                          </div>
+                          <div className="space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-zinc-400">Bo góc</span>
+                              <span className="font-mono text-white">
+                                {selectedOverlay.border_radius}px
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={60}
+                              step={2}
+                              value={selectedOverlay.border_radius}
+                              onChange={(e) =>
+                                updateOverlay(selectedOverlay.id, {
+                                  border_radius: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-amber-500"
+                            />
+                          </div>
+                        </div>
+
+                        {selectedOverlay.height_percent != null && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateOverlay(selectedOverlay.id, { height_percent: null })
+                            }
+                            className="text-[10px] text-amber-400 hover:underline"
+                          >
+                            Khôi phục đúng tỷ lệ ảnh gốc
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
                 )}
 
-                {/* Upload & Icon Library */}
+                {/* Upload & Image / Icon Library */}
                 <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950 p-3">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300">
                     <ImageIcon className="h-3.5 w-3.5 text-amber-400" />
-                    Kho Icon (PNG / Tự tách nền Offline)
+                    Kho Ảnh Banner & Icon (PNG/JPG)
                   </div>
 
                   <div className="space-y-2">
