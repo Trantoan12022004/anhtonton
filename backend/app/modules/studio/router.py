@@ -134,6 +134,24 @@ def get_filter_preview_frame(
     )
 
 
+@router.get("/video-frame")
+def get_video_frame_preview(
+    video_path: str | None = Query(default=None),
+    time_percent: float = Query(default=5.0, ge=0.0, le=100.0),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    out_path = service.render_video_frame_preview(
+        db,
+        video_path=video_path,
+        time_percent=time_percent,
+    )
+    return FileResponse(
+        path=str(out_path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
 # --- Icon Library (PNG + Offline Background Removal) ---
 
 

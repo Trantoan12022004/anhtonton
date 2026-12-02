@@ -291,3 +291,127 @@ def test_presets_icons_crud_and_full_ffmpeg_render_pipeline(tmp_path: Path, monk
             assert client.delete(f"/api/v1/studio/icons/{icon_id}").status_code == 204
     finally:
         app.dependency_overrides.clear()
+
+
+def test_three_tier_split_banner_italic_cta_and_2d_video_transform(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify CapCut-style 3-tier layout:
+    - Shrunk/offset main video (zoom < 100%, offset_x + offset_y)
+    - Full-width 100% Top Banner (dynamic video_frame + cover crop)
+    - Full-width 100% Bottom Banner (story_cover with cover crop)
+    - Bold-Italic thick-outline CTA Text with transparent background + drop shadow
+    - Live /api/v1/studio/video-frame preview endpoint
+    """
+    monkeypatch.setattr(cfg_mod.get_settings(), "media_dir", str(tmp_path / "media"))
+    sample_mp4 = _create_sample_vertical_mp4(tmp_path / "media" / "reels_download" / "split_src.mp4")
+
+    cover_path = tmp_path / "story_cover.png"
+    cov_im = Image.new("RGB", (600, 400), (40, 80, 140))
+    ImageDraw.Draw(cov_im).rectangle((80, 60, 520, 340), fill=(210, 150, 90))
+    cov_im.save(cover_path, format="PNG")
+
+    client = _build_test_client()
+    try:
+        with client:
+            # 1. Video frame preview endpoint returns real JPEG at requested timestamp %
+            r_vf = client.get(
+                "/api/v1/studio/video-frame",
+                params={"video_path": str(sample_mp4), "time_percent": 50.0},
+            )
+            assert r_vf.status_code == 200
+            assert r_vf.headers["content-type"] == "image/jpeg"
+            assert len(r_vf.content) > 500
+
+            # 2. Save 3-tier Preset with full-width 100% banners, cover crop, italic/stroke CTA, and 2D video drag
+            payload = {
+                "name": "3-Tier Story Reel",
+                "zoom_percent": 82.0,
+                "offset_x_percent": 4.0,
+                "offset_y_percent": -5.0,
+                "background_mode": "black",
+                "overlays": [
+                    {
+                        "id": "banner_top",
+                        "kind": "icon",
+                        "x_percent": 50,
+                        "y_percent": 6.5,
+                        "width_percent": 100,
+                        "height_percent": 13,
+                        "z_index": 1,
+                        "image_source": "video_frame",
+                        "frame_time_percent": 10,
+                        "fit_mode": "cover",
+                        "crop_x_percent": 50,
+                        "crop_y_percent": 30,
+                    },
+                    {
+                        "id": "banner_bottom",
+                        "kind": "icon",
+                        "x_percent": 50,
+                        "y_percent": 87.5,
+                        "width_percent": 100,
+                        "height_percent": 25,
+                        "z_index": 2,
+                        "image_source": "story_cover",
+                        "frame_time_percent": 85,
+                        "fit_mode": "cover",
+                        "crop_x_percent": 50,
+                        "crop_y_percent": 40,
+                    },
+                    {
+                        "id": "cta_txt",
+                        "kind": "text",
+                        "x_percent": 50,
+                        "y_percent": 81,
+                        "z_index": 5,
+                        "text": "Click the\nPINNED LINK\nto read the full story",
+                        "font_name": "Arial Black",
+                        "font_size": 56,
+                        "bold": True,
+                        "italic": True,
+                        "uppercase": False,
+                        "shadow_enabled": True,
+                        "line_height": 1.1,
+                        "text_color": "#FFFFFF",
+                        "bg_color": "#000000",
+                        "bg_opacity": 0.0,
+                        "stroke_color": "#000000",
+                        "stroke_width": 14,
+                        "max_width_percent": 94,
+                    },
+                ],
+            }
+            r_create = client.post("/api/v1/studio/presets", json=payload)
+            assert r_create.status_code == 201, r_create.text
+            p = r_create.json()
+            assert p["zoom_percent"] == 82.0
+            assert p["offset_x_percent"] == 4.0
+            assert p["offset_y_percent"] == -5.0
+            assert p["overlays"][0]["width_percent"] == 100.0
+            assert p["overlays"][0]["image_source"] == "video_frame"
+            assert p["overlays"][0]["fit_mode"] == "cover"
+            assert p["overlays"][2]["italic"] is True
+            assert p["overlays"][2]["stroke_width"] == 14
+
+            # 3. Real FFmpeg render with story_cover_path provided (simulating Option 2 Auto Pipeline)
+            out_mp4 = tmp_path / "three_tier_out.mp4"
+            res = render_video_with_preset(
+                ffmpeg_path=cfg_mod.get_settings().ffmpeg_path,
+                ffprobe_path=cfg_mod.get_settings().ffprobe_path,
+                input_video=sample_mp4,
+                output_video=out_mp4,
+                spec=RenderPresetSpec(
+                    zoom_percent=82.0,
+                    offset_x_percent=4.0,
+                    offset_y_percent=-5.0,
+                    background_mode="black",
+                    overlays=[CanvasOverlayItem(**o) for o in payload["overlays"]],
+                    story_cover_path=cover_path,
+                    use_nvenc=False,
+                ),
+            )
+            assert res.output_path.is_file()
+            assert res.output_path.stat().st_size > 2000
+    finally:
+        app.dependency_overrides.clear()

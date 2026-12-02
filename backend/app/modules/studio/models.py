@@ -84,6 +84,7 @@ class StudioPreset(Base):
     )
 
     zoom_percent: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
+    offset_x_percent: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0", nullable=False)
     offset_y_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     # "blur" | "black"
     background_mode: Mapped[str] = mapped_column(String(16), default="blur", nullable=False)

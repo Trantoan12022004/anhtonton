@@ -75,6 +75,9 @@ export interface SubtitleConfig {
   max_words_per_line: number;
 }
 
+export type ImageFitMode = "contain" | "cover" | "stretch";
+export type OverlayImageSource = "icon" | "video_frame" | "story_cover";
+
 export interface CanvasOverlayItem {
   id: string;
   kind: "text" | "icon";
@@ -86,6 +89,10 @@ export interface CanvasOverlayItem {
   font_size: number;
   font_name: string;
   bold: boolean;
+  italic?: boolean;
+  uppercase?: boolean;
+  shadow_enabled?: boolean;
+  line_height?: number;
   text_color: string;
   bg_color?: string | null;
   bg_opacity: number;
@@ -97,6 +104,11 @@ export interface CanvasOverlayItem {
   max_width_percent: number;
   fixed_width?: boolean;
   icon_id?: number | null;
+  image_source?: OverlayImageSource;
+  frame_time_percent?: number;
+  fit_mode?: ImageFitMode;
+  crop_x_percent?: number;
+  crop_y_percent?: number;
   width_percent: number;
   height_percent?: number | null;
 }
@@ -115,6 +127,7 @@ export interface StudioPresetItem {
   outro_id: number | null;
   outro_name: string | null;
   zoom_percent: number;
+  offset_x_percent: number;
   offset_y_percent: number;
   background_mode: BackgroundMode;
   speed: number;
@@ -142,6 +155,7 @@ export interface StudioPresetPayload {
   outro_id?: number | null;
   clear_outro?: boolean;
   zoom_percent: number;
+  offset_x_percent: number;
   offset_y_percent: number;
   background_mode: BackgroundMode;
   speed: number;
