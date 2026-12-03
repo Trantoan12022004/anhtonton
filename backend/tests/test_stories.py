@@ -1117,3 +1117,126 @@ def test_feji_series_idolsgift_div_paragraphs_and_feji_inkitt_recommendations(tm
             assert "Further Recommendations" not in fj_text
     finally:
         app.dependency_overrides.clear()
+
+
+def test_yieldstudio_zaply_sitemap_cluster_and_og_title_guard(tmp_path: Path) -> None:
+    """Covers dailydramauz.zaply.live (Yield Studio CMS):
+    - Individual chapter pages have ZERO inter-chapter <a> links (only CSS #readmorePxContent)
+    - Discovers full chapter cluster (1..N) from /sitemap.xml sorted by chapter number
+    - Works even when entry URL has ?fbclid=... or points to a middle chapter
+    - Rejects adjacent stories in sitemap via chapter uniqueness + og:title verification
+    - Strips injected 'May you like' heading & .ys-mgid-unit ad containers
+    """
+    story_title = "A poor waitress was threatened over a $5,420 bill — until Booth Nine intervened"
+    other_title = "A completely different story about a billionaire's secret twin"
+
+    ch1_dirty = "https://dailydramauz.zaply.live/358011-chapter-1-the-check-they-wouldn-t-pay?fbclid=IwY2x"
+    ch1 = "https://dailydramauz.zaply.live/358011-chapter-1-the-check-they-wouldn-t-pay"
+    ch2 = "https://dailydramauz.zaply.live/358015-chapter-2-the-woman-in-the-photograph"
+    ch3 = "https://dailydramauz.zaply.live/358014-chapter-3-the-price-of-keeping-quiet"
+    ch4_wrong_story = "https://dailydramauz.zaply.live/358018-chapter-4-adjacent-wrong-story"
+    next_story_ch1 = "https://dailydramauz.zaply.live/358043-chapter-1-the-cardboard-train"
+
+    sitemap_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://dailydramauz.zaply.live/357990-chapter-1-earlier-story</loc></url>
+      <url><loc>{ch1}</loc><lastmod>2026-12-02T17:00:02+00:00</lastmod></url>
+      <url><loc>{ch3}</loc><lastmod>2026-11-29T08:03:04+00:00</lastmod></url>
+      <url><loc>{ch2}</loc><lastmod>2026-11-29T08:03:04+00:00</lastmod></url>
+      <url><loc>{ch4_wrong_story}</loc><lastmod>2026-11-29T08:03:04+00:00</lastmod></url>
+      <url><loc>{next_story_ch1}</loc><lastmod>2026-11-29T08:04:55+00:00</lastmod></url>
+    </urlset>
+    """
+
+    def _make_ys_page(og_title: str, h1: str, body_p1: str, body_p2: str) -> str:
+        return f"""
+        <html><head>
+          <meta property="og:site_name" content="dailydramauz News Drama USA" />
+          <meta property="og:title" content="{og_title} - dailydramauz News Drama USA" />
+          <meta property="og:image" content="https://cdn.yieldstudio.com/uploads/cover_og.jpg" />
+        </head><body>
+          <article>
+            <header class="entry-header"><h1 class="entry-title">{h1}</h1></header>
+            <div class="post-content entry-content post-content-readmore-px" id="readmorePxContent">
+              <p>{body_p1}</p>
+              <div class="ys-mgid-unit native_ad">Sponsored Ad Widget</div>
+              <h3>May you like</h3>
+              <p>{body_p2}</p>
+            </div>
+            <div class="readmore-fade-overlay"><button id="readMoreTrigger">Read More</button></div>
+          </article>
+          <footer>Published with <a href="https://yieldstudio.com">Yield Studio</a></footer>
+        </body></html>
+        """
+
+    pages = {
+        ch1_dirty: _make_ys_page(
+            story_title,
+            "Chapter 1 - THE CHECK THEY WOULDN'T PAY",
+            "Natalie placed the five thousand dollar check calmly on the linen tablecloth.",
+            "Gabriel Rossi stood up from Booth Nine and asked the manager to preserve the footage.",
+        ),
+        ch1: _make_ys_page(
+            story_title,
+            "Chapter 1 - THE CHECK THEY WOULDN'T PAY",
+            "Natalie placed the five thousand dollar check calmly on the linen tablecloth.",
+            "Gabriel Rossi stood up from Booth Nine and asked the manager to preserve the footage.",
+        ),
+        ch2: _make_ys_page(
+            story_title,
+            "Chapter 2 - THE WOMAN IN THE PHOTOGRAPH",
+            "The photograph of Rebecca Bennett slipped from Natalie's coat pocket onto the marble floor.",
+            "Gabriel studied the faded summer picture and recognized the woman immediately.",
+        ),
+        ch3: _make_ys_page(
+            story_title,
+            "Chapter 3 - THE PRICE OF KEEPING QUIET",
+            "By morning the restaurant's corporate office had already received three witness statements.",
+            "Higgins discovered his suspension notice had been overturned before noon.",
+        ),
+        ch4_wrong_story: _make_ys_page(
+            other_title,
+            "Chapter 4 - WRONG STORY",
+            "This unrelated story chapter must be rejected by the og:title guard.",
+            "It must never appear in Natalie's scraped story.",
+        ),
+        "https://dailydramauz.zaply.live/sitemap.xml": sitemap_xml,
+    }
+
+    fetcher = FakeFetcher(pages)
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": ch1_dirty, "delay_seconds": 0.0},
+            )
+            assert res.status_code == 202, res.text
+            data = res.json()
+            assert data["parser_used"] == "yieldstudio"
+            assert data["title"] == story_title
+            assert data["cover_image_url"] == "https://cdn.yieldstudio.com/uploads/cover_og.jpg"
+            assert data["total_chapters"] == 3
+            assert [c["source_url"] for c in data["chapters"]] == [ch1, ch2, ch3]
+            assert data["chapters"][0]["title"] == "Chapter 1 - THE CHECK THEY WOULDN'T PAY"
+            assert data["chapters"][1]["title"] == "Chapter 2 - THE WOMAN IN THE PHOTOGRAPH"
+            assert data["chapters"][2]["title"] == "Chapter 3 - THE PRICE OF KEEPING QUIET"
+            all_txt = " ".join(e["text"] or "" for c in data["chapters"] for e in c["elements"])
+            assert "May you like" not in all_txt
+            assert "Sponsored Ad Widget" not in all_txt
+            assert "WRONG STORY" not in all_txt
+            assert "Rebecca Bennett" in all_txt
+    finally:
+        app.dependency_overrides.clear()

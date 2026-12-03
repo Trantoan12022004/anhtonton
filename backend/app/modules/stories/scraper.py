@@ -13,11 +13,14 @@ from app.modules.stories.parsers import (
     ContentElement,
     ParsedChapter,
     clean_entry_url,
+    extract_page_story_title_signature,
+    extract_yieldstudio_sitemap_chapters,
     format_chapter_display_title,
     parse_chapter_page,
     parse_story_entry,
     slugify,
     split_single_page_parts,
+    titles_belong_to_same_story,
 )
 
 CHROME_UA = (
@@ -241,22 +244,30 @@ async def scrape_full_story(
     if meta.canonical_url:
         html_cache[meta.canonical_url] = first_html
 
-    # If the site stores the full chapter TOC on a separate public book page (e.g. BRPro /book/<id>), fetch it once
+    # If the site stores the full chapter TOC on a separate public index (e.g. BRPro /book/<id> or Yield Studio /sitemap.xml), fetch it once
     if meta.toc_url and len(meta.chapter_urls) <= 1 and not meta.cached_chapters:
         _report(f"Đang tải mục lục truyện từ {meta.toc_url}...")
         try:
             toc_html = await fetcher.fetch_html(meta.toc_url, delay_seconds=delay_seconds)
-            toc_meta = parse_story_entry(meta.toc_url, toc_html, recipe=recipe)
-            if toc_meta.chapter_urls:
-                meta.chapter_urls = toc_meta.chapter_urls
-                meta.first_chapter_url = toc_meta.first_chapter_url
-                meta.total_chapters = toc_meta.total_chapters or len(toc_meta.chapter_urls)
-                meta.is_single_page = False
-            if toc_meta.title and toc_meta.title != "Untitled Story":
-                meta.title = toc_meta.title
-                meta.slug = slugify(toc_meta.title)
-            if not meta.cover_image_url and toc_meta.cover_image_url:
-                meta.cover_image_url = toc_meta.cover_image_url
+            if meta.parser_name == "yieldstudio" and meta.toc_url.lower().endswith("/sitemap.xml"):
+                ys_chapters = extract_yieldstudio_sitemap_chapters(toc_html, cleaned_url)
+                if ys_chapters:
+                    meta.chapter_urls = [u for _, u in ys_chapters]
+                    meta.first_chapter_url = meta.chapter_urls[0]
+                    meta.total_chapters = len(meta.chapter_urls)
+                    meta.is_single_page = False
+            else:
+                toc_meta = parse_story_entry(meta.toc_url, toc_html, recipe=recipe)
+                if toc_meta.chapter_urls:
+                    meta.chapter_urls = toc_meta.chapter_urls
+                    meta.first_chapter_url = toc_meta.first_chapter_url
+                    meta.total_chapters = toc_meta.total_chapters or len(toc_meta.chapter_urls)
+                    meta.is_single_page = False
+                if toc_meta.title and toc_meta.title != "Untitled Story":
+                    meta.title = toc_meta.title
+                    meta.slug = slugify(toc_meta.title)
+                if not meta.cover_image_url and toc_meta.cover_image_url:
+                    meta.cover_image_url = toc_meta.cover_image_url
         except StoryFetchError:
             pass
 
@@ -343,6 +354,14 @@ async def scrape_full_story(
                 next_url = queue_urls[idx_in_queue] if idx_in_queue < len(queue_urls) else None
                 continue
 
+            # On Yield Studio (sitemap-clustered sites), verify og:title belongs to the exact same story
+            if meta.parser_name == "yieldstudio" and next_url != cleaned_url and next_url != url:
+                ch_story_sig = extract_page_story_title_signature(ch_html)
+                if ch_story_sig and not titles_belong_to_same_story(meta.title, ch_story_sig):
+                    idx_in_queue += 1
+                    next_url = queue_urls[idx_in_queue] if idx_in_queue < len(queue_urls) else None
+                    continue
+
             parsed_ch = parse_chapter_page(next_url, ch_html, chapter_num, recipe=recipe)
 
             # AI chapter fallback if chapter body looks empty (never bypass explicit VIP/paywall locks)
@@ -403,7 +422,7 @@ async def scrape_full_story(
                 and not parsed_ch.next_disabled
                 and parsed_ch.next_url not in visited_urls
                 and not (
-                    meta.parser_name in ("wp_chsp", "feji_inkitt", "feji_series", "brpro")
+                    meta.parser_name in ("wp_chsp", "feji_inkitt", "feji_series", "brpro", "yieldstudio")
                     and len(queue_urls) >= 2
                 )
                 and not (
