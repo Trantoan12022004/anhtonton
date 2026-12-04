@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { Check, Copy, ExternalLink, Link2, Save, Sparkles, X } from "lucide-react";
+import { Check, Copy, ExternalLink, FolderOpen, Link2, Save, Sparkles, X } from "lucide-react";
 import { openUrlInAppBrowser, updateContentItem } from "../api";
 import type { ContentItem, ContentStatus, ContentUpdatePayload } from "../types";
 
@@ -96,6 +96,49 @@ export function ContentEditModal({ item, onClose, onSaved }: ContentEditModalPro
               className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
             />
           </div>
+
+          {item.video_path && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-300">Đường dẫn file video</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(item.video_path, "video_path")}
+                    className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  >
+                    {copiedField === "video_path" ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        Đã copy
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        Copy đường dẫn
+                      </>
+                    )}
+                  </button>
+                  {window.desktopApi && item.video_exists && (
+                    <button
+                      type="button"
+                      onClick={() => void window.desktopApi?.revealInExplorer(item.video_path)}
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      Mở thư mục
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div
+                className="mt-1.5 break-all rounded-lg bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300"
+                title={item.video_path}
+              >
+                {item.video_path}
+              </div>
+            </div>
+          )}
 
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
