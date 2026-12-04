@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
+  Check,
+  Copy,
   ExternalLink,
   Film,
   FolderPlus,
@@ -65,6 +67,15 @@ export function ContentSourcesView({
   const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<ContentSourceStatus | "all">("all");
   const [search, setSearch] = useState("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const handleCopyVideoPath = async (videoPath: string, key: string, label: string) => {
+    if (!videoPath) return;
+    await navigator.clipboard.writeText(videoPath);
+    setCopiedKey(key);
+    onNotify("ok", `Đã copy ${label} vào clipboard.`);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
 
   // Attach Videos modal (supports both Electron multi-file picker & manual path lines)
   const [attachingSource, setAttachingSource] = useState<ContentSource | null>(null);
@@ -314,6 +325,27 @@ export function ContentSourcesView({
                       </>
                     )}
                   </button>
+                  {src.sample_video_path && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyVideoPath(
+                          src.sample_video_path!,
+                          `sample-${src.id}`,
+                          "đường dẫn video mẫu",
+                        )
+                      }
+                      title={`Sao chép đường dẫn video mẫu: ${src.sample_video_path}`}
+                      className="mt-1.5 inline-flex w-full items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                    >
+                      {copiedKey === `sample-${src.id}` ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedKey === `sample-${src.id}` ? "Đã copy" : "Copy đường dẫn"}
+                    </button>
+                  )}
                 </div>
 
                 {/* Source Info & Attached Child Videos */}
@@ -428,29 +460,53 @@ export function ContentSourcesView({
                         {src.items.map((item) => {
                           const vf = contentItemToVideoFile(item);
                           return (
-                            <button
+                            <div
                               key={item.id}
-                              type="button"
-                              onClick={() => {
-                                if (vf) onPreviewVideo([vf], 0);
-                              }}
-                              className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-200 hover:border-indigo-500/50"
+                              className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 text-[11px] text-zinc-200 transition hover:border-indigo-500/50"
                             >
-                              <Play className="h-3 w-3 text-indigo-400" />
-                              <span className="max-w-[180px] truncate font-medium">
-                                {item.preset_name ? `[${item.preset_name}] ` : ""}
-                                {item.video_filename || item.title}
-                              </span>
-                              {item.owner_page_name ? (
-                                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">
-                                  Page: {item.owner_page_name} ({item.posted_count}x)
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (vf) onPreviewVideo([vf], 0);
+                                }}
+                                className="inline-flex items-center gap-2 px-2.5 py-1.5 text-left"
+                              >
+                                <Play className="h-3 w-3 text-indigo-400" />
+                                <span className="max-w-[180px] truncate font-medium">
+                                  {item.preset_name ? `[${item.preset_name}] ` : ""}
+                                  {item.video_filename || item.title}
                                 </span>
-                              ) : (
-                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                                  Chưa gán Page
-                                </span>
+                                {item.owner_page_name ? (
+                                  <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                    Page: {item.owner_page_name} ({item.posted_count}x)
+                                  </span>
+                                ) : (
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                    Chưa gán Page
+                                  </span>
+                                )}
+                              </button>
+                              {item.video_path && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyVideoPath(
+                                      item.video_path,
+                                      `child-${item.id}`,
+                                      "đường dẫn video",
+                                    )
+                                  }
+                                  title={`Sao chép đường dẫn video: ${item.video_path}`}
+                                  className="border-l border-zinc-800 px-2 py-1.5 text-zinc-400 hover:bg-zinc-800/80 hover:text-white"
+                                >
+                                  {copiedKey === `child-${item.id}` ? (
+                                    <Check className="h-3 w-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                </button>
                               )}
-                            </button>
+                            </div>
                           );
                         })}
                       </div>

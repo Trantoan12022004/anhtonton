@@ -509,6 +509,30 @@ export function ContentWarehouseModule() {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
+              onClick={() => {
+                const paths = items
+                  .filter((it) => selectedIds.includes(it.id) && it.video_path)
+                  .map((it) => it.video_path);
+                if (paths.length > 0) {
+                  void handleCopy(
+                    paths.join("\n"),
+                    "bulk-vpaths",
+                    `${paths.length} đường dẫn video`,
+                  );
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-indigo-200 hover:bg-indigo-500/25"
+              title="Sao chép danh sách đường dẫn video đã chọn (mỗi dòng 1 đường dẫn)"
+            >
+              {copiedKey === "bulk-vpaths" ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              Copy đường dẫn ({selectedIds.length})
+            </button>
+            <button
+              type="button"
               disabled={bulkStatusMutation.isPending}
               onClick={() =>
                 bulkStatusMutation.mutate({ ids: selectedIds, status: "ready" })
@@ -835,6 +859,27 @@ export function ContentWarehouseModule() {
                     </span>
 
                     <div className="flex items-center gap-1.5">
+                      {item.video_path && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              item.video_path,
+                              `vpath-${item.id}`,
+                              "đường dẫn video",
+                            )
+                          }
+                          title={`Sao chép đường dẫn video: ${item.video_path}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                        >
+                          {copiedKey === `vpath-${item.id}` ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {copiedKey === `vpath-${item.id}` ? "Đã copy" : "Copy đường dẫn"}
+                        </button>
+                      )}
                       {window.desktopApi && item.video_exists && (
                         <button
                           type="button"
@@ -889,7 +934,7 @@ export function ContentWarehouseModule() {
                 <th className="w-[30%] px-3 py-3">Caption</th>
                 <th className="w-[22%] px-3 py-3">Link Chương 1</th>
                 <th className="w-28 px-3 py-3">Trạng thái</th>
-                <th className="w-28 px-3 py-3 text-right">Thao tác</th>
+                <th className="w-36 px-3 py-3 text-right">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/80">
@@ -1036,6 +1081,36 @@ export function ContentWarehouseModule() {
                     </td>
                     <td className="px-3 py-2.5 text-right align-top">
                       <div className="inline-flex items-center gap-1">
+                        {item.video_path && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopy(
+                                item.video_path,
+                                `tvpath-${item.id}`,
+                                "đường dẫn video",
+                              )
+                            }
+                            title={`Sao chép đường dẫn video: ${item.video_path}`}
+                            className="rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                          >
+                            {copiedKey === `tvpath-${item.id}` ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
+                        {window.desktopApi && item.video_exists && (
+                          <button
+                            type="button"
+                            onClick={() => void window.desktopApi?.revealInExplorer(item.video_path)}
+                            title="Mở vị trí file video trong Explorer"
+                            className="rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setEditingItem(item)}
