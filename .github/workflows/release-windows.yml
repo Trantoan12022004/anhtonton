@@ -103,7 +103,7 @@ jobs:
           $bump = "${{ github.event.inputs.bump_type }}"
           if (-not $bump) { $bump = "patch" }
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          & powershell -ExecutionPolicy Bypass -File scripts/compute-next-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
+          & ./scripts/compute-next-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
           Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
 
       - name: Run Frontend Typecheck & Production Build
@@ -182,4 +182,4 @@ jobs:
         run: |
           $tag = "${{ steps.version.outputs.next_tag }}"
           $notesFile = "${{ steps.version.outputs.notes_file }}"
-          gh release edit $tag --title "Anhtonton Studio $tag" --notes-file $notesFile
+          gh release edit $tag --draft=false --title "Anhtonton Studio $tag" --notes-file $notesFile
