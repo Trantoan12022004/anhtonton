@@ -9,7 +9,12 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
-  - "!node_modules/**/*"
+
+publish:
+  - provider: github
+    owner: Trantoan12022004
+    repo: anhtonton
+    releaseType: release
 
 extraResources:
   - from: ../backend/dist/anhtonton-backend
@@ -28,6 +33,7 @@ win:
       arch:
         - x64
   artifactName: Anhtonton-Studio-Setup-${version}.exe
+  verifyUpdateCodeSignature: false
 
 nsis:
   oneClick: false

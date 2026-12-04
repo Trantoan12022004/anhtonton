@@ -1,0 +1,121 @@
+param(
+    [ValidateSet("patch", "minor")]
+    [string]$BumpType = "patch",
+    [switch]$Apply,
+    [switch]$DryRun,
+    [string]$NotesOutPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+Set-Location $RepoRoot
+
+$FrontendPkgPath = Join-Path $RepoRoot "frontend\package.json"
+$RootPkgPath = Join-Path $RepoRoot "package.json"
+$BackendConfigPath = Join-Path $RepoRoot "backend\app\core\config.py"
+
+$FrontendPkg = Get-Content -Raw -Encoding UTF8 $FrontendPkgPath | ConvertFrom-Json
+$BaseVersion = [string]$FrontendPkg.version
+if ($BaseVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+    throw "Phien ban goc trong frontend/package.json khong hop le: $BaseVersion"
+}
+
+$Major = [int]$Matches[1]
+$Minor = [int]$Matches[2]
+$BasePatch = [int]$Matches[3]
+
+# Scan all existing semver tags vMAJOR.MINOR.PATCH
+$AllTags = @(& git tag -l "v*.*.*" 2>$null)
+$LastTag = ""
+$MaxMajor = $Major
+$MaxMinor = $Minor
+$MaxPatch = $BasePatch
+
+$SemverTags = @()
+foreach ($t in $AllTags) {
+    $trimmed = "$t".Trim()
+    if ($trimmed -match '^v(\d+)\.(\d+)\.(\d+)$') {
+        $SemverTags += [PSCustomObject]@{
+            Tag = $trimmed
+            Major = [int]$Matches[1]
+            Minor = [int]$Matches[2]
+            Patch = [int]$Matches[3]
+        }
+    }
+}
+
+if ($SemverTags.Count -gt 0) {
+    $Latest = $SemverTags | Sort-Object Major, Minor, Patch -Descending | Select-Object -First 1
+    $LastTag = $Latest.Tag
+    if (
+        ($Latest.Major -gt $Major) -or
+        ($Latest.Major -eq $Major -and $Latest.Minor -gt $Minor) -or
+        ($Latest.Major -eq $Major -and $Latest.Minor -eq $Minor -and $Latest.Patch -ge $BasePatch)
+    ) {
+        $MaxMajor = $Latest.Major
+        $MaxMinor = $Latest.Minor
+        $MaxPatch = $Latest.Patch
+    }
+}
+
+if ($BumpType -eq "minor") {
+    $NextMajor = $MaxMajor
+    $NextMinor = $MaxMinor + 1
+    $NextPatch = 0
+} else {
+    $NextMajor = $MaxMajor
+    $NextMinor = $MaxMinor
+    $NextPatch = $MaxPatch + 1
+}
+
+$NextVersion = "$NextMajor.$NextMinor.$NextPatch"
+$NextTag = "v$NextVersion"
+
+# Build release notes from commits since last tag
+if ($LastTag) {
+    $CommitLines = @(& git log "$LastTag..HEAD" --pretty=format:"- %s (%h)" --no-merges 2>$null)
+} else {
+    $CommitLines = @(& git log -n 15 --pretty=format:"- %s (%h)" --no-merges 2>$null)
+}
+if (-not $CommitLines -or $CommitLines.Count -eq 0) {
+    $CommitLines = @("- Cap nhat bao tri va cai thien hieu nang.")
+}
+
+$ReleaseNotes = @(
+    "## Anhtonton Studio $NextTag"
+    ""
+    "### Thay doi trong phien ban nay"
+) + $CommitLines
+
+if ($NotesOutPath) {
+    $NotesDir = Split-Path -Parent $NotesOutPath
+    if ($NotesDir -and -not (Test-Path $NotesDir)) {
+        New-Item -ItemType Directory -Path $NotesDir -Force | Out-Null
+    }
+    Set-Content -Path $NotesOutPath -Value ($ReleaseNotes -join "`n") -Encoding UTF8
+}
+
+if ($Apply -and -not $DryRun) {
+    # Update frontend/package.json
+    $feRaw = Get-Content -Raw -Encoding UTF8 $FrontendPkgPath
+    $feUpdated = [regex]::Replace($feRaw, '("version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
+    Set-Content -Path $FrontendPkgPath -Value $feUpdated -Encoding UTF8 -NoNewline
+
+    # Update root package.json
+    $rootRaw = Get-Content -Raw -Encoding UTF8 $RootPkgPath
+    $rootUpdated = [regex]::Replace($rootRaw, '("version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
+    Set-Content -Path $RootPkgPath -Value $rootUpdated -Encoding UTF8 -NoNewline
+
+    # Update backend/app/core/config.py app_version
+    $cfgRaw = Get-Content -Raw -Encoding UTF8 $BackendConfigPath
+    $cfgUpdated = [regex]::Replace($cfgRaw, '(app_version:\s*str\s*=\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
+    Set-Content -Path $BackendConfigPath -Value $cfgUpdated -Encoding UTF8 -NoNewline
+}
+
+if ($env:GITHUB_OUTPUT) {
+    Add-Content -Path $env:GITHUB_OUTPUT -Value "next_version=$NextVersion"
+    Add-Content -Path $env:GITHUB_OUTPUT -Value "next_tag=$NextTag"
+    Add-Content -Path $env:GITHUB_OUTPUT -Value "last_tag=$LastTag"
+}
+
+Write-Host "Computed release version: $NextVersion (tag: $NextTag, previous tag: $(if ($LastTag) { $LastTag } else { 'none' }))"

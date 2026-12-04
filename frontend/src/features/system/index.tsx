@@ -9,13 +9,17 @@ import {
   Film,
   FolderOpen,
   RefreshCw,
+  RotateCw,
+  Sparkles,
   XCircle,
 } from "lucide-react";
 import { fetchHealth } from "./api";
 import { getBackendBaseUrl } from "../../shared/api/client";
+import { useAppUpdater } from "../updater/useAppUpdater";
 
 export function SystemOverview() {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  const updater = useAppUpdater();
 
   const healthQuery = useQuery({
     queryKey: ["system-health"],
@@ -132,26 +136,91 @@ export function SystemOverview() {
       </div>
 
       {window.desktopApi && (
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-medium text-zinc-200">
-                Kiểm tra tích hợp Windows Desktop (Electron IPC)
-              </h2>
-              <p className="mt-0.5 text-xs text-zinc-400">
-                {selectedFolder
-                  ? `Thư mục đã chọn: ${selectedFolder}`
-                  : "Thử mở hộp thoại chọn thư mục lưu trữ local của Windows."}
-              </p>
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-1.5 text-sm font-medium text-zinc-200">
+                  <Sparkles className="h-4 w-4 text-indigo-400" />
+                  Cập nhật tự động (v{updater.status.currentVersion})
+                </h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  {updater.status.phase === "dev-disabled"
+                    ? "Đang chạy ở chế độ Dev — tính năng tự cập nhật hoạt động trên bản cài .exe."
+                    : updater.status.phase === "available"
+                      ? `Đã có phiên bản mới v${updater.status.availableVersion}!`
+                      : updater.status.phase === "downloading"
+                        ? `Đang tải v${updater.status.availableVersion} (${updater.status.percent.toFixed(0)}%)...`
+                        : updater.status.phase === "downloaded"
+                          ? `Đã tải xong v${updater.status.availableVersion} — sẵn sàng khởi động lại để cài.`
+                          : updater.status.phase === "not-available"
+                            ? "Bạn đang sử dụng phiên bản mới nhất."
+                            : updater.status.error
+                              ? `Lỗi: ${updater.status.error}`
+                              : "Tự động kiểm tra bản phát hành mới từ GitHub Releases."}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {updater.status.phase === "downloaded" ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.quitAndInstall()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    Tắt app &amp; Cài bản mới
+                  </button>
+                ) : updater.status.phase === "available" ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.downloadUpdate(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Tải &amp; Cập nhật v{updater.status.availableVersion}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      updater.status.phase === "checking" ||
+                      updater.status.phase === "downloading" ||
+                      updater.status.phase === "dev-disabled"
+                    }
+                    onClick={() => void updater.checkForUpdates()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${updater.status.phase === "checking" ? "animate-spin" : ""}`}
+                    />
+                    Kiểm tra cập nhật
+                  </button>
+                )}
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void handlePickFolder()}
-              className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
-            >
-              <FolderOpen className="h-4 w-4" />
-              Chọn thư mục Windows
-            </button>
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-medium text-zinc-200">
+                  Kiểm tra tích hợp Windows Desktop (Electron IPC)
+                </h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  {selectedFolder
+                    ? `Thư mục đã chọn: ${selectedFolder}`
+                    : "Thử mở hộp thoại chọn thư mục lưu trữ local của Windows."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handlePickFolder()}
+                className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
+              >
+                <FolderOpen className="h-4 w-4" />
+                Chọn thư mục Windows
+              </button>
+            </div>
           </div>
         </div>
       )}

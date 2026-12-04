@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, WebContentsView } from "electron";
+import { initAutoUpdater, stopAutoUpdaterTimers } from "./updater";
 
 const DEFAULT_BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
@@ -633,21 +634,35 @@ async function startPackagedBackend(): Promise<boolean> {
   return false;
 }
 
-function killBackendProcessTree(): void {
+function killBackendProcessTreeSync(): void {
   const proc = backendProcess;
   backendProcess = null;
   if (!proc || !proc.pid) return;
   try {
     if (process.platform === "win32") {
-      spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], {
+      execFileSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
+        timeout: 4000,
       });
     } else {
       proc.kill("SIGTERM");
     }
   } catch {
-    // ignore
+    // Process may already have exited
+  }
+}
+
+async function prepareForCleanShutdown(reason: "exit" | "update"): Promise<void> {
+  stopAutoUpdaterTimers();
+  await httpPostBestEffort(
+    `${activeBackendUrl}/api/v1/sync/save?reason=${reason}&if_auto=true`,
+    3000,
+  );
+  killBackendProcessTreeSync();
+  if (reason === "update") {
+    // Brief pause so Windows releases file locks inside resources/backend before NSIS overwrites files
+    await new Promise((r) => setTimeout(r, 500));
   }
 }
 
@@ -664,6 +679,13 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     registerIpcHandlers();
+    initAutoUpdater({
+      getMainWindow: () => mainWindow,
+      prepareBeforeUpdateInstall: () => prepareForCleanShutdown("update"),
+      markInstallingUpdate: () => {
+        isShuttingDown = true;
+      },
+    });
 
     if (app.isPackaged) {
       splashWindow = createSplashWindow();
@@ -673,7 +695,7 @@ if (!gotSingleInstanceLock) {
       }
       splashWindow = null;
       if (!ok) {
-        killBackendProcessTree();
+        killBackendProcessTreeSync();
         app.quit();
         return;
       }
@@ -693,9 +715,7 @@ if (!gotSingleInstanceLock) {
     isShuttingDown = true;
     event.preventDefault();
     void (async () => {
-      // Auto-save workspace_db.json into Google Drive sync folder if enabled (fast <0.5s)
-      await httpPostBestEffort(`${activeBackendUrl}/api/v1/sync/save?reason=exit&if_auto=true`, 3000);
-      killBackendProcessTree();
+      await prepareForCleanShutdown("exit");
       app.quit();
     })();
   });

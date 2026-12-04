@@ -15,6 +15,9 @@ import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
 import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
 import { SyncSidebarCard } from "../features/sync/components/SyncSidebarCard";
+import { useAppUpdater } from "../features/updater/useAppUpdater";
+import { UpdateNotificationBanner } from "../features/updater/components/UpdateNotificationBanner";
+import { UpdateSidebarFooter } from "../features/updater/components/UpdateSidebarFooter";
 
 type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
 
@@ -72,6 +75,7 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export function App() {
+  const updater = useAppUpdater();
   const [activeNav, setActiveNav] = useState<NavItemId>("system");
   const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
   const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
@@ -134,9 +138,12 @@ export function App() {
 
         <div className="space-y-2.5">
           <SyncSidebarCard />
-          <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-500">
-            Electron + FastAPI · Local-first SQLite
-          </div>
+          <UpdateSidebarFooter
+            status={updater.status}
+            onCheck={updater.checkForUpdates}
+            onDownload={updater.downloadUpdate}
+            onQuitAndInstall={updater.quitAndInstall}
+          />
         </div>
       </aside>
 
@@ -168,6 +175,13 @@ export function App() {
           <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
         )}
       </main>
+
+      <UpdateNotificationBanner
+        status={updater.status}
+        onDownload={updater.downloadUpdate}
+        onQuitAndInstall={updater.quitAndInstall}
+        onRetryCheck={updater.checkForUpdates}
+      />
 
       {globalRepostModal && (
         <TopViewRepostModal
