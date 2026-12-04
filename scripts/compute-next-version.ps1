@@ -87,29 +87,31 @@ $ReleaseNotes = @(
     "### Thay doi trong phien ban nay"
 ) + $CommitLines
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
 if ($NotesOutPath) {
     $NotesDir = Split-Path -Parent $NotesOutPath
     if ($NotesDir -and -not (Test-Path $NotesDir)) {
         New-Item -ItemType Directory -Path $NotesDir -Force | Out-Null
     }
-    Set-Content -Path $NotesOutPath -Value ($ReleaseNotes -join "`n") -Encoding UTF8
+    [System.IO.File]::WriteAllText($NotesOutPath, ($ReleaseNotes -join "`n"), $Utf8NoBom)
 }
 
 if ($Apply -and -not $DryRun) {
-    # Update frontend/package.json
-    $feRaw = Get-Content -Raw -Encoding UTF8 $FrontendPkgPath
+    # Update frontend/package.json (UTF-8 without BOM so Vite/PostCSS JSON.parse succeeds)
+    $feRaw = ([System.IO.File]::ReadAllText($FrontendPkgPath, $Utf8NoBom)).TrimStart([char]0xFEFF)
     $feUpdated = [regex]::Replace($feRaw, '("version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
-    Set-Content -Path $FrontendPkgPath -Value $feUpdated -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($FrontendPkgPath, $feUpdated, $Utf8NoBom)
 
     # Update root package.json
-    $rootRaw = Get-Content -Raw -Encoding UTF8 $RootPkgPath
+    $rootRaw = ([System.IO.File]::ReadAllText($RootPkgPath, $Utf8NoBom)).TrimStart([char]0xFEFF)
     $rootUpdated = [regex]::Replace($rootRaw, '("version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
-    Set-Content -Path $RootPkgPath -Value $rootUpdated -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($RootPkgPath, $rootUpdated, $Utf8NoBom)
 
     # Update backend/app/core/config.py app_version
-    $cfgRaw = Get-Content -Raw -Encoding UTF8 $BackendConfigPath
+    $cfgRaw = ([System.IO.File]::ReadAllText($BackendConfigPath, $Utf8NoBom)).TrimStart([char]0xFEFF)
     $cfgUpdated = [regex]::Replace($cfgRaw, '(app_version:\s*str\s*=\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
-    Set-Content -Path $BackendConfigPath -Value $cfgUpdated -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($BackendConfigPath, $cfgUpdated, $Utf8NoBom)
 }
 
 if ($env:GITHUB_OUTPUT) {
