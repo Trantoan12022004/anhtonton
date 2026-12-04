@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import get_settings
@@ -26,7 +26,9 @@ from app.modules.stories.models import (
     ScrapedStory,
     StoryChapter,
     StoryCmsConfig,
+    StorySiteIssue,
     StorySiteProfile,
+    utcnow,
 )
 from app.modules.stories.schemas import (
     AgyStatusOut,
@@ -45,6 +47,11 @@ from app.modules.stories.schemas import (
     StoryScrapeAndPublishOut,
     StoryScrapeAndPublishRequest,
     StoryScrapeRequest,
+    StorySiteIssueCreate,
+    StorySiteIssueListOut,
+    StorySiteIssueOut,
+    StorySiteIssueStatsOut,
+    StorySiteIssueUpdate,
     StorySummaryOut,
     StoryUnpublishOut,
 )
@@ -235,6 +242,270 @@ def delete_site_profile(db: Session, profile_id: int) -> None:
     db.commit()
 
 
+# --- Site Issues (Failed Scrapes & Missing Chapters Tracker) ---
+
+
+def _normalize_issue_url(url: str) -> tuple[str, str]:
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Link trang nguồn phải là URL HTTP/HTTPS hợp lệ.",
+        )
+    return cleaned, parsed.netloc.lower()
+
+
+def _serialize_site_issue(issue: StorySiteIssue) -> StorySiteIssueOut:
+    return StorySiteIssueOut(
+        id=issue.id,
+        domain=issue.domain,
+        sample_url=issue.sample_url,
+        issue_type=issue.issue_type,
+        source_mode=issue.source_mode,
+        story_id=issue.story_id,
+        auto_item_id=issue.auto_item_id,
+        story_title=issue.story_title,
+        parser_used=issue.parser_used,
+        scraped_chapters=issue.scraped_chapters,
+        expected_chapters=issue.expected_chapters,
+        error_message=issue.error_message,
+        user_note=issue.user_note,
+        occurrence_count=issue.occurrence_count,
+        is_fixed=issue.is_fixed,
+        fixed_at=issue.fixed_at,
+        fix_note=issue.fix_note,
+        first_seen_at=issue.first_seen_at,
+        last_seen_at=issue.last_seen_at,
+        created_at=issue.created_at,
+        updated_at=issue.updated_at,
+    )
+
+
+def record_site_issue(
+    db: Session,
+    *,
+    url: str,
+    issue_type: str,
+    source_mode: str = "manual",
+    story_id: int | None = None,
+    auto_item_id: int | None = None,
+    story_title: str | None = None,
+    parser_used: str | None = None,
+    scraped_chapters: int | None = None,
+    expected_chapters: int | None = None,
+    error_message: str | None = None,
+    user_note: str | None = None,
+) -> StorySiteIssue:
+    cleaned_url, domain = _normalize_issue_url(url)
+    now = utcnow()
+    clean_title = (story_title or "").strip()[:500] or None
+    if clean_title in ("Đang phân tích truyện...", "Đang phân tích..."):
+        clean_title = None
+    clean_parser = (parser_used or "").strip()[:64] or None
+    clean_error = (error_message or "").strip() or None
+    clean_note = (user_note or "").strip() or None
+
+    # Deduplicate against an existing UNFIXED issue for the same (domain, issue_type).
+    # If previous issue was already marked fixed, create a new unfixed entry so regressions are tracked.
+    existing = (
+        db.execute(
+            select(StorySiteIssue)
+            .where(
+                StorySiteIssue.domain == domain,
+                StorySiteIssue.issue_type == issue_type,
+                StorySiteIssue.is_fixed.is_(False),
+            )
+            .order_by(desc(StorySiteIssue.id))
+        )
+        .scalars()
+        .first()
+    )
+
+    if existing is not None:
+        existing.occurrence_count += 1
+        existing.sample_url = cleaned_url
+        existing.source_mode = source_mode
+        existing.last_seen_at = now
+        if story_id is not None:
+            existing.story_id = story_id
+        if auto_item_id is not None:
+            existing.auto_item_id = auto_item_id
+        if clean_title is not None:
+            existing.story_title = clean_title
+        if clean_parser is not None:
+            existing.parser_used = clean_parser
+        if scraped_chapters is not None:
+            existing.scraped_chapters = scraped_chapters
+        if expected_chapters is not None:
+            existing.expected_chapters = expected_chapters
+        if clean_error is not None:
+            existing.error_message = clean_error
+        if clean_note is not None:
+            existing.user_note = clean_note
+        db.commit()
+        db.refresh(existing)
+        return existing
+
+    row = StorySiteIssue(
+        domain=domain,
+        sample_url=cleaned_url,
+        issue_type=issue_type,
+        source_mode=source_mode,
+        story_id=story_id,
+        auto_item_id=auto_item_id,
+        story_title=clean_title,
+        parser_used=clean_parser,
+        scraped_chapters=scraped_chapters,
+        expected_chapters=expected_chapters,
+        error_message=clean_error,
+        user_note=clean_note,
+        occurrence_count=1,
+        is_fixed=False,
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def create_site_issue(db: Session, payload: StorySiteIssueCreate) -> StorySiteIssueOut:
+    url = payload.url
+    story_title = payload.story_title
+    parser_used = payload.parser_used
+    scraped_chapters = payload.scraped_chapters
+    error_message = payload.error_message
+
+    if payload.story_id is not None:
+        story = db.execute(
+            select(ScrapedStory).where(ScrapedStory.id == payload.story_id)
+        ).scalar_one_or_none()
+        if story is not None:
+            url = url or story.source_url
+            story_title = story_title or story.title
+            parser_used = parser_used or story.parser_used
+            if scraped_chapters is None:
+                scraped_chapters = story.total_chapters
+            error_message = error_message or story.error_message
+
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cần cung cấp URL trang nguồn hoặc story_id hợp lệ.",
+        )
+
+    row = record_site_issue(
+        db,
+        url=url,
+        issue_type=payload.issue_type,
+        source_mode=payload.source_mode,
+        story_id=payload.story_id,
+        auto_item_id=payload.auto_item_id,
+        story_title=story_title,
+        parser_used=parser_used,
+        scraped_chapters=scraped_chapters,
+        expected_chapters=payload.expected_chapters,
+        error_message=error_message,
+        user_note=payload.user_note,
+    )
+    return _serialize_site_issue(row)
+
+
+def list_site_issues(
+    db: Session,
+    *,
+    status_filter: str = "all",
+    issue_type: str | None = None,
+    source_mode: str | None = None,
+    q: str | None = None,
+) -> StorySiteIssueListOut:
+    all_rows = db.execute(select(StorySiteIssue)).scalars().all()
+    unfixed_rows = [r for r in all_rows if not r.is_fixed]
+    stats = StorySiteIssueStatsOut(
+        total=len(all_rows),
+        unfixed=len(unfixed_rows),
+        fixed=len(all_rows) - len(unfixed_rows),
+        scrape_error_unfixed=sum(1 for r in unfixed_rows if r.issue_type == "scrape_error"),
+        missing_chapters_unfixed=sum(1 for r in unfixed_rows if r.issue_type == "missing_chapters"),
+    )
+
+    stmt = select(StorySiteIssue)
+    if status_filter == "unfixed":
+        stmt = stmt.where(StorySiteIssue.is_fixed.is_(False))
+    elif status_filter == "fixed":
+        stmt = stmt.where(StorySiteIssue.is_fixed.is_(True))
+
+    if issue_type in ("scrape_error", "missing_chapters"):
+        stmt = stmt.where(StorySiteIssue.issue_type == issue_type)
+
+    if source_mode in ("manual", "auto"):
+        stmt = stmt.where(StorySiteIssue.source_mode == source_mode)
+
+    if q and q.strip():
+        needle = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                StorySiteIssue.domain.ilike(needle),
+                StorySiteIssue.sample_url.ilike(needle),
+                StorySiteIssue.story_title.ilike(needle),
+                StorySiteIssue.error_message.ilike(needle),
+                StorySiteIssue.user_note.ilike(needle),
+            )
+        )
+
+    # Show unfixed first, then newest last_seen_at
+    rows = (
+        db.execute(
+            stmt.order_by(StorySiteIssue.is_fixed.asc(), desc(StorySiteIssue.last_seen_at), desc(StorySiteIssue.id))
+        )
+        .scalars()
+        .all()
+    )
+    return StorySiteIssueListOut(
+        items=[_serialize_site_issue(r) for r in rows],
+        stats=stats,
+    )
+
+
+def update_site_issue(db: Session, issue_id: int, payload: StorySiteIssueUpdate) -> StorySiteIssueOut:
+    row = db.execute(select(StorySiteIssue).where(StorySiteIssue.id == issue_id)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy báo lỗi site này."
+        )
+
+    if payload.is_fixed is not None:
+        row.is_fixed = payload.is_fixed
+        row.fixed_at = utcnow() if payload.is_fixed else None
+
+    if payload.fix_note is not None:
+        row.fix_note = payload.fix_note.strip() or None
+
+    if payload.user_note is not None:
+        row.user_note = payload.user_note.strip() or None
+
+    if payload.clear_expected_chapters:
+        row.expected_chapters = None
+    elif payload.expected_chapters is not None:
+        row.expected_chapters = payload.expected_chapters
+
+    db.commit()
+    db.refresh(row)
+    return _serialize_site_issue(row)
+
+
+def delete_site_issue(db: Session, issue_id: int) -> None:
+    row = db.execute(select(StorySiteIssue).where(StorySiteIssue.id == issue_id)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy báo lỗi site này."
+        )
+    db.delete(row)
+    db.commit()
+
+
 # --- Stories CRUD & Serialization ---
 
 
@@ -359,6 +630,9 @@ async def run_scrape_job_by_id(
     fetcher: StoryHttpFetcher,
     agy_helper: AgyCliHelper,
     session_factory=SessionLocal,
+    *,
+    source_mode: str = "manual",
+    auto_item_id: int | None = None,
 ) -> None:
     cancel_ev = asyncio.Event()
     _cancel_events[story_id] = cancel_ev
@@ -482,6 +756,21 @@ async def run_scrape_job_by_id(
                 st.error_message = str(exc)
                 st.progress_message = "Cào thất bại."
                 db.commit()
+                try:
+                    record_site_issue(
+                        db,
+                        url=st.source_url,
+                        issue_type="scrape_error",
+                        source_mode=source_mode,
+                        story_id=st.id,
+                        auto_item_id=auto_item_id,
+                        story_title=st.title,
+                        parser_used=st.parser_used,
+                        scraped_chapters=st.total_chapters,
+                        error_message=str(exc),
+                    )
+                except Exception:
+                    db.rollback()
     finally:
         _cancel_events.pop(story_id, None)
 
@@ -923,6 +1212,8 @@ async def run_scrape_and_publish_job_by_id(
     *,
     session_factory: sessionmaker | None = None,
     raise_on_error: bool = False,
+    source_mode: str = "manual",
+    auto_item_id: int | None = None,
 ) -> StoryScrapeAndPublishOut:
     factory = session_factory or SessionLocal
     scrape_req = StoryScrapeRequest(
@@ -934,7 +1225,13 @@ async def run_scrape_and_publish_job_by_id(
         delay_seconds=payload.delay_seconds,
     )
     await run_scrape_job_by_id(
-        story_id, scrape_req, fetcher, agy_helper, session_factory=factory
+        story_id,
+        scrape_req,
+        fetcher,
+        agy_helper,
+        session_factory=factory,
+        source_mode=source_mode,
+        auto_item_id=auto_item_id,
     )
 
     with factory() as db:

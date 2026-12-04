@@ -10,6 +10,7 @@ import {
   Copy,
   ExternalLink,
   Film,
+  Flag,
   FolderOpen,
   Link2,
   Loader2,
@@ -19,10 +20,16 @@ import {
   Sparkles,
   Trash2,
   Wand2,
+  Wrench,
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
-import { fetchStoryConfig } from "../story/api";
+import { fetchStoryConfig, fetchStorySiteIssues } from "../story/api";
+import {
+  ReportSiteIssueModal,
+  type ReportSiteIssueDefaults,
+} from "../story/ReportSiteIssueModal";
+import { UnfixedSiteIssuesPill } from "../story/SiteIssuesPanel";
 import {
   deleteAutoPipelineJob,
   fetchAutoPipelineJobDetail,
@@ -36,6 +43,7 @@ import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./type
 interface AutoPipelineRunnerProps {
   onOpenContentTab?: () => void;
   onOpenPresetEditor?: () => void;
+  onOpenSiteIssues?: () => void;
 }
 
 async function openInApp(url: string, title: string): Promise<void> {
@@ -60,6 +68,7 @@ function shortenUrl(url: string, maxLen = 46): string {
 export function AutoPipelineRunner({
   onOpenContentTab,
   onOpenPresetEditor,
+  onOpenSiteIssues,
 }: AutoPipelineRunnerProps) {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
@@ -84,6 +93,7 @@ export function AutoPipelineRunner({
     videos: VideoFileItem[];
     index: number;
   } | null>(null);
+  const [reportDefaults, setReportDefaults] = useState<ReportSiteIssueDefaults | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
@@ -94,6 +104,13 @@ export function AutoPipelineRunner({
     queryKey: ["story-config"],
     queryFn: fetchStoryConfig,
   });
+
+  const siteIssuesSummaryQuery = useQuery({
+    queryKey: ["story-site-issues", "summary"],
+    queryFn: () => fetchStorySiteIssues({ status: "unfixed" }),
+    refetchInterval: 15000,
+  });
+  const unfixedSiteIssuesCount = siteIssuesSummaryQuery.data?.stats.unfixed ?? 0;
 
   useEffect(() => {
     if (storyConfigQuery.data && !translateTouched) {
@@ -166,6 +183,7 @@ export function AutoPipelineRunner({
       activeJob.status === "failed"
     ) {
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
       if (activeJob.completed_items > 0) {
         void queryClient.invalidateQueries({ queryKey: ["content-items"] });
         void queryClient.invalidateQueries({ queryKey: ["content-sources"] });
@@ -366,16 +384,21 @@ export function AutoPipelineRunner({
           </p>
         </div>
 
-        {onOpenContentTab && (
-          <button
-            type="button"
-            onClick={onOpenContentTab}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
-          >
-            <Clapperboard className="h-4 w-4" />
-            Mở Tab Content
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenSiteIssues && (
+            <UnfixedSiteIssuesPill count={unfixedSiteIssuesCount} onClick={onOpenSiteIssues} />
+          )}
+          {onOpenContentTab && (
+            <button
+              type="button"
+              onClick={onOpenContentTab}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <Clapperboard className="h-4 w-4" />
+              Mở Tab Content
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Mode Switcher: Kiểu 1 vs Kiểu 2 */}
@@ -894,8 +917,20 @@ export function AutoPipelineRunner({
                         </div>
                         <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
                         {item.error_message && (
-                          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
-                            <strong>Lỗi:</strong> {item.error_message}
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                            <span>
+                              <strong>Lỗi:</strong> {item.error_message}
+                            </span>
+                            {needsChapterInput && onOpenSiteIssues && (
+                              <button
+                                type="button"
+                                onClick={onOpenSiteIssues}
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/25"
+                              >
+                                <Wrench className="h-2.5 w-2.5" />
+                                Đã lưu Site lỗi →
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1062,11 +1097,36 @@ export function AutoPipelineRunner({
                                 <BookOpen className="h-3 w-3 text-violet-400" />
                                 3. Link Chap 1 &amp; Số chương
                               </span>
-                              {item.total_chapters !== null && (
-                                <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
-                                  {item.total_chapters} chương
-                                </span>
-                              )}
+                              <div className="flex items-center gap-1.5">
+                                {item.total_chapters !== null && (
+                                  <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                                    {item.total_chapters} chương
+                                  </span>
+                                )}
+                                {item.story_url &&
+                                  (item.total_chapters !== null || item.first_chapter_url) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setReportDefaults({
+                                          url: item.story_url ?? "",
+                                          issue_type: "missing_chapters",
+                                          source_mode: "auto",
+                                          story_id: item.scraped_story_id,
+                                          auto_item_id: item.id,
+                                          story_title: item.story_title,
+                                          scraped_chapters: item.total_chapters,
+                                          lockUrl: true,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+                                      title="Báo cáo site này cào thiếu chương để update code"
+                                    >
+                                      <Flag className="h-2.5 w-2.5" />
+                                      Báo thiếu chương
+                                    </button>
+                                  )}
+                              </div>
                             </div>
 
                             {needsChapterInput || needsStoryInput ? (
@@ -1200,6 +1260,20 @@ export function AutoPipelineRunner({
           )}
         </div>
       </div>
+
+      {/* Report Missing Chapters Modal */}
+      {reportDefaults && (
+        <ReportSiteIssueModal
+          defaults={reportDefaults}
+          onClose={() => setReportDefaults(null)}
+          onReported={(created) => {
+            setBanner({
+              tone: "ok",
+              text: `Đã lưu báo cáo cào thiếu chương cho site '${created.domain}' vào mục Site lỗi cần update code.`,
+            });
+          }}
+        />
+      )}
 
       {/* Shared Video Preview Modal */}
       {previewState && (

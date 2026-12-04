@@ -117,3 +117,39 @@ class StoryChapter(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     story: Mapped["ScrapedStory"] = relationship("ScrapedStory", back_populates="chapters")
+
+
+class StorySiteIssue(Base):
+    __tablename__ = "story_site_issues"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    domain: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    sample_url: Mapped[str] = mapped_column(Text, nullable=False)
+    # "scrape_error" (auto-logged on scrape failure) | "missing_chapters" (user-reported)
+    issue_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # "manual" (cào tay) | "auto" (cào tự động / Auto Pipeline)
+    source_mode: Mapped[str] = mapped_column(String(16), default="manual", nullable=False, index=True)
+
+    story_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("scraped_stories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    auto_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    story_title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    parser_used: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    scraped_chapters: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expected_chapters: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    user_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_fixed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    fixed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fix_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )

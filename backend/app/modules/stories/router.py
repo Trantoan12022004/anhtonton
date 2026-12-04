@@ -17,6 +17,10 @@ from app.modules.stories.schemas import (
     StoryScrapeAndPublishOut,
     StoryScrapeAndPublishRequest,
     StoryScrapeRequest,
+    StorySiteIssueCreate,
+    StorySiteIssueListOut,
+    StorySiteIssueOut,
+    StorySiteIssueUpdate,
     StorySummaryOut,
     StoryUnpublishOut,
 )
@@ -60,6 +64,46 @@ def get_site_profiles(db: Session = Depends(get_db)) -> list[SiteProfileOut]:
 @router.delete("/site-profiles/{profile_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_site_profile(profile_id: int, db: Session = Depends(get_db)) -> Response:
     service.delete_site_profile(db, profile_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/site-issues", response_model=StorySiteIssueListOut)
+def get_site_issues(
+    status_filter: str = Query(default="all", alias="status"),
+    issue_type: str | None = Query(default=None),
+    source_mode: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> StorySiteIssueListOut:
+    return service.list_site_issues(
+        db,
+        status_filter=status_filter,
+        issue_type=issue_type,
+        source_mode=source_mode,
+        q=q,
+    )
+
+
+@router.post("/site-issues", response_model=StorySiteIssueOut, status_code=status.HTTP_201_CREATED)
+def post_site_issue(
+    payload: StorySiteIssueCreate,
+    db: Session = Depends(get_db),
+) -> StorySiteIssueOut:
+    return service.create_site_issue(db, payload)
+
+
+@router.patch("/site-issues/{issue_id}", response_model=StorySiteIssueOut)
+def patch_site_issue(
+    issue_id: int,
+    payload: StorySiteIssueUpdate,
+    db: Session = Depends(get_db),
+) -> StorySiteIssueOut:
+    return service.update_site_issue(db, issue_id, payload)
+
+
+@router.delete("/site-issues/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_site_issue(issue_id: int, db: Session = Depends(get_db)) -> Response:
+    service.delete_site_issue(db, issue_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

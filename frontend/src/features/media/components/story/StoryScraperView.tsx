@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Flag,
   FolderOpen,
   Globe,
   Languages,
@@ -17,6 +18,7 @@ import {
   Square,
   Trash2,
   UploadCloud,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import {
@@ -26,6 +28,7 @@ import {
   fetchStories,
   fetchStoryConfig,
   fetchStoryDetail,
+  fetchStorySiteIssues,
   publishStory,
   startStoryScrape,
   unpublishStory,
@@ -33,10 +36,21 @@ import {
   verifyStoryPublication,
 } from "./api";
 import { CmsConfigModal } from "./CmsConfigModal";
+import {
+  ReportSiteIssueModal,
+  type ReportSiteIssueDefaults,
+} from "./ReportSiteIssueModal";
+import { SiteIssuesPanel } from "./SiteIssuesPanel";
 import type { CmsMetadata } from "./types";
 
-export function StoryScraperView() {
+interface StoryScraperViewProps {
+  initialTab?: "scraper" | "site_issues";
+}
+
+export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewProps = {}) {
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<"scraper" | "site_issues">(initialTab);
+  const [reportDefaults, setReportDefaults] = useState<ReportSiteIssueDefaults | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [translateToEn, setTranslateToEn] = useState<boolean>(true);
   const [translateTouched, setTranslateTouched] = useState(false);
@@ -62,6 +76,16 @@ export function StoryScraperView() {
     queryKey: ["story-config"],
     queryFn: fetchStoryConfig,
   });
+
+  const siteIssuesSummaryQuery = useQuery({
+    queryKey: ["story-site-issues", "summary"],
+    queryFn: () => fetchStorySiteIssues({ status: "unfixed" }),
+    refetchInterval: 15000,
+  });
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   const storiesQuery = useQuery({
     queryKey: ["stories-list"],
@@ -113,6 +137,7 @@ export function StoryScraperView() {
     void queryClient.invalidateQueries({ queryKey: ["stories-list"] });
     void queryClient.invalidateQueries({ queryKey: ["story-detail"] });
     void queryClient.invalidateQueries({ queryKey: ["story-config"] });
+    void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
   };
 
   const saveConfigMutation = useMutation({
@@ -242,6 +267,7 @@ export function StoryScraperView() {
 
   const cfg = configQuery.data;
   const activeChapter = detail?.chapters[activeChapterIdx] ?? detail?.chapters[0] ?? null;
+  const unfixedIssuesCount = siteIssuesSummaryQuery.data?.stats.unfixed ?? 0;
 
   return (
     <div className="space-y-5">
@@ -278,6 +304,46 @@ export function StoryScraperView() {
         </div>
       </div>
 
+      {/* Sub-tabs: Cào Truyện vs Site lỗi cần update code */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab("scraper")}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+            activeTab === "scraper"
+              ? "bg-violet-600 text-white"
+              : "border border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          <BookOpen className="h-3.5 w-3.5" />
+          Cào &amp; Đăng Truyện
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("site_issues")}
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+            activeTab === "site_issues"
+              ? "bg-rose-600 text-white"
+              : "border border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          <Wrench className="h-3.5 w-3.5" />
+          Site lỗi cần update code
+          <span
+            className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+              activeTab === "site_issues"
+                ? "bg-white/20 text-white"
+                : unfixedIssuesCount > 0
+                  ? "bg-rose-500 text-white"
+                  : "bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            {unfixedIssuesCount}
+          </span>
+        </button>
+      </div>
+
       {banner && (
         <div
           className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-xs ${
@@ -294,6 +360,21 @@ export function StoryScraperView() {
           </button>
         </div>
       )}
+
+      {activeTab === "site_issues" ? (
+        <SiteIssuesPanel
+          onRetryUrl={(url) => {
+            setUrlInput(url);
+            setActiveTab("scraper");
+            setBanner({
+              tone: "ok",
+              text: "Đã điền link mẫu vào ô Cào Truyện — bấm 'Cào toàn bộ truyện' để test lại sau khi update code.",
+            });
+          }}
+          onNotice={(tone, text) => setBanner({ tone, text })}
+        />
+      ) : (
+        <>
 
       {/* Single-input Scrape Form */}
       <form
@@ -512,11 +593,23 @@ export function StoryScraperView() {
               {/* Error / Uncertain Alert */}
               {detail.error_message && (
                 <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  <div className="flex items-center gap-1.5 font-medium text-rose-300">
-                    <AlertTriangle className="h-4 w-4" />
-                    {detail.status === "uncertain"
-                      ? "Trạng thái ghi CMS chưa xác định (đã khóa chống đăng trùng)"
-                      : "Chi tiết lỗi"}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium text-rose-300">
+                      <AlertTriangle className="h-4 w-4" />
+                      {detail.status === "uncertain"
+                        ? "Trạng thái ghi CMS chưa xác định (đã khóa chống đăng trùng)"
+                        : "Chi tiết lỗi"}
+                    </div>
+                    {detail.status === "failed" && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("site_issues")}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                      >
+                        <Wrench className="h-3 w-3" />
+                        Đã lưu vào Site lỗi cần update →
+                      </button>
+                    )}
                   </div>
                   <p className="mt-1">{detail.error_message}</p>
                 </div>
@@ -563,6 +656,29 @@ export function StoryScraperView() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {detail.status !== "extracting" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReportDefaults({
+                          url: detail.source_url,
+                          issue_type: "missing_chapters",
+                          source_mode: "manual",
+                          story_id: detail.id,
+                          story_title: detail.title,
+                          parser_used: detail.parser_used,
+                          scraped_chapters: detail.total_chapters,
+                          error_message: detail.error_message,
+                          lockUrl: true,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+                      title="Báo cáo site này cào thiếu chương để lưu vào danh sách cần update code"
+                    >
+                      <Flag className="h-3.5 w-3.5" />
+                      Báo thiếu chương
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openUrlInApp(detail.source_url, detail.title)}
@@ -802,6 +918,22 @@ export function StoryScraperView() {
           )}
         </div>
       </div>
+        </>
+      )}
+
+      {/* Report Missing Chapters / Site Issue Modal */}
+      {reportDefaults && (
+        <ReportSiteIssueModal
+          defaults={reportDefaults}
+          onClose={() => setReportDefaults(null)}
+          onReported={(created) => {
+            setBanner({
+              tone: "ok",
+              text: `Đã lưu báo cáo cho site '${created.domain}' vào mục Site lỗi cần update code.`,
+            });
+          }}
+        />
+      )}
 
       {/* Config Modal */}
       {configModalOpen && cfg && (

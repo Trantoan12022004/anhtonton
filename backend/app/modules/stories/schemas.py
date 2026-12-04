@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -204,3 +204,62 @@ class StoryScrapeAndPublishOut(BaseModel):
     verified: bool = False
     progress_message: str | None = None
     error_message: str | None = None
+
+
+class StorySiteIssueCreate(BaseModel):
+    url: str | None = Field(default=None, min_length=8)
+    issue_type: Literal["scrape_error", "missing_chapters"] = "missing_chapters"
+    source_mode: Literal["manual", "auto"] = "manual"
+    story_id: int | None = None
+    auto_item_id: int | None = None
+    story_title: str | None = None
+    parser_used: str | None = None
+    scraped_chapters: int | None = Field(default=None, ge=0)
+    expected_chapters: int | None = Field(default=None, ge=1)
+    error_message: str | None = None
+    user_note: str | None = None
+
+
+class StorySiteIssueUpdate(BaseModel):
+    is_fixed: bool | None = None
+    fix_note: str | None = None
+    user_note: str | None = None
+    expected_chapters: int | None = Field(default=None, ge=1)
+    clear_expected_chapters: bool = False
+
+
+class StorySiteIssueOut(BaseModel):
+    id: int
+    domain: str
+    sample_url: str
+    issue_type: str
+    source_mode: str
+    story_id: int | None = None
+    auto_item_id: int | None = None
+    story_title: str | None = None
+    parser_used: str | None = None
+    scraped_chapters: int | None = None
+    expected_chapters: int | None = None
+    error_message: str | None = None
+    user_note: str | None = None
+    occurrence_count: int
+    is_fixed: bool
+    fixed_at: datetime | None = None
+    fix_note: str | None = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class StorySiteIssueStatsOut(BaseModel):
+    total: int = 0
+    unfixed: int = 0
+    fixed: int = 0
+    scrape_error_unfixed: int = 0
+    missing_chapters_unfixed: int = 0
+
+
+class StorySiteIssueListOut(BaseModel):
+    items: list[StorySiteIssueOut] = Field(default_factory=list)
+    stats: StorySiteIssueStatsOut = Field(default_factory=StorySiteIssueStatsOut)

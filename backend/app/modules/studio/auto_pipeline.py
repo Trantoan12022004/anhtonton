@@ -545,6 +545,8 @@ async def _run_item_from_stage(
                     cms_client,
                     session_factory=session_factory,
                     raise_on_error=True,
+                    source_mode="auto",
+                    auto_item_id=item_id,
                 )
 
                 if not sp_res.first_chapter_url:

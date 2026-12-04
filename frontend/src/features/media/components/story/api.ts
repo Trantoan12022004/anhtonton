@@ -10,6 +10,10 @@ import type {
   StoryScrapeAndPublishPayload,
   StoryScrapeAndPublishResult,
   StoryScrapePayload,
+  StorySiteIssue,
+  StorySiteIssueCreatePayload,
+  StorySiteIssueList,
+  StorySiteIssueUpdatePayload,
   StorySummary,
   StoryUnpublishResult,
 } from "./types";
@@ -79,4 +83,36 @@ export function scrapeAndPublishStory(
 
 export function fetchStoryCompactResult(storyId: number): Promise<StoryScrapeAndPublishResult> {
   return apiGet<StoryScrapeAndPublishResult>(`/stories/${storyId}/result`);
+}
+
+export function fetchStorySiteIssues(params?: {
+  status?: "all" | "unfixed" | "fixed";
+  issue_type?: "scrape_error" | "missing_chapters" | "";
+  source_mode?: "manual" | "auto" | "";
+  q?: string;
+}): Promise<StorySiteIssueList> {
+  const sp = new URLSearchParams();
+  if (params?.status) sp.set("status", params.status);
+  if (params?.issue_type) sp.set("issue_type", params.issue_type);
+  if (params?.source_mode) sp.set("source_mode", params.source_mode);
+  if (params?.q?.trim()) sp.set("q", params.q.trim());
+  const qs = sp.toString();
+  return apiGet<StorySiteIssueList>(`/stories/site-issues${qs ? `?${qs}` : ""}`);
+}
+
+export function createStorySiteIssue(
+  payload: StorySiteIssueCreatePayload,
+): Promise<StorySiteIssue> {
+  return apiPost<StorySiteIssue>("/stories/site-issues", payload);
+}
+
+export function updateStorySiteIssue(
+  issueId: number,
+  payload: StorySiteIssueUpdatePayload,
+): Promise<StorySiteIssue> {
+  return apiPatch<StorySiteIssue>(`/stories/site-issues/${issueId}`, payload);
+}
+
+export function deleteStorySiteIssue(issueId: number): Promise<void> {
+  return apiDelete(`/stories/site-issues/${issueId}`);
 }
