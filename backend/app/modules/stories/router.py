@@ -4,7 +4,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import get_db
 from app.modules.stories import service
-from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.schemas import (
     CmsMetadataOut,
@@ -32,20 +31,16 @@ _scrape_tasks: set[asyncio.Task] = set()
 
 
 @router.get("/config", response_model=StoryConfigOut)
-def get_config(
-    db: Session = Depends(get_db),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
-) -> StoryConfigOut:
-    return service.get_config_out(db, agy_helper)
+def get_config(db: Session = Depends(get_db)) -> StoryConfigOut:
+    return service.get_config_out(db)
 
 
 @router.patch("/config", response_model=StoryConfigOut)
 def patch_config(
     payload: StoryConfigUpdate,
     db: Session = Depends(get_db),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
 ) -> StoryConfigOut:
-    return service.update_config(db, payload, agy_helper)
+    return service.update_config(db, payload)
 
 
 @router.post("/cms/connect", response_model=CmsMetadataOut)
@@ -113,7 +108,6 @@ async def post_scrape_story(
     inline: bool = Query(default=False),
     db: Session = Depends(get_db),
     fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
 ) -> StoryDetailOut:
     story = service.create_scrape_record(db, payload)
     story_id = story.id
@@ -121,13 +115,13 @@ async def post_scrape_story(
     if inline:
         inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
         await service.run_scrape_job_by_id(
-            story_id, payload, fetcher, agy_helper, session_factory=inline_factory
+            story_id, payload, fetcher, session_factory=inline_factory
         )
         db.expire_all()
         return service.get_story_detail(db, story_id)
 
     task = asyncio.create_task(
-        service.run_scrape_job_by_id(story_id, payload, fetcher, agy_helper)
+        service.run_scrape_job_by_id(story_id, payload, fetcher)
     )
     _scrape_tasks.add(task)
     task.add_done_callback(_scrape_tasks.discard)
@@ -140,7 +134,6 @@ async def post_scrape_and_publish_story(
     background: bool = Query(default=False),
     db: Session = Depends(get_db),
     fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
     cms_client: CmsApiClient = Depends(get_cms_client),
 ) -> StoryScrapeAndPublishOut:
     service.require_cms_token_configured(db)
@@ -148,8 +141,6 @@ async def post_scrape_and_publish_story(
         url=payload.url,
         download_images=payload.download_images,
         translate_to_en=payload.translate_to_en,
-        use_ai=payload.use_ai,
-        force_relearn=payload.force_relearn,
         delay_seconds=payload.delay_seconds,
     )
     story = service.create_scrape_record(db, scrape_req)
@@ -161,7 +152,6 @@ async def post_scrape_and_publish_story(
                 story_id,
                 payload,
                 fetcher,
-                agy_helper,
                 cms_client,
                 raise_on_error=False,
             )
@@ -175,7 +165,6 @@ async def post_scrape_and_publish_story(
         story_id,
         payload,
         fetcher,
-        agy_helper,
         cms_client,
         session_factory=inline_factory,
         raise_on_error=True,

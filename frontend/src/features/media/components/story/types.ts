@@ -1,10 +1,3 @@
-export interface AgyStatus {
-  available: boolean;
-  binary: string;
-  version: string | null;
-  error: string | null;
-}
-
 export interface StoryConfig {
   api_base_url: string;
   website_domain: string | null;
@@ -16,11 +9,8 @@ export interface StoryConfig {
   default_category_id: number | null;
   default_tag_ids: number[];
   story_output_dir: string;
-  ai_enabled: boolean;
-  agy_model: string | null;
   auto_download_images: boolean;
   auto_translate_en: boolean;
-  agy_status: AgyStatus;
   updated_at: string;
 }
 
@@ -36,8 +26,6 @@ export interface StoryConfigUpdatePayload {
   clear_default_category?: boolean;
   default_tag_ids?: number[];
   story_output_dir?: string;
-  ai_enabled?: boolean;
-  agy_model?: string | null;
   auto_download_images?: boolean;
   auto_translate_en?: boolean;
 }
@@ -137,8 +125,6 @@ export interface StoryScrapePayload {
   url: string;
   download_images?: boolean;
   translate_to_en?: boolean;
-  use_ai?: boolean;
-  force_relearn?: boolean;
   delay_seconds?: number;
 }
 
@@ -177,8 +163,6 @@ export interface StoryScrapeAndPublishPayload {
   author?: string | null;
   download_images?: boolean;
   translate_to_en?: boolean;
-  use_ai?: boolean;
-  force_relearn?: boolean;
   apply_image_to_all?: boolean;
   upload_images_to_cdn?: boolean;
   delay_seconds?: number;

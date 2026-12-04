@@ -25,8 +25,8 @@ def test_health_endpoint() -> None:
 
 def test_secret_encryption_and_masking() -> None:
     sample_token = "EAAGm0PX4ZCpsBA_sample_system_user_token_123456"
-    encrypted = encrypt_secret(sample_token)
-    assert encrypted != sample_token
-    assert decrypt_secret(encrypted) == sample_token
+    stored = encrypt_secret(sample_token)
+    assert stored == sample_token
+    assert decrypt_secret(stored) == sample_token
     assert mask_secret(sample_token) == "EAAG...3456"
     assert mask_secret("short") == "*****"

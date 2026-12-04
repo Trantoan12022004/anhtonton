@@ -1,14 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  CheckCircle2,
   FolderOpen,
   Settings2,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   X,
-  XCircle,
 } from "lucide-react";
 import { deleteSiteProfile, fetchSiteProfiles } from "./api";
 import type { StoryConfig, StoryConfigUpdatePayload } from "./types";
@@ -35,8 +31,6 @@ export function CmsConfigModal({
   const [uploadToken, setUploadToken] = useState("");
   const [defaultAuthor, setDefaultAuthor] = useState(config.default_author ?? "");
   const [storyOutputDir, setStoryOutputDir] = useState(config.story_output_dir);
-  const [aiEnabled, setAiEnabled] = useState(config.ai_enabled);
-  const [agyModel, setAgyModel] = useState(config.agy_model ?? "");
   const [autoDownloadImages, setAutoDownloadImages] = useState(config.auto_download_images);
   const [autoTranslateEn, setAutoTranslateEn] = useState(config.auto_translate_en);
 
@@ -67,8 +61,6 @@ export function CmsConfigModal({
       upload_token: uploadToken.trim() || undefined,
       default_author: defaultAuthor.trim() || null,
       story_output_dir: storyOutputDir.trim(),
-      ai_enabled: aiEnabled,
-      agy_model: agyModel.trim() || null,
       auto_download_images: autoDownloadImages,
       auto_translate_en: autoTranslateEn,
     });
@@ -81,7 +73,7 @@ export function CmsConfigModal({
           <div className="flex items-center gap-2">
             <Settings2 className="h-5 w-5 text-indigo-400" />
             <h2 className="text-lg font-semibold text-white">
-              Cài đặt CMS API, Lưu trữ &amp; Antigravity CLI (agy)
+              Cài đặt CMS API &amp; Tùy chọn Cào Truyện
             </h2>
           </div>
           <button
@@ -200,63 +192,12 @@ export function CmsConfigModal({
                 </div>
               </div>
             </div>
-
-            <div className="flex items-center gap-1.5 text-[11px] text-emerald-400/90">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>
-                Cả CMS API Token và CDN Upload Token được mã hóa cục bộ qua Windows Credential Manager.
-              </span>
-            </div>
           </div>
 
-          {/* Antigravity CLI (agy) & Scraping Defaults */}
+          {/* Scraping Defaults */}
           <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-indigo-300">
-                <Sparkles className="h-3.5 w-3.5" />
-                2. Antigravity CLI (agy) &amp; Tùy chọn cào
-              </div>
-              {config.agy_status.available ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                  <CheckCircle2 className="h-3 w-3" />
-                  agy {config.agy_status.version ?? "OK"} Sẵn sàng
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-medium text-rose-300">
-                  <XCircle className="h-3 w-3" />
-                  Chưa tìm thấy agy
-                </span>
-              )}
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs">
-                <input
-                  type="checkbox"
-                  checked={aiEnabled}
-                  onChange={(e) => setAiEnabled(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <div>
-                  <div className="font-medium text-zinc-100">Bật AI Hybrid (agy)</div>
-                  <div className="text-[11px] text-zinc-400">
-                    Tự học Site Recipe 1 lần cho domain mới &amp; cứu chương lỗi.
-                  </div>
-                </div>
-              </label>
-
-              <div>
-                <label className="block text-xs font-medium text-zinc-300">
-                  Model cho agy CLI (tùy chọn)
-                </label>
-                <input
-                  type="text"
-                  value={agyModel}
-                  onChange={(e) => setAgyModel(e.target.value)}
-                  placeholder="Để trống = mặc định của agy (hoặc flash)"
-                  className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+              2. Tùy chọn cào &amp; dịch truyện
             </div>
 
             <div className="grid gap-2 sm:grid-cols-2">
@@ -284,7 +225,7 @@ export function CmsConfigModal({
           {(profilesQuery.data ?? []).length > 0 && (
             <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
               <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                3. Công thức trang web đã học bằng AI ({profilesQuery.data?.length})
+                3. Hồ sơ trang web đã lưu ({profilesQuery.data?.length})
               </div>
               <div className="space-y-1.5">
                 {(profilesQuery.data ?? []).map((prof) => (

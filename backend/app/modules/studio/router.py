@@ -5,7 +5,6 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
-from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.studio import auto_pipeline, pipeline, service
@@ -346,7 +345,6 @@ async def post_start_auto_pipeline_job(
     db: Session = Depends(get_db),
     downloader: VideoDownloader = Depends(get_video_downloader),
     fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
     cms_client: CmsApiClient = Depends(get_cms_client),
 ) -> AutoPipelineJobOut:
     return await auto_pipeline.start_auto_pipeline_job(
@@ -355,7 +353,6 @@ async def post_start_auto_pipeline_job(
         inline=inline,
         downloader=downloader,
         fetcher=fetcher,
-        agy_helper=agy_helper,
         cms_client=cms_client,
     )
 
@@ -379,7 +376,6 @@ async def post_resume_auto_pipeline_item(
     db: Session = Depends(get_db),
     downloader: VideoDownloader = Depends(get_video_downloader),
     fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
-    agy_helper: AgyCliHelper = Depends(get_agy_helper),
     cms_client: CmsApiClient = Depends(get_cms_client),
 ) -> AutoPipelineItemOut:
     return await auto_pipeline.resume_auto_pipeline_item(
@@ -389,7 +385,6 @@ async def post_resume_auto_pipeline_item(
         inline=inline,
         downloader=downloader,
         fetcher=fetcher,
-        agy_helper=agy_helper,
         cms_client=cms_client,
     )
 

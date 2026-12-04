@@ -18,7 +18,6 @@ from app.modules.media.downloader import (
     VideoDownloader,
     get_video_downloader,
 )
-from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.studio.auto_pipeline import (
@@ -85,11 +84,6 @@ class FakeStoryFetcher(StoryHttpFetcher):
 
     async def download_image(self, url: str, dest_dir: Path, stem: str) -> Path | None:
         return None
-
-
-class FakeAgyHelper(AgyCliHelper):
-    def check_status(self):
-        return {"available": False, "binary": "agy", "version": None, "error": None}
 
 
 class FakeCmsClient(CmsApiClient):
@@ -219,7 +213,6 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_video_downloader] = lambda: fake_dl
     app.dependency_overrides[get_story_fetcher] = lambda: fake_fetcher
-    app.dependency_overrides[get_agy_helper] = lambda: FakeAgyHelper()
     app.dependency_overrides[get_cms_client] = lambda: fake_cms
 
     with TestClient(app) as client:
@@ -229,7 +222,6 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
             json={
                 "api_base_url": "https://cms.example.com/api",
                 "api_token": "test-secret-token",
-                "ai_enabled": False,
                 "auto_download_images": False,
                 "auto_translate_en": False,
             },

@@ -14,6 +14,7 @@ import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
 import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
+import { SyncSidebarCard } from "../features/sync/components/SyncSidebarCard";
 
 type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
 
@@ -131,10 +132,10 @@ export function App() {
           })}
         </nav>
 
-        <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-3 text-xs text-zinc-400">
-          <div className="font-medium text-zinc-300">Electron + FastAPI</div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">
-            Local-first SQLite &amp; FFmpeg
+        <div className="space-y-2.5">
+          <SyncSidebarCard />
+          <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] text-zinc-500">
+            Electron + FastAPI · Local-first SQLite
           </div>
         </div>
       </aside>

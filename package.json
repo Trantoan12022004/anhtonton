@@ -7,6 +7,7 @@
     "dev:backend": "backend\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8765 --reload",
     "dev:frontend": "npm --prefix frontend run dev",
     "test:backend": "backend\\.venv\\Scripts\\pytest.exe backend\\tests",
-    "check:frontend": "npm --prefix frontend run typecheck && npm --prefix frontend run build"
+    "check:frontend": "npm --prefix frontend run typecheck && npm --prefix frontend run build",
+    "dist:win": "powershell -ExecutionPolicy Bypass -File scripts\\build-windows-exe.ps1"
   }
 }

@@ -1,0 +1,41 @@
+appId: com.anhtonton.studio
+productName: Anhtonton Studio
+copyright: Copyright © 2026 Anhtonton Studio
+directories:
+  output: ../release
+  buildResources: ../build-assets
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!node_modules/**/*"
+
+extraResources:
+  - from: ../backend/dist/anhtonton-backend
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../build-assets/bin
+    to: bin
+    filter:
+      - "ffmpeg.exe"
+      - "ffprobe.exe"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: Anhtonton-Studio-Setup-${version}.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Anhtonton Studio
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true

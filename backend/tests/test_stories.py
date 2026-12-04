@@ -12,9 +12,8 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.database import Base, get_db
 from app.main import app
-from app.modules.stories.agy_helper import get_agy_helper
 from app.modules.stories.cms_client import CmsApiError, get_cms_client
-from app.modules.stories.models import StoryCmsConfig
+from app.modules.stories.models import StoryCmsConfig, StorySiteProfile
 from app.modules.stories.scraper import StoryFetchError, get_story_fetcher
 
 
@@ -32,37 +31,6 @@ class FakeFetcher:
         out = (dest_dir / f"{stem}.jpg").resolve()
         out.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
         return out
-
-
-class FakeAgyHelper:
-    def __init__(self) -> None:
-        self.learn_calls = 0
-        self.translate_calls = 0
-
-    def check_status(self) -> dict[str, Any]:
-        return {"available": True, "binary": "agy", "version": "1.4.2", "error": None}
-
-    async def learn_site_recipe(self, url: str, html: str, *, model: str | None = None) -> dict[str, Any]:
-        self.learn_calls += 1
-        return {
-            "story_title_selector": ".weird-story-title",
-            "chapter_title_selector": ".weird-ch-title",
-            "content_container_selector": ".weird-body",
-            "remove_selectors": [".promo-box"],
-            "first_chapter_url": "https://novel-alien.example/read/1",
-            "chapter_link_selector": None,
-            "prev_chapter_selector": "a.go-prev",
-            "next_chapter_selector": "a.go-next",
-            "next_disabled_selector": None,
-            "url_pattern": None,
-        }
-
-    async def extract_chapter_fallback(self, url: str, html: str, *, model: str | None = None):
-        return None
-
-    async def translate_batch_to_english(self, texts: list[str], *, model: str | None = None) -> list[str]:
-        self.translate_calls += 1
-        return [f"EN: {t}" for t in texts]
 
 
 class FakeCmsClient:
@@ -140,7 +108,7 @@ class FakeCmsClient:
         return f"https://cdn.igallery.blog/{website}/{local_path.name}"
 
 
-def _build_test_client(fetcher: FakeFetcher, agy: FakeAgyHelper, cms: FakeCmsClient):
+def _build_test_client(fetcher: FakeFetcher, cms: FakeCmsClient):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -158,7 +126,6 @@ def _build_test_client(fetcher: FakeFetcher, agy: FakeAgyHelper, cms: FakeCmsCli
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_story_fetcher] = lambda: fetcher
-    app.dependency_overrides[get_agy_helper] = lambda: agy
     app.dependency_overrides[get_cms_client] = lambda: cms
     return TestClient(app), TestingSessionLocal
 
@@ -213,13 +180,12 @@ def test_treeiq_any_chapter_to_full_story_cdn_upload_unique_series_and_ch1_link(
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, SessionLocal = _build_test_client(fetcher, agy, cms)
+    client, SessionLocal = _build_test_client(fetcher, cms)
 
     try:
         with client:
-            # Configure encrypted API token + bsu_ upload token + temp story dir
+            # Configure plaintext API token + bsu_ upload token + temp story dir (masked in API responses)
             cfg_res = client.patch(
                 "/api/v1/stories/config",
                 json={
@@ -237,8 +203,8 @@ def test_treeiq_any_chapter_to_full_story_cdn_upload_unique_series_and_ch1_link(
 
             with SessionLocal() as db:
                 row = db.execute(select(StoryCmsConfig)).scalar_one()
-                assert row.encrypted_api_token != "secret_cms_api_token_9999"
-                assert row.encrypted_upload_token != "bsu_secret_upload_token_8888"
+                assert row.encrypted_api_token == "secret_cms_api_token_9999"
+                assert row.encrypted_upload_token == "bsu_secret_upload_token_8888"
 
             # Paste CHAPTER 2 -> must automatically resolve Chapter 1 and scrape all 3 chapters!
             scrape = client.post(
@@ -251,7 +217,6 @@ def test_treeiq_any_chapter_to_full_story_cdn_upload_unique_series_and_ch1_link(
             assert s["total_chapters"] == 3
             assert s["detected_language"] == "en"
             assert s["was_translated"] is False  # Already English -> no redundant translation!
-            assert agy.translate_calls == 0
             assert Path(s["output_dir"], "full_story.md").is_file()
             assert Path(s["output_dir"], "story-source.json").is_file()
 
@@ -278,7 +243,9 @@ def test_treeiq_any_chapter_to_full_story_cdn_upload_unique_series_and_ch1_link(
         app.dependency_overrides.clear()
 
 
-def test_unknown_domain_learns_ai_recipe_once_and_translates_non_english(tmp_path: Path) -> None:
+def test_saved_site_profile_recipe_parses_custom_domain_without_agy(tmp_path: Path) -> None:
+    import json
+
     pages = {
         "https://novel-alien.example/read/2": """
             <html><body>
@@ -306,50 +273,52 @@ def test_unknown_domain_learns_ai_recipe_once_and_translates_non_english(tmp_pat
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, TestingSessionLocal = _build_test_client(fetcher, cms)
 
     try:
         with client:
+            with TestingSessionLocal() as db:
+                db.add(
+                    StorySiteProfile(
+                        domain="novel-alien.example",
+                        parser_type="custom_recipe",
+                        recipe_json=json.dumps(
+                            {
+                                "story_title_selector": ".weird-story-title",
+                                "chapter_title_selector": ".weird-ch-title",
+                                "content_container_selector": ".weird-body",
+                                "remove_selectors": [".promo-box"],
+                                "first_chapter_url": "https://novel-alien.example/read/1",
+                                "prev_chapter_selector": "a.go-prev",
+                                "next_chapter_selector": "a.go-next",
+                            }
+                        ),
+                    )
+                )
+                db.commit()
+
             client.patch(
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": True,
-                    "auto_translate_en": True,
+                    "auto_translate_en": False,
                     "auto_download_images": False,
                 },
             )
 
-            # First scrape on unknown domain -> learns AI recipe ONCE, jumps to /read/1, scrapes both chapters, translates VI -> EN!
             r1 = client.post(
                 "/api/v1/stories/scrape?inline=true",
-                json={"url": "https://novel-alien.example/read/2", "delay_seconds": 0.0, "force_relearn": True},
+                json={"url": "https://novel-alien.example/read/2", "delay_seconds": 0.0},
             )
             assert r1.status_code == 202
             d1 = r1.json()
             assert d1["status"] == "ready"
-            assert d1["ai_assisted"] is True
+            assert d1["ai_assisted"] is False
             assert d1["total_chapters"] == 2
             assert d1["detected_language"] == "vi"
-            assert d1["was_translated"] is True
-            assert d1["title"].startswith("EN: ")
-            assert agy.learn_calls == 1
-
-            # Site profile persisted in DB
-            profiles = client.get("/api/v1/stories/site-profiles").json()
-            assert len(profiles) == 1
-            assert profiles[0]["domain"] == "novel-alien.example"
-
-            # Second scrape on same domain reuses saved recipe -> 0 additional learn_site_recipe calls!
-            r2 = client.post(
-                "/api/v1/stories/scrape?inline=true",
-                json={"url": "https://novel-alien.example/read/2", "delay_seconds": 0.0},
-            )
-            assert r2.status_code == 202
-            assert r2.json()["total_chapters"] == 2
-            assert agy.learn_calls == 1
+            assert d1["was_translated"] is False
+            assert d1["title"] == "Truyện Đêm Khuya"
     finally:
         app.dependency_overrides.clear()
 
@@ -466,9 +435,8 @@ def test_scrape_and_publish_all_in_one_api_returns_ch1_total_and_cover(tmp_path:
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -525,20 +493,18 @@ def test_scrape_and_publish_all_in_one_api_returns_ch1_total_and_cover(tmp_path:
 def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) -> None:
     pages = {
         "https://novel-vi.example/read/1": """
-            <html><body>
-              <div class="weird-story-title">Truyện Đêm Khuya</div>
-              <div class="weird-ch-title">Chương 1: Khởi Đầu</div>
-              <div class="weird-body">
-                <p>Mười năm trước, một cơn mưa lớn kéo dài suốt cả đêm đông lạnh giá.</p>
-                <p>Không ai biết người phụ nữ bí ẩn kia đã rời khỏi ngôi nhà bằng cách nào.</p>
-              </div>
+            <html><head><title>Truyện Đêm Khuya</title></head><body>
+              <article>
+                <h1>Truyện Đêm Khuya</h1>
+                <p>Mười năm trước, một cơn mưa lớn kéo dài suốt cả đêm đông lạnh giá tại vùng núi phía Bắc.</p>
+                <p>Không ai biết người phụ nữ bí ẩn kia đã rời khỏi ngôi nhà gỗ cũ kỹ bằng cách nào.</p>
+              </article>
             </body></html>
         """,
     }
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -549,7 +515,6 @@ def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) ->
                     "website_domain": "vmteasyaz.feji.io",
                     "api_token": "secret_cms_token_12345",
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": True,
                     "auto_translate_en": True,
                     "auto_download_images": False,
                 },
@@ -569,7 +534,6 @@ def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) ->
             assert d1["detected_language"] == "vi"
             assert d1["was_translated"] is False
             assert d1["title"] == "Truyện Đêm Khuya"
-            assert agy.translate_calls == 0
 
             # 2) POST /stories/scrape-and-publish with translate_to_en=False -> keeps original VI!
             r2 = client.post(
@@ -586,7 +550,6 @@ def test_disable_auto_translate_en_via_scrape_and_publish_api(tmp_path: Path) ->
             assert d2["detected_language"] == "vi"
             assert d2["was_translated"] is False
             assert d2["title"] == "Truyện Đêm Khuya"
-            assert agy.translate_calls == 0
     finally:
         app.dependency_overrides.clear()
 
@@ -623,9 +586,8 @@ def test_treeiq_part2_slug_breadcrumb_and_related_next_morning_card_regressions(
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -633,7 +595,6 @@ def test_treeiq_part2_slug_breadcrumb_and_related_next_morning_card_regressions(
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -718,9 +679,8 @@ def test_long_story_title_over_255_chars_truncates_cms_search_and_titles(tmp_pat
             return await super().create_chapter_posts(api_base_url, token, payload)
 
     fetcher = FakeFetcher({f"{base}/chapter-1": ch1_html, base: ch1_html})
-    agy = FakeAgyHelper()
     cms = StrictLengthCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -730,7 +690,6 @@ def test_long_story_title_over_255_chars_truncates_cms_search_and_titles(tmp_pat
                     "api_base_url": "https://vmteasyaz.feji.io/api",
                     "api_token": "tok_cms_strict_255",
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -811,9 +770,8 @@ def test_wp_chsp_hadu_toc_cover_uploads_and_related_isolation(tmp_path: Path) ->
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -821,7 +779,6 @@ def test_wp_chsp_hadu_toc_cover_uploads_and_related_isolation(tmp_path: Path) ->
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -921,9 +878,8 @@ def test_brpro_energy_myhealth_toc_redirect_portuguese_and_vip_stop(tmp_path: Pa
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -931,7 +887,6 @@ def test_brpro_energy_myhealth_toc_redirect_portuguese_and_vip_stop(tmp_path: Pa
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": True,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -953,7 +908,6 @@ def test_brpro_energy_myhealth_toc_redirect_portuguese_and_vip_stop(tmp_path: Pa
             assert "PUBLICIDADE" not in all_text
             assert "Carregando" not in all_text
             assert "História relacionada" not in all_text
-            assert agy.learn_calls == 0
     finally:
         app.dependency_overrides.clear()
 
@@ -1068,9 +1022,8 @@ def test_feji_series_idolsgift_div_paragraphs_and_feji_inkitt_recommendations(tm
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -1078,7 +1031,6 @@ def test_feji_series_idolsgift_div_paragraphs_and_feji_inkitt_recommendations(tm
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -1204,9 +1156,8 @@ def test_yieldstudio_zaply_sitemap_cluster_and_og_title_guard(tmp_path: Path) ->
     }
 
     fetcher = FakeFetcher(pages)
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -1214,7 +1165,6 @@ def test_yieldstudio_zaply_sitemap_cluster_and_og_title_guard(tmp_path: Path) ->
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -1247,9 +1197,8 @@ def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after
     broken_url_2 = "https://broken-site.example/story-b/chapter-1"
 
     fetcher = FakeFetcher({})  # Every URL raises StoryFetchError 404
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, agy, cms)
+    client, _ = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -1257,7 +1206,6 @@ def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -1341,9 +1289,8 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
     from app.modules.stories.schemas import StoryScrapeRequest
 
     fetcher = FakeFetcher({})
-    agy = FakeAgyHelper()
     cms = FakeCmsClient()
-    client, testing_session = _build_test_client(fetcher, agy, cms)
+    client, testing_session = _build_test_client(fetcher, cms)
 
     try:
         with client:
@@ -1351,7 +1298,6 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
-                    "ai_enabled": False,
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
@@ -1393,7 +1339,6 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
                     story_id,
                     StoryScrapeRequest(url="https://auto-broken.example/book/1", delay_seconds=0.0),
                     fetcher,
-                    agy,
                     session_factory=testing_session,
                     source_mode="auto",
                     auto_item_id=77,

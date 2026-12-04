@@ -3,13 +3,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-class AgyStatusOut(BaseModel):
-    available: bool
-    binary: str
-    version: str | None = None
-    error: str | None = None
-
-
 class StoryConfigOut(BaseModel):
     api_base_url: str
     website_domain: str | None = None
@@ -21,11 +14,8 @@ class StoryConfigOut(BaseModel):
     default_category_id: int | None = None
     default_tag_ids: list[int] = Field(default_factory=list)
     story_output_dir: str
-    ai_enabled: bool
-    agy_model: str | None = None
     auto_download_images: bool
     auto_translate_en: bool
-    agy_status: AgyStatusOut
     updated_at: datetime
 
 
@@ -41,8 +31,6 @@ class StoryConfigUpdate(BaseModel):
     clear_default_category: bool = False
     default_tag_ids: list[int] | None = None
     story_output_dir: str | None = None
-    ai_enabled: bool | None = None
-    agy_model: str | None = None
     auto_download_images: bool | None = None
     auto_translate_en: bool | None = None
 
@@ -106,8 +94,6 @@ class StoryScrapeRequest(BaseModel):
         default=None,
         description="Bật/tắt tự dịch sang tiếng Anh (false = giữ nguyên ngôn ngữ gốc, null = theo cấu hình mặc định).",
     )
-    use_ai: bool | None = None
-    force_relearn: bool = False
     delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
 
 
@@ -180,8 +166,6 @@ class StoryScrapeAndPublishRequest(BaseModel):
         default=None,
         description="Bật/tắt tự dịch sang tiếng Anh (false = giữ nguyên ngôn ngữ gốc, null = theo cấu hình mặc định).",
     )
-    use_ai: bool | None = None
-    force_relearn: bool = False
     apply_image_to_all: bool = True
     upload_images_to_cdn: bool = True
     delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)

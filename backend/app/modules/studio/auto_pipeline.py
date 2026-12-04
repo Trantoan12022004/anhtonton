@@ -21,7 +21,6 @@ from app.modules.media.downloader import (
 )
 from app.modules.stories import service as stories_service
 from app.modules.stories.models import ScrapedStory
-from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.schemas import StoryScrapeAndPublishRequest, StoryScrapeRequest
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
@@ -389,7 +388,6 @@ async def _run_item_from_stage(
     start_stage: str,
     downloader: VideoDownloader,
     fetcher: StoryHttpFetcher,
-    agy_helper: AgyCliHelper,
     cms_client: CmsApiClient,
     session_factory: sessionmaker,
     translate_to_en_override: bool | None = None,
@@ -541,7 +539,6 @@ async def _run_item_from_stage(
                     story_id,
                     sp_payload,
                     fetcher,
-                    agy_helper,
                     cms_client,
                     session_factory=session_factory,
                     raise_on_error=True,
@@ -817,7 +814,6 @@ async def _run_auto_job(
     *,
     downloader: VideoDownloader,
     fetcher: StoryHttpFetcher,
-    agy_helper: AgyCliHelper,
     cms_client: CmsApiClient,
     session_factory: sessionmaker,
 ) -> None:
@@ -846,7 +842,6 @@ async def _run_auto_job(
             start_stage="download",
             downloader=downloader,
             fetcher=fetcher,
-            agy_helper=agy_helper,
             cms_client=cms_client,
             session_factory=session_factory,
         )
@@ -862,7 +857,6 @@ async def start_auto_pipeline_job(
     inline: bool = False,
     downloader: VideoDownloader | None = None,
     fetcher: StoryHttpFetcher | None = None,
-    agy_helper: AgyCliHelper | None = None,
     cms_client: CmsApiClient | None = None,
 ) -> AutoPipelineJobOut:
     cleaned_urls: list[str] = []
@@ -936,7 +930,6 @@ async def start_auto_pipeline_job(
 
     dl = downloader or get_video_downloader()
     ft = fetcher or get_story_fetcher()
-    ag = agy_helper or get_agy_helper()
     cm = cms_client or get_cms_client()
 
     if inline:
@@ -945,7 +938,6 @@ async def start_auto_pipeline_job(
             job_id,
             downloader=dl,
             fetcher=ft,
-            agy_helper=ag,
             cms_client=cm,
             session_factory=inline_factory,
         )
@@ -957,7 +949,6 @@ async def start_auto_pipeline_job(
             job_id,
             downloader=dl,
             fetcher=ft,
-            agy_helper=ag,
             cms_client=cm,
             session_factory=SessionLocal,
         )
@@ -975,7 +966,6 @@ async def resume_auto_pipeline_item(
     inline: bool = False,
     downloader: VideoDownloader | None = None,
     fetcher: StoryHttpFetcher | None = None,
-    agy_helper: AgyCliHelper | None = None,
     cms_client: CmsApiClient | None = None,
 ) -> AutoPipelineItemOut:
     item = db.get(StudioAutoItem, item_id)
@@ -1029,7 +1019,6 @@ async def resume_auto_pipeline_item(
 
     dl = downloader or get_video_downloader()
     ft = fetcher or get_story_fetcher()
-    ag = agy_helper or get_agy_helper()
     cm = cms_client or get_cms_client()
 
     if inline:
@@ -1039,7 +1028,6 @@ async def resume_auto_pipeline_item(
             start_stage=start_stage,
             downloader=dl,
             fetcher=ft,
-            agy_helper=ag,
             cms_client=cm,
             session_factory=inline_factory,
             translate_to_en_override=payload.translate_to_en,
@@ -1055,7 +1043,6 @@ async def resume_auto_pipeline_item(
             start_stage=start_stage,
             downloader=dl,
             fetcher=ft,
-            agy_helper=ag,
             cms_client=cm,
             session_factory=SessionLocal,
             translate_to_en_override=payload.translate_to_en,

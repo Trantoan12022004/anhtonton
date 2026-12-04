@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
-from app.modules.stories.agy_helper import AgyCliHelper, get_agy_helper
 from app.modules.stories.cms_client import (
     CMS_MAX_SEARCH_LEN,
     CmsApiClient,
@@ -31,7 +30,6 @@ from app.modules.stories.models import (
     utcnow,
 )
 from app.modules.stories.schemas import (
-    AgyStatusOut,
     CmsCategoryOut,
     CmsMetadataOut,
     CmsSeriesOut,
@@ -69,7 +67,7 @@ def ensure_story_config(db: Session) -> StoryCmsConfig:
             api_base_url="https://vmteasyaz.feji.io/api",
             website_domain="vmteasyaz.feji.io",
             story_output_dir=default_dir,
-            ai_enabled=True,
+            ai_enabled=False,
             auto_download_images=True,
             auto_translate_en=True,
         )
@@ -89,9 +87,8 @@ def _loads_json(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
-def get_config_out(db: Session, agy_helper: AgyCliHelper) -> StoryConfigOut:
+def get_config_out(db: Session) -> StoryConfigOut:
     cfg = ensure_story_config(db)
-    agy_stat = agy_helper.check_status()
     return StoryConfigOut(
         api_base_url=cfg.api_base_url,
         website_domain=cfg.website_domain,
@@ -103,18 +100,13 @@ def get_config_out(db: Session, agy_helper: AgyCliHelper) -> StoryConfigOut:
         default_category_id=cfg.default_category_id,
         default_tag_ids=[int(x) for x in _loads_json(cfg.default_tag_ids_json, []) if str(x).isdigit()],
         story_output_dir=cfg.story_output_dir,
-        ai_enabled=cfg.ai_enabled,
-        agy_model=cfg.agy_model,
         auto_download_images=cfg.auto_download_images,
         auto_translate_en=cfg.auto_translate_en,
-        agy_status=AgyStatusOut(**agy_stat),
         updated_at=cfg.updated_at,
     )
 
 
-def update_config(
-    db: Session, payload: StoryConfigUpdate, agy_helper: AgyCliHelper
-) -> StoryConfigOut:
+def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
     cfg = ensure_story_config(db)
     if payload.api_base_url is not None:
         try:
@@ -163,10 +155,6 @@ def update_config(
             ) from exc
         cfg.story_output_dir = str(target)
 
-    if payload.ai_enabled is not None:
-        cfg.ai_enabled = payload.ai_enabled
-    if payload.agy_model is not None:
-        cfg.agy_model = payload.agy_model.strip() or None
     if payload.auto_download_images is not None:
         cfg.auto_download_images = payload.auto_download_images
     if payload.auto_translate_en is not None:
@@ -174,7 +162,7 @@ def update_config(
 
     db.commit()
     db.refresh(cfg)
-    return get_config_out(db, agy_helper)
+    return get_config_out(db)
 
 
 async def connect_cms_metadata(db: Session, cms_client: CmsApiClient) -> CmsMetadataOut:
@@ -628,7 +616,6 @@ async def run_scrape_job_by_id(
     story_id: int,
     payload: StoryScrapeRequest,
     fetcher: StoryHttpFetcher,
-    agy_helper: AgyCliHelper,
     session_factory=SessionLocal,
     *,
     source_mode: str = "manual",
@@ -649,14 +636,12 @@ async def run_scrape_job_by_id(
         ).scalar_one_or_none()
         existing_recipe = _loads_json(profile.recipe_json, None) if profile else None
         story_root = Path(cfg.story_output_dir)
-        use_ai = cfg.ai_enabled if payload.use_ai is None else payload.use_ai
         download_images = (
             cfg.auto_download_images if payload.download_images is None else payload.download_images
         )
         translate_to_en = (
             cfg.auto_translate_en if payload.translate_to_en is None else payload.translate_to_en
         )
-        agy_model = cfg.agy_model
 
     def _update_progress(msg: str) -> None:
         with session_factory() as db:
@@ -670,13 +655,9 @@ async def run_scrape_job_by_id(
             url=payload.url.strip(),
             story_root_dir=story_root,
             fetcher=fetcher,
-            agy_helper=agy_helper,
             existing_recipe=existing_recipe,
-            use_ai=use_ai,
-            force_relearn=payload.force_relearn,
             download_images=download_images,
             translate_to_en=translate_to_en,
-            agy_model=agy_model,
             delay_seconds=payload.delay_seconds,
             cancel_event=cancel_ev,
             on_progress=_update_progress,
@@ -1207,7 +1188,6 @@ async def run_scrape_and_publish_job_by_id(
     story_id: int,
     payload: StoryScrapeAndPublishRequest,
     fetcher: StoryHttpFetcher,
-    agy_helper: AgyCliHelper,
     cms_client: CmsApiClient,
     *,
     session_factory: sessionmaker | None = None,
@@ -1220,15 +1200,12 @@ async def run_scrape_and_publish_job_by_id(
         url=payload.url,
         download_images=payload.download_images,
         translate_to_en=payload.translate_to_en,
-        use_ai=payload.use_ai,
-        force_relearn=payload.force_relearn,
         delay_seconds=payload.delay_seconds,
     )
     await run_scrape_job_by_id(
         story_id,
         scrape_req,
         fetcher,
-        agy_helper,
         session_factory=factory,
         source_mode=source_mode,
         auto_item_id=auto_item_id,

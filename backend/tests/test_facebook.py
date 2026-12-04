@@ -207,13 +207,13 @@ def test_groups_tokens_flexible_pages_and_coverage() -> None:
                 json={"name": "Sáng 2", "app_label": "App Sáng", "access_token": tok_s_dup, "group_id": g_s["id"]},
             ).status_code == 201
 
-            # Verify encrypted at rest in SQLite
+            # Verify stored as plaintext for seamless personal multi-PC sync
             with SessionLocal() as db:
                 stored = db.execute(select(FbToken).where(FbToken.name == "Sáng 1")).scalar_one()
-                assert stored.encrypted_token != tok_s
+                assert stored.encrypted_token == tok_s
                 links = db.execute(select(FbTokenPage).where(FbTokenPage.token_id == stored.id)).scalars().all()
                 assert len(links) == 4
-                assert all(link.encrypted_page_access_token != "s_page_1" for link in links)
+                assert any(link.encrypted_page_access_token == "s_page_1" for link in links)
 
             # Master pages overview (5 unique pages total)
             overview = client.get("/api/v1/facebook/pages?expected_tokens=3").json()
