@@ -1,8 +1,31 @@
 from functools import lru_cache
 from pathlib import Path
+import sys
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-BACKEND_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])).resolve()
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[2]
+)
+
+_active_sync_media_dir: Path | None = None
+
+
+def set_active_sync_media_dir(path: Path | str | None) -> Path | None:
+    """Point resolved_media_dir directly into the chosen Google Drive sync folder's media/ subfolder."""
+    global _active_sync_media_dir
+    if path is None or str(path).strip() == "":
+        _active_sync_media_dir = None
+        return None
+    resolved = Path(path).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    _active_sync_media_dir = resolved
+    return resolved
+
+
+def get_active_sync_media_dir() -> Path | None:
+    return _active_sync_media_dir
 
 
 class Settings(BaseSettings):
@@ -18,6 +41,8 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8765
 
+    app_data_dir: str | None = None
+    tools_dir: str | None = None
     database_url: str = "sqlite:///./data/anhtonton.db"
     media_dir: str = "./data/media"
     ffmpeg_path: str = "ffmpeg"
@@ -26,29 +51,71 @@ class Settings(BaseSettings):
     meta_graph_api_version: str = "v21.0"
     meta_graph_timeout_seconds: float = 20.0
     default_expected_tokens_per_page: int = 3
-    agy_cli_path: str = "agy"
     story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     encryption_key: str | None = None
 
     @property
-    def resolved_database_url(self) -> str:
+    def resolved_app_data_root(self) -> Path:
+        if self.app_data_dir and self.app_data_dir.strip():
+            root = Path(self.app_data_dir.strip()).resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            return root
+        return BACKEND_ROOT
+
+    @property
+    def resolved_database_path(self) -> Path | None:
         prefix = "sqlite:///"
         if not self.database_url.startswith(prefix):
-            return self.database_url
+            return None
         raw_path = self.database_url[len(prefix) :]
         if raw_path == ":memory:":
-            return self.database_url
+            return None
         db_path = Path(raw_path)
         if not db_path.is_absolute():
-            db_path = (BACKEND_ROOT / db_path).resolve()
+            db_path = (self.resolved_app_data_root / db_path).resolve()
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        return db_path
+
+    @property
+    def resolved_database_url(self) -> str:
+        db_path = self.resolved_database_path
+        if db_path is None:
+            return self.database_url
         return f"sqlite:///{db_path.as_posix()}"
 
     @property
-    def resolved_media_dir(self) -> Path:
+    def resolved_local_media_dir(self) -> Path:
         path = Path(self.media_dir)
         if not path.is_absolute():
-            path = (BACKEND_ROOT / path).resolve()
+            path = (self.resolved_app_data_root / path).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_media_dir(self) -> Path:
+        if _active_sync_media_dir is not None:
+            _active_sync_media_dir.mkdir(parents=True, exist_ok=True)
+            return _active_sync_media_dir
+        return self.resolved_local_media_dir
+
+    @property
+    def resolved_local_cache_dir(self) -> Path:
+        # Always keep thumbnails & transient previews on local disk so Google Drive doesn't sync cache junk
+        if _active_sync_media_dir is not None:
+            cache_dir = self.resolved_app_data_root / "data" / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return cache_dir
+        return self.resolved_local_media_dir
+
+    @property
+    def resolved_backups_dir(self) -> Path:
+        path = self.resolved_app_data_root / "data" / "backups"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def resolved_logs_dir(self) -> Path:
+        path = self.resolved_app_data_root / "logs"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -60,7 +127,7 @@ class Settings(BaseSettings):
 
     @property
     def resolved_thumbs_dir(self) -> Path:
-        path = self.resolved_media_dir / ".thumbs"
+        path = self.resolved_local_cache_dir / ".thumbs"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -84,7 +151,10 @@ class Settings(BaseSettings):
 
     @property
     def resolved_studio_previews_dir(self) -> Path:
-        path = self.resolved_studio_dir / ".previews"
+        if _active_sync_media_dir is not None:
+            path = self.resolved_local_cache_dir / "studio_previews"
+        else:
+            path = self.resolved_studio_dir / ".previews"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -108,7 +178,10 @@ class Settings(BaseSettings):
 
     @property
     def resolved_studio_tools_dir(self) -> Path:
-        path = (BACKEND_ROOT / "tools").resolve()
+        if self.tools_dir and self.tools_dir.strip():
+            path = Path(self.tools_dir.strip()).resolve()
+        else:
+            path = (self.resolved_app_data_root / "tools").resolve()
         path.mkdir(parents=True, exist_ok=True)
         return path
 

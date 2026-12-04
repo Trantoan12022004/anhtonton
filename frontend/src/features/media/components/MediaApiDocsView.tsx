@@ -197,18 +197,10 @@ const ENDPOINTS: EndpointDoc[] = [
         description:
           "Bật/tắt tự dịch sang tiếng Anh. Đặt false để tắt tự dịch (giữ nguyên ngôn ngữ gốc); để null/trống để lấy theo cài đặt mặc định.",
       },
-      {
-        name: "force_relearn",
-        location: "body",
-        type: "boolean",
-        required: false,
-        description: "Mặc định false. Đặt true để ép Antigravity CLI (agy) học lại cấu trúc domain.",
-      },
     ],
     sampleRequest: {
       url: "https://corenews.treeiq.biz/blog/my-story-slug/chapter-2",
       translate_to_en: false,
-      force_relearn: false,
     },
     sampleResponse: {
       id: 12,

@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Send,
   Settings2,
-  Sparkles,
   Square,
   Trash2,
   UploadCloud,
@@ -54,7 +53,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
   const [urlInput, setUrlInput] = useState("");
   const [translateToEn, setTranslateToEn] = useState<boolean>(true);
   const [translateTouched, setTranslateTouched] = useState(false);
-  const [forceRelearn, setForceRelearn] = useState(false);
   const [selectedStoryId, setSelectedStoryId] = useState<number | null>(null);
   const [activeChapterIdx, setActiveChapterIdx] = useState(0);
   const [configModalOpen, setConfigModalOpen] = useState(false);
@@ -167,7 +165,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
     onSuccess: (created) => {
       setSelectedStoryId(created.id);
       setUrlInput("");
-      setForceRelearn(false);
       setBanner({ tone: "ok", text: "Đã bắt đầu cào trọn bộ truyện từ Chương 1..." });
       invalidateStories();
     },
@@ -237,7 +234,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
     scrapeMutation.mutate({
       url: urlInput.trim(),
       translate_to_en: translateToEn,
-      force_relearn: forceRelearn,
     });
   };
 
@@ -275,7 +271,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">
-            Cào &amp; Đăng Truyện (AI-Hybrid với Antigravity CLI)
+            Cào &amp; Đăng Truyện
           </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
             Nhập link 1 chương bất kỳ → tự tìm về Chương 1 → cào trọn bộ lưu vào{" "}
@@ -284,12 +280,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {cfg?.agy_status.available && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-300">
-              <Sparkles className="h-3 w-3" />
-              agy {cfg.agy_status.version ?? "OK"}
-            </span>
-          )}
           <button
             type="button"
             onClick={() => {
@@ -299,7 +289,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
           >
             <Settings2 className="h-3.5 w-3.5 text-indigo-400" />
-            Cài đặt CMS &amp; AI
+            Cài đặt CMS
           </button>
         </div>
       </div>
@@ -421,19 +411,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                 </span>
               </span>
             </label>
-            <span>
-              AI (agy): <strong className="text-indigo-300">{cfg?.ai_enabled ? "Bật" : "Tắt"}</strong>
-            </span>
           </div>
-
-          <label className="flex cursor-pointer items-center gap-1.5 text-amber-300">
-            <input
-              type="checkbox"
-              checked={forceRelearn}
-              onChange={(e) => setForceRelearn(e.target.checked)}
-            />
-            <span>Ép agy học lại cấu trúc trang này</span>
-          </label>
         </div>
       </form>
 
@@ -635,12 +613,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                         <Globe className="h-3 w-3" />
                         Parser: {detail.parser_used}
                       </span>
-                      {detail.ai_assisted && (
-                        <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-2 py-0.5 text-indigo-300">
-                          <Sparkles className="h-3 w-3" />
-                          AI Recipe (agy)
-                        </span>
-                      )}
                       <span className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5">
                         <Languages className="h-3 w-3" />
                         {detail.detected_language.toUpperCase()}

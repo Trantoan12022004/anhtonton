@@ -7,7 +7,6 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 import httpx
 
-from app.modules.stories.agy_helper import AgyCliHelper
 from app.modules.stories.language import detect_language, translate_batch_to_english
 from app.modules.stories.parsers import (
     ContentElement,
@@ -210,13 +209,9 @@ async def scrape_full_story(
     url: str,
     story_root_dir: Path,
     fetcher: StoryHttpFetcher,
-    agy_helper: AgyCliHelper,
     existing_recipe: dict[str, Any] | None = None,
-    use_ai: bool = True,
-    force_relearn: bool = False,
     download_images: bool = True,
     translate_to_en: bool = True,
-    agy_model: str | None = None,
     delay_seconds: float = 0.4,
     cancel_event: asyncio.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -230,12 +225,10 @@ async def scrape_full_story(
     cleaned_url = clean_entry_url(url)
     html_cache: dict[str, str] = {url: first_html, cleaned_url: first_html}
 
-    recipe = None if force_relearn else existing_recipe
-    ai_assisted = False
-    learned_recipe: dict[str, Any] | None = None
+    recipe = existing_recipe
 
-    # Prefer dedicated built-in parsers over stale auto-learned AI recipes for supported CMS templates
-    if recipe is not None and not force_relearn:
+    # Prefer dedicated built-in parsers over stale saved recipes for supported CMS templates
+    if recipe is not None:
         builtin_meta = parse_story_entry(url, first_html, recipe=None)
         if builtin_meta.parser_name != "universal":
             recipe = None
@@ -270,25 +263,6 @@ async def scrape_full_story(
                     meta.cover_image_url = toc_meta.cover_image_url
         except StoryFetchError:
             pass
-
-    # Probe current page content quality to decide if AI should learn a Site Recipe
-    probe_ch = parse_chapter_page(url, first_html, 1, recipe=recipe)
-    probe_text_count = sum(1 for e in probe_ch.elements if e.type in ("text", "quote"))
-    needs_ai_recipe = force_relearn or (
-        meta.parser_name == "universal"
-        and recipe is None
-        and not meta.cached_chapters
-        and (probe_text_count < 2 or (not meta.chapter_urls and not probe_ch.next_url and not probe_ch.prev_url))
-    )
-
-    if needs_ai_recipe and use_ai:
-        _report("Domain mới / cấu trúc lạ — đang gọi Antigravity CLI (agy) học công thức trang...")
-        learned = await agy_helper.learn_site_recipe(url, first_html, model=agy_model)
-        if learned and isinstance(learned, dict):
-            recipe = learned
-            learned_recipe = learned
-            ai_assisted = True
-            meta = parse_story_entry(url, first_html, recipe=recipe)
 
     # Walk backward to Chapter 1 if user pasted a middle chapter without TOC
     if not meta.cached_chapters and len(meta.chapter_urls) <= 1:
@@ -364,7 +338,6 @@ async def scrape_full_story(
 
             parsed_ch = parse_chapter_page(next_url, ch_html, chapter_num, recipe=recipe)
 
-            # AI chapter fallback if chapter body looks empty (never bypass explicit VIP/paywall locks)
             text_els = [e for e in parsed_ch.elements if e.type in ("text", "quote")]
             if parsed_ch.is_paywalled and not text_els:
                 if chapter_num == 1:
@@ -373,25 +346,6 @@ async def scrape_full_story(
                     f"Chương {chapter_num} trở đi yêu cầu VIP/trả phí trên trang nguồn — dừng ở {len(chapters)} chương công khai."
                 )
                 break
-
-            if not text_els and use_ai:
-                _report(f"Chương {chapter_num} bị rỗng — gọi agy fallback bóc sạch...")
-                ai_ch = await agy_helper.extract_chapter_fallback(next_url, ch_html, model=agy_model)
-                if ai_ch and ai_ch.get("paragraphs"):
-                    ai_assisted = True
-                    recovered: list[ContentElement] = []
-                    for img_u in ai_ch.get("image_urls") or []:
-                        if isinstance(img_u, str) and img_u.startswith(("http://", "https://")):
-                            recovered.append(ContentElement(type="image", url=img_u))
-                    for para in ai_ch.get("paragraphs") or []:
-                        if isinstance(para, str) and para.strip():
-                            recovered.append(ContentElement(type="text", text=para.strip()))
-                    parsed_ch.elements = recovered
-                    if ai_ch.get("title"):
-                        parsed_ch.title = str(ai_ch["title"]).strip()
-                    if ai_ch.get("next_url") and not parsed_ch.next_url:
-                        parsed_ch.next_url = str(ai_ch["next_url"]).strip()
-                    text_els = [e for e in parsed_ch.elements if e.type in ("text", "quote")]
 
             if not text_els:
                 if chapter_num == 1:
@@ -454,9 +408,7 @@ async def scrape_full_story(
 
     if translate_to_en and detected_lang != "en":
         _report(f"Phát hiện ngôn ngữ '{detected_lang}' (khác Tiếng Anh) — đang dịch sang Tiếng Anh...")
-        title_tr = await translate_batch_to_english(
-            [meta.title], agy_helper=agy_helper, use_ai=use_ai, model=agy_model
-        )
+        title_tr = await translate_batch_to_english([meta.title])
         if title_tr:
             meta.title = title_tr[0]
             meta.slug = slugify(meta.title)
@@ -470,9 +422,7 @@ async def scrape_full_story(
                 if el.type in ("text", "heading", "quote") and el.text:
                     text_indices.append(idx_e)
                     batch.append(el.text)
-            translated = await translate_batch_to_english(
-                batch, agy_helper=agy_helper, use_ai=use_ai, model=agy_model
-            )
+            translated = await translate_batch_to_english(batch)
             if len(translated) == len(batch):
                 ch.title = translated[0]
                 for pos, el_idx in enumerate(text_indices, start=1):
@@ -533,8 +483,8 @@ async def scrape_full_story(
         "cover_image_url": cover_url,
         "cover_local_path": cover_local_path,
         "output_dir": str(story_dir),
-        "ai_assisted": ai_assisted,
-        "learned_recipe": learned_recipe,
+        "ai_assisted": False,
+        "learned_recipe": None,
         "chapters": [
             {
                 "chapter_number": ch.chapter_number,

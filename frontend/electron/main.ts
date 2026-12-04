@@ -1,9 +1,18 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, WebContentsView } from "electron";
 
-const BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
+const DEFAULT_BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
 const IN_APP_TOOLBAR_HEIGHT = 46;
+
+let activeBackendUrl = DEFAULT_BACKEND_URL;
+let backendProcess: ChildProcess | null = null;
+let splashWindow: BrowserWindow | null = null;
+let isShuttingDown = false;
 
 interface InAppBrowserOptions {
   title?: string;
@@ -349,7 +358,7 @@ function registerIpcHandlers(): void {
     electronVersion: process.versions.electron,
     chromeVersion: process.versions.chrome,
     nodeVersion: process.versions.node,
-    backendUrl: BACKEND_URL,
+    backendUrl: activeBackendUrl,
   }));
 
   ipcMain.handle("dialog:select-directory", async () => {
@@ -450,19 +459,250 @@ function registerIpcHandlers(): void {
   });
 }
 
-app.whenReady().then(() => {
-  registerIpcHandlers();
-  createMainWindow();
+function isPortAvailable(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => {
+      server.close(() => resolve(true));
+    });
+    server.listen(port, "127.0.0.1");
+  });
+}
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
+async function findFreeBackendPort(preferred = 8765): Promise<number> {
+  if (await isPortAvailable(preferred)) {
+    return preferred;
+  }
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.once("listening", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : preferred + 1;
+      server.close(() => resolve(port));
+    });
+    server.listen(0, "127.0.0.1");
+  });
+}
+
+function httpGetOk(urlStr: string, timeoutMs = 1500): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = http.get(urlStr, { timeout: timeoutMs }, (res) => {
+      res.resume();
+      resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300);
+    });
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function httpPostBestEffort(urlStr: string, timeoutMs = 3000): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      const parsed = new URL(urlStr);
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: parsed.pathname + parsed.search,
+          method: "POST",
+          timeout: timeoutMs,
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve());
+        },
+      );
+      req.on("error", () => resolve());
+      req.on("timeout", () => {
+        req.destroy();
+        resolve();
+      });
+      req.end();
+    } catch {
+      resolve();
     }
   });
-});
+}
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
+function createSplashWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 420,
+    height: 220,
+    frame: false,
+    resizable: false,
+    center: true,
+    backgroundColor: "#09090b",
+    show: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  const html = `<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8"><style>
+    body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    border:1px solid #27272a;border-radius:12px;box-sizing:border-box;user-select:none;}
+    .spin{width:30px;height:30px;border:3px solid #27272a;border-top-color:#6366f1;border-radius:50%;animation:s .8s linear infinite;}
+    @keyframes s{to{transform:rotate(360deg)}}
+    h1{font-size:16px;margin:14px 0 4px;font-weight:600;}
+    p{font-size:12px;color:#a1a1aa;margin:0;}
+  </style></head><body><div class="spin"></div><h1>Anhtonton Studio</h1><p>Đang khởi động dịch vụ nền &amp; đồng bộ dữ liệu...</p></body></html>`;
+  void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  return win;
+}
+
+async function startPackagedBackend(): Promise<boolean> {
+  const backendExe = path.join(process.resourcesPath, "backend", "anhtonton-backend.exe");
+  if (!fs.existsSync(backendExe)) {
+    dialog.showErrorBox(
+      "Thiếu thành phần Backend",
+      `Không tìm thấy file dịch vụ nền:\n${backendExe}`,
+    );
+    return false;
   }
-});
+
+  const port = await findFreeBackendPort(8765);
+  activeBackendUrl = `http://127.0.0.1:${port}`;
+
+  const userDataDir = app.getPath("userData");
+  const dataDir = path.join(userDataDir, "data");
+  const mediaDir = path.join(dataDir, "media");
+  const toolsDir = path.join(userDataDir, "tools");
+  const dbPath = path.join(dataDir, "anhtonton.db");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(mediaDir, { recursive: true });
+  fs.mkdirSync(toolsDir, { recursive: true });
+
+  const bundledFfmpeg = path.join(process.resourcesPath, "bin", "ffmpeg.exe");
+  const bundledFfprobe = path.join(process.resourcesPath, "bin", "ffprobe.exe");
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    APP_ENV: "production",
+    API_HOST: "127.0.0.1",
+    API_PORT: String(port),
+    APP_DATA_DIR: userDataDir,
+    DATABASE_URL: `sqlite:///${dbPath.replace(/\\/g, "/")}`,
+    MEDIA_DIR: mediaDir,
+    TOOLS_DIR: toolsDir,
+    FFMPEG_PATH: fs.existsSync(bundledFfmpeg) ? bundledFfmpeg : "ffmpeg",
+    FFPROBE_PATH: fs.existsSync(bundledFfprobe) ? bundledFfprobe : "ffprobe",
+  };
+
+  backendProcess = spawn(backendExe, [], {
+    cwd: path.dirname(backendExe),
+    env,
+    windowsHide: true,
+    stdio: "ignore",
+  });
+
+  let exitedEarly = false;
+  backendProcess.once("exit", () => {
+    exitedEarly = true;
+    backendProcess = null;
+  });
+
+  const healthUrl = `${activeBackendUrl}/api/v1/health`;
+  const deadline = Date.now() + 40_000;
+  while (Date.now() < deadline) {
+    if (exitedEarly) break;
+    if (await httpGetOk(healthUrl, 1200)) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  const logPath = path.join(userDataDir, "logs", "backend.log");
+  const res = await dialog.showMessageBox({
+    type: "error",
+    title: "Không khởi động được Backend",
+    message: "Dịch vụ nền Anhtonton Studio không phản hồi sau 40 giây.",
+    detail: `Kiểm tra file log tại:\n${logPath}`,
+    buttons: ["Mở file log", "Đóng"],
+    defaultId: 0,
+  });
+  if (res.response === 0 && fs.existsSync(logPath)) {
+    shell.showItemInFolder(logPath);
+  }
+  return false;
+}
+
+function killBackendProcessTree(): void {
+  const proc = backendProcess;
+  backendProcess = null;
+  if (!proc || !proc.pid) return;
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } else {
+      proc.kill("SIGTERM");
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    registerIpcHandlers();
+
+    if (app.isPackaged) {
+      splashWindow = createSplashWindow();
+      const ok = await startPackagedBackend();
+      if (splashWindow && !splashWindow.isDestroyed()) {
+        splashWindow.close();
+      }
+      splashWindow = null;
+      if (!ok) {
+        killBackendProcessTree();
+        app.quit();
+        return;
+      }
+    }
+
+    createMainWindow();
+
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      }
+    });
+  });
+
+  app.on("before-quit", (event) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    event.preventDefault();
+    void (async () => {
+      // Auto-save workspace_db.json into Google Drive sync folder if enabled (fast <0.5s)
+      await httpPostBestEffort(`${activeBackendUrl}/api/v1/sync/save?reason=exit&if_auto=true`, 3000);
+      killBackendProcessTree();
+      app.quit();
+    })();
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
+}

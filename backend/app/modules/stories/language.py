@@ -94,20 +94,9 @@ async def _google_translate_fallback(text: str, target_lang: str = "en") -> str:
     return text
 
 
-async def translate_batch_to_english(
-    texts: list[str],
-    *,
-    agy_helper: Any | None = None,
-    use_ai: bool = True,
-    model: str | None = None,
-) -> list[str]:
+async def translate_batch_to_english(texts: list[str]) -> list[str]:
     if not texts:
         return []
-
-    if use_ai and agy_helper is not None:
-        ai_translated = await agy_helper.translate_batch_to_english(texts, model=model)
-        if ai_translated and len(ai_translated) == len(texts):
-            return ai_translated
 
     # Best-effort fallback preserving paragraph order
     out: list[str] = []

@@ -69,8 +69,8 @@ Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo m
 ## 4. Bảo mật & Dữ liệu cục bộ
 
 - **Cấm tuyệt đối** commit file `.env`, file cơ sở dữ liệu (`*.db`, `*.db-wal`, `*.db-shm`), Facebook Token thật, mật khẩu, hoặc file video dung lượng lớn.
-- Mọi Facebook System User Token / Page Access Token phải được mã hóa qua `backend/app/core/security.py` trước khi lưu xuống SQLite.
-- Luôn ẩn (mask) token trong log và API response (dùng `mask_secret()`).
+- Ứng dụng dùng cá nhân trên nhiều máy Windows (đồng bộ qua thư mục Google Drive cục bộ): Token Facebook / BM / CMS được lưu trực tiếp dạng plaintext trong SQLite cục bộ và file đồng bộ cá nhân qua `backend/app/core/security.py` (không khóa theo Windows Keyring từng máy).
+- Vẫn luôn ẩn (mask) token trong log và API response (dùng `mask_secret()`).
 - Khi cần thêm biến môi trường mới, luôn cập nhật `backend/.env.example` và `README.md`.
 
 ---
