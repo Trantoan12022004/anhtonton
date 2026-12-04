@@ -1240,3 +1240,188 @@ def test_yieldstudio_zaply_sitemap_cluster_and_og_title_guard(tmp_path: Path) ->
             assert "Rebecca Bennett" in all_txt
     finally:
         app.dependency_overrides.clear()
+
+
+def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after_fix(tmp_path: Path):
+    broken_url_1 = "https://broken-site.example/story-a/chapter-1"
+    broken_url_2 = "https://broken-site.example/story-b/chapter-1"
+
+    fetcher = FakeFetcher({})  # Every URL raises StoryFetchError 404
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, _ = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+
+            # 1st failed scrape -> creates 1 unfixed scrape_error issue
+            r1 = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": broken_url_1, "delay_seconds": 0.0},
+            )
+            assert r1.status_code == 202
+            assert r1.json()["status"] == "failed"
+
+            issues_res = client.get("/api/v1/stories/site-issues")
+            assert issues_res.status_code == 200
+            payload = issues_res.json()
+            assert payload["stats"]["total"] == 1
+            assert payload["stats"]["unfixed"] == 1
+            assert payload["stats"]["scrape_error_unfixed"] == 1
+            issue = payload["items"][0]
+            assert issue["domain"] == "broken-site.example"
+            assert issue["sample_url"] == broken_url_1
+            assert issue["issue_type"] == "scrape_error"
+            assert issue["source_mode"] == "manual"
+            assert issue["occurrence_count"] == 1
+            assert issue["is_fixed"] is False
+            assert "404" in (issue["error_message"] or "")
+
+            # 2nd failed scrape on same domain while still unfixed -> deduplicates & increments occurrence_count
+            r2 = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": broken_url_2, "delay_seconds": 0.0},
+            )
+            assert r2.status_code == 202
+            assert r2.json()["status"] == "failed"
+
+            issues_res2 = client.get("/api/v1/stories/site-issues?status=unfixed")
+            assert issues_res2.status_code == 200
+            items2 = issues_res2.json()["items"]
+            assert len(items2) == 1
+            assert items2[0]["id"] == issue["id"]
+            assert items2[0]["occurrence_count"] == 2
+            assert items2[0]["sample_url"] == broken_url_2
+
+            # Mark issue as fixed with fix_note
+            fix_res = client.patch(
+                f"/api/v1/stories/site-issues/{issue['id']}",
+                json={"is_fixed": True, "fix_note": "Added custom parser in parsers.py"},
+            )
+            assert fix_res.status_code == 200
+            fixed_item = fix_res.json()
+            assert fixed_item["is_fixed"] is True
+            assert fixed_item["fixed_at"] is not None
+            assert fixed_item["fix_note"] == "Added custom parser in parsers.py"
+
+            # Verify stats after fix
+            after_fix = client.get("/api/v1/stories/site-issues?status=unfixed").json()
+            assert after_fix["stats"]["unfixed"] == 0
+            assert after_fix["stats"]["fixed"] == 1
+            assert len(after_fix["items"]) == 0
+
+            # Regression: site fails again after being marked fixed -> creates a NEW unfixed record
+            r3 = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": broken_url_1, "delay_seconds": 0.0},
+            )
+            assert r3.status_code == 202
+            after_reg = client.get("/api/v1/stories/site-issues").json()
+            assert after_reg["stats"]["total"] == 2
+            assert after_reg["stats"]["unfixed"] == 1
+            assert after_reg["stats"]["fixed"] == 1
+            assert after_reg["items"][0]["is_fixed"] is False
+            assert after_reg["items"][0]["id"] != issue["id"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp_path: Path):
+    import asyncio
+    from app.modules.stories import service as stories_service
+    from app.modules.stories.schemas import StoryScrapeRequest
+
+    fetcher = FakeFetcher({})
+    agy = FakeAgyHelper()
+    cms = FakeCmsClient()
+    client, testing_session = _build_test_client(fetcher, agy, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "story_output_dir": str(tmp_path / "story"),
+                    "ai_enabled": False,
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+
+            # 1. User reports missing chapters from manual scrape
+            rep1 = client.post(
+                "/api/v1/stories/site-issues",
+                json={
+                    "url": "https://partial-site.example/novel/ch-1",
+                    "issue_type": "missing_chapters",
+                    "source_mode": "manual",
+                    "story_title": "Incomplete Novel",
+                    "parser_used": "universal",
+                    "scraped_chapters": 3,
+                    "expected_chapters": 12,
+                    "user_note": "Stops at chapter 3 because Next button uses onclick",
+                },
+            )
+            assert rep1.status_code == 201, rep1.text
+            d1 = rep1.json()
+            assert d1["domain"] == "partial-site.example"
+            assert d1["issue_type"] == "missing_chapters"
+            assert d1["source_mode"] == "manual"
+            assert d1["scraped_chapters"] == 3
+            assert d1["expected_chapters"] == 12
+            assert d1["is_fixed"] is False
+
+            # 2. Simulate Auto Pipeline scrape failure (source_mode="auto", auto_item_id=77)
+            with testing_session() as db:
+                st = stories_service.create_scrape_record(
+                    db,
+                    StoryScrapeRequest(url="https://auto-broken.example/book/1", delay_seconds=0.0),
+                )
+                story_id = st.id
+
+            asyncio.run(
+                stories_service.run_scrape_job_by_id(
+                    story_id,
+                    StoryScrapeRequest(url="https://auto-broken.example/book/1", delay_seconds=0.0),
+                    fetcher,
+                    agy,
+                    session_factory=testing_session,
+                    source_mode="auto",
+                    auto_item_id=77,
+                )
+            )
+
+            # Filter by source_mode=auto
+            auto_list = client.get("/api/v1/stories/site-issues?source_mode=auto").json()
+            assert len(auto_list["items"]) == 1
+            assert auto_list["items"][0]["domain"] == "auto-broken.example"
+            assert auto_list["items"][0]["issue_type"] == "scrape_error"
+            assert auto_list["items"][0]["source_mode"] == "auto"
+            assert auto_list["items"][0]["auto_item_id"] == 77
+            assert auto_list["stats"]["unfixed"] == 2
+            assert auto_list["stats"]["missing_chapters_unfixed"] == 1
+            assert auto_list["stats"]["scrape_error_unfixed"] == 1
+
+            # Filter by issue_type=missing_chapters and search query
+            miss_list = client.get(
+                "/api/v1/stories/site-issues?issue_type=missing_chapters&q=partial-site"
+            ).json()
+            assert len(miss_list["items"]) == 1
+            assert miss_list["items"][0]["id"] == d1["id"]
+
+            # Delete issue
+            del_res = client.delete(f"/api/v1/stories/site-issues/{d1['id']}")
+            assert del_res.status_code == 204
+            remaining = client.get("/api/v1/stories/site-issues").json()
+            assert remaining["stats"]["total"] == 1
+    finally:
+        app.dependency_overrides.clear()

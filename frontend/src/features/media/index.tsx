@@ -35,7 +35,7 @@ type StudioSection =
   | { kind: "folder"; folderId: number }
   | { kind: "dir_path"; dirPath: string }
   | { kind: "reels_downloader" }
-  | { kind: "story_scraper" }
+  | { kind: "story_scraper"; tab?: "scraper" | "site_issues" }
   | { kind: "capcut_filters" }
   | { kind: "studio_editor" }
   | { kind: "batch_option1" }
@@ -432,6 +432,7 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
             <AutoPipelineRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
+              onOpenSiteIssues={() => setSection({ kind: "story_scraper", tab: "site_issues" })}
             />
           ) : section?.kind === "batch_option1" ? (
             <BatchPresetRunner
@@ -445,7 +446,7 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
           ) : section?.kind === "api_docs" ? (
             <MediaApiDocsView />
           ) : section?.kind === "story_scraper" ? (
-            <StoryScraperView />
+            <StoryScraperView initialTab={section.tab ?? "scraper"} />
           ) : section?.kind === "reels_downloader" ? (
             <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
           ) : section?.kind === "dir_path" ? (

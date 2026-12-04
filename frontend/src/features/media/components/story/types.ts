@@ -202,3 +202,65 @@ export interface StoryScrapeAndPublishResult {
   progress_message: string | null;
   error_message: string | null;
 }
+
+export type StorySiteIssueType = "scrape_error" | "missing_chapters";
+export type StorySiteSourceMode = "manual" | "auto";
+
+export interface StorySiteIssue {
+  id: number;
+  domain: string;
+  sample_url: string;
+  issue_type: StorySiteIssueType | string;
+  source_mode: StorySiteSourceMode | string;
+  story_id: number | null;
+  auto_item_id: number | null;
+  story_title: string | null;
+  parser_used: string | null;
+  scraped_chapters: number | null;
+  expected_chapters: number | null;
+  error_message: string | null;
+  user_note: string | null;
+  occurrence_count: number;
+  is_fixed: boolean;
+  fixed_at: string | null;
+  fix_note: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StorySiteIssueStats {
+  total: number;
+  unfixed: number;
+  fixed: number;
+  scrape_error_unfixed: number;
+  missing_chapters_unfixed: number;
+}
+
+export interface StorySiteIssueList {
+  items: StorySiteIssue[];
+  stats: StorySiteIssueStats;
+}
+
+export interface StorySiteIssueCreatePayload {
+  url?: string | null;
+  issue_type?: StorySiteIssueType;
+  source_mode?: StorySiteSourceMode;
+  story_id?: number | null;
+  auto_item_id?: number | null;
+  story_title?: string | null;
+  parser_used?: string | null;
+  scraped_chapters?: number | null;
+  expected_chapters?: number | null;
+  error_message?: string | null;
+  user_note?: string | null;
+}
+
+export interface StorySiteIssueUpdatePayload {
+  is_fixed?: boolean;
+  fix_note?: string | null;
+  user_note?: string | null;
+  expected_chapters?: number | null;
+  clear_expected_chapters?: boolean;
+}
