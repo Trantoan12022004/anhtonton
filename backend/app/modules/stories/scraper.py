@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import httpx
+from bs4 import BeautifulSoup
 
 from app.modules.stories.language import detect_language, translate_batch_to_english
 from app.modules.stories.parsers import (
@@ -40,7 +41,9 @@ class StoryFetchError(Exception):
 
 
 class StoryHttpFetcher:
-    async def fetch_html(self, url: str, *, retries: int = 3, delay_seconds: float = 0.4) -> str:
+    async def fetch_html_with_final_url(
+        self, url: str, *, retries: int = 3, delay_seconds: float = 0.4
+    ) -> tuple[str, str]:
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
             try:
@@ -61,7 +64,7 @@ class StoryHttpFetcher:
                     raise StoryFetchError(
                         "Trang nguồn đang bật màn hình kiểm tra Cloudflare/Anti-bot nên không thể tải tự động."
                     )
-                return html
+                return html, str(resp.url)
             except StoryFetchError as exc:
                 last_err = exc
                 if "Cloudflare" in str(exc):
@@ -73,6 +76,12 @@ class StoryHttpFetcher:
                 await asyncio.sleep(max(0.2, delay_seconds * attempt))
 
         raise last_err or StoryFetchError(f"Không thể tải HTML từ {url}")
+
+    async def fetch_html(self, url: str, *, retries: int = 3, delay_seconds: float = 0.4) -> str:
+        html, _final_url = await self.fetch_html_with_final_url(
+            url, retries=retries, delay_seconds=delay_seconds
+        )
+        return html
 
     async def download_image(self, url: str, dest_dir: Path, stem: str) -> Path | None:
         try:
@@ -204,6 +213,184 @@ def save_story_files_to_disk(
     )
 
 
+_JS_REDIRECT_RE = re.compile(
+    r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]"""
+    r"""|(?:window\.)?location\.(?:replace|assign)\(\s*['"]([^'"]+)['"]\s*\)""",
+    re.IGNORECASE,
+)
+_META_REFRESH_RE = re.compile(
+    r"""<meta[^>]+http-equiv\s*=\s*['"]?refresh['"]?[^>]+content\s*=\s*['"][^'"]*url\s*=\s*([^'">\s]+)""",
+    re.IGNORECASE,
+)
+_GENERIC_SLUG_SEGMENTS = {"blog", "story", "stories", "posts", "post", "chapter", "chapters", "read", "article"}
+_STOPWORD_SLUG_TOKENS = {"the", "and", "for", "with", "that", "this", "from", "was", "are", "his", "her"}
+
+
+async def _fetch_html_and_url(
+    fetcher: StoryHttpFetcher,
+    url: str,
+    *,
+    retries: int = 3,
+    delay_seconds: float = 0.4,
+) -> tuple[str, str]:
+    fn = getattr(fetcher, "fetch_html_with_final_url", None)
+    if callable(fn):
+        return await fn(url, retries=retries, delay_seconds=delay_seconds)
+    html = await fetcher.fetch_html(url, retries=retries, delay_seconds=delay_seconds)
+    return html, url
+
+
+def _extract_js_or_meta_redirect(html: str, base_url: str) -> str | None:
+    """Detect lightweight JS/meta redirect shims (e.g. window.location.href='...') on thin pages."""
+    if not html or len(html) >= 8000:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.find_all(["script", "style", "noscript"]):
+        tag.decompose()
+    visible_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    if len(visible_text) >= 120:
+        return None
+
+    candidate: str | None = None
+    m_js = _JS_REDIRECT_RE.search(html)
+    if m_js:
+        candidate = (m_js.group(1) or m_js.group(2) or "").strip()
+    if not candidate:
+        m_meta = _META_REFRESH_RE.search(html)
+        if m_meta:
+            candidate = m_meta.group(1).strip()
+    if not candidate:
+        return None
+
+    resolved = urljoin(base_url, candidate)
+    parsed = urlparse(resolved)
+    if parsed.scheme in ("http", "https") and parsed.netloc and resolved != base_url:
+        return resolved
+    return None
+
+
+def _extract_slug_fragment_from_url(url: str) -> str:
+    path = urlparse(url).path or ""
+    raw_segments = [seg.strip() for seg in path.split("/") if seg.strip()]
+    cleaned_segments: list[str] = []
+    for seg in raw_segments:
+        s = re.sub(r"(\.\.\.|…)+", "", seg).strip("-_ .")
+        if not s or s.lower() in _GENERIC_SLUG_SEGMENTS:
+            continue
+        cleaned_segments.append(s.lower())
+    if not cleaned_segments:
+        return ""
+    frag = cleaned_segments[-1]
+    alnum_count = len(re.sub(r"[^a-z0-9]", "", frag))
+    return frag if alnum_count >= 6 else ""
+
+
+def _score_sitemap_url_against_slug(candidate_url: str, frag: str) -> int:
+    path = (urlparse(candidate_url).path or "").rstrip("/")
+    if not path:
+        return 0
+    cand_slug = path.rsplit("/", 1)[-1].lower()
+    if not cand_slug:
+        return 0
+    if cand_slug == frag:
+        return 100
+    if cand_slug.startswith(frag + "-") or cand_slug.startswith(frag):
+        return 90
+    if frag in cand_slug:
+        return 75
+    frag_tokens = [t for t in frag.split("-") if len(t) >= 3 and t not in _STOPWORD_SLUG_TOKENS]
+    cand_tokens = set(cand_slug.split("-"))
+    if len(frag_tokens) >= 3:
+        hits = sum(1 for t in frag_tokens if t in cand_tokens)
+        if hits / len(frag_tokens) >= 0.75:
+            return 65
+    return 0
+
+
+async def _resolve_truncated_url_via_sitemap(
+    url: str,
+    fetcher: StoryHttpFetcher,
+    *,
+    delay_seconds: float = 0.4,
+) -> str | None:
+    """Resolve Facebook-truncated URLs (e.g. /.../her-dance-silenced) using robots.txt & XML sitemaps."""
+    frag = _extract_slug_fragment_from_url(url)
+    if not frag:
+        return None
+
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    sitemap_queue: list[str] = []
+    seen_sitemaps: set[str] = set()
+
+    # 1. Probe robots.txt for Sitemap directives
+    try:
+        robots_txt, robots_final = await _fetch_html_and_url(
+            fetcher, f"{origin}/robots.txt", retries=1, delay_seconds=delay_seconds
+        )
+        for m in re.finditer(r"(?im)^\s*Sitemap:\s*(\S+)", robots_txt):
+            sm_url = urljoin(robots_final, m.group(1).strip())
+            if sm_url not in sitemap_queue:
+                sitemap_queue.append(sm_url)
+    except StoryFetchError:
+        pass
+
+    for fallback_path in ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-posts.xml", "/post-sitemap.xml"):
+        cand = f"{origin}{fallback_path}"
+        if cand not in sitemap_queue:
+            sitemap_queue.append(cand)
+
+    best_score = 0
+    best_url: str | None = None
+    best_slug_len = 10**9
+    child_fetches = 0
+
+    while sitemap_queue:
+        sm_url = sitemap_queue.pop(0)
+        if sm_url in seen_sitemaps:
+            continue
+        seen_sitemaps.add(sm_url)
+        try:
+            xml_text, _ = await _fetch_html_and_url(
+                fetcher, sm_url, retries=1, delay_seconds=delay_seconds
+            )
+        except StoryFetchError:
+            continue
+
+        locs = [loc.strip() for loc in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", xml_text, re.IGNORECASE)]
+        if not locs:
+            continue
+
+        if "<sitemapindex" in xml_text.lower():
+            prioritized = sorted(
+                locs,
+                key=lambda u: (
+                    0 if any(k in u.lower() for k in ("post", "blog", "story", "article")) else 1,
+                    u,
+                ),
+            )
+            for child in prioritized:
+                if child not in seen_sitemaps and child not in sitemap_queue and child_fetches < 6:
+                    sitemap_queue.append(child)
+                    child_fetches += 1
+            continue
+
+        for cand_loc in locs:
+            score = _score_sitemap_url_against_slug(cand_loc, frag)
+            if score < 65:
+                continue
+            cand_slug_len = len((urlparse(cand_loc).path or "").rstrip("/").rsplit("/", 1)[-1])
+            if score > best_score or (score == best_score and cand_slug_len < best_slug_len):
+                best_score = score
+                best_url = cand_loc
+                best_slug_len = cand_slug_len
+
+        if best_score >= 90:
+            break
+
+    return best_url
+
+
 async def scrape_full_story(
     *,
     url: str,
@@ -221,19 +408,72 @@ async def scrape_full_story(
             on_progress(msg)
 
     _report("Đang tải trang nguồn ban đầu...")
-    first_html = await fetcher.fetch_html(url, delay_seconds=delay_seconds)
-    cleaned_url = clean_entry_url(url)
-    html_cache: dict[str, str] = {url: first_html, cleaned_url: first_html}
+    raw_path = urlparse(url).path or ""
+    looks_truncated = "..." in raw_path or "…" in raw_path
+    effective_url = url
+    first_html = ""
+    fetch_err: StoryFetchError | None = None
+
+    try:
+        first_html, final_url = await _fetch_html_and_url(
+            fetcher, url, delay_seconds=delay_seconds
+        )
+        effective_url = final_url or url
+    except StoryFetchError as exc:
+        fetch_err = exc
+
+    redirected_to_root = (
+        fetch_err is None
+        and bool(raw_path.strip("/"))
+        and urlparse(effective_url).path.strip("/") == ""
+    )
+    is_recoverable_http_err = fetch_err is not None and any(
+        code in str(fetch_err) for code in ("HTTP 403", "HTTP 404", "HTTP 410", "404:")
+    )
+
+    if looks_truncated or is_recoverable_http_err or redirected_to_root:
+        _report("Link bị rút gọn hoặc lỗi — đang dò tìm URL gốc trong sitemap của site...")
+        resolved = await _resolve_truncated_url_via_sitemap(
+            url, fetcher, delay_seconds=delay_seconds
+        )
+        if resolved:
+            _report(f"Đã tìm thấy URL đầy đủ: {resolved}")
+            first_html, final_resolved = await _fetch_html_and_url(
+                fetcher, resolved, delay_seconds=delay_seconds
+            )
+            effective_url = final_resolved or resolved
+            fetch_err = None
+
+    if fetch_err is not None:
+        raise fetch_err
+
+    # Follow thin JS / meta-refresh redirect shims (e.g. lifestoriesai.net -> feji.io)
+    for _ in range(2):
+        js_next = _extract_js_or_meta_redirect(first_html, effective_url)
+        if not js_next:
+            break
+        _report(f"Đang chuyển tiếp tới trang đích ({js_next})...")
+        first_html, final_js = await _fetch_html_and_url(
+            fetcher, js_next, delay_seconds=delay_seconds
+        )
+        effective_url = final_js or js_next
+
+    cleaned_url = clean_entry_url(effective_url)
+    html_cache: dict[str, str] = {
+        url: first_html,
+        effective_url: first_html,
+        cleaned_url: first_html,
+    }
 
     recipe = existing_recipe
 
     # Prefer dedicated built-in parsers over stale saved recipes for supported CMS templates
     if recipe is not None:
-        builtin_meta = parse_story_entry(url, first_html, recipe=None)
+        builtin_meta = parse_story_entry(effective_url, first_html, recipe=None)
         if builtin_meta.parser_name != "universal":
             recipe = None
 
-    meta = parse_story_entry(url, first_html, recipe=recipe)
+    meta = parse_story_entry(effective_url, first_html, recipe=recipe)
     if meta.canonical_url:
         html_cache[meta.canonical_url] = first_html
 

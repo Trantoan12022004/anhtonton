@@ -1370,3 +1370,126 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
             assert remaining["stats"]["total"] == 1
     finally:
         app.dependency_overrides.clear()
+
+
+def test_truncated_url_sitemap_resolution_feji_recommended_strip_and_ch1_prologue(tmp_path: Path):
+    import asyncio
+    from app.modules.stories.parsers import parse_story_entry, split_single_page_parts, ContentElement
+    from app.modules.stories.scraper import scrape_full_story
+
+    truncated_url = "https://dailyhumanity.cafex.biz/.../her-dance-silenced"
+    resolved_url = (
+        "https://dailyhumanity.feji.io/blog/"
+        "her-dance-silenced-the-royal-court-but-the-mark-on-her-gown-terrified-the-prince"
+    )
+    feji_html = """<!DOCTYPE html>
+<html lang="en">
+<head><title>HER DANCE SILENCED THE ROYAL COURT</title></head>
+<body class="theme-inkitt">
+  <article class="inkitt-reader__main">
+    <h1 class="module-article-header__title">HER DANCE SILENCED THE ROYAL COURT</h1>
+    <h2 class="inkitt-reader__chapter-title">1 | HER DANCE SILENCED THE ROYAL COURT</h2>
+    <div class="inkitt-reader__content module-article-content__body">
+      <h1>THE GIRL IN PINK WHO BROKE THE ROYAL CURSE</h1>
+      <p>The entire royal court laughed when she stepped onto the spinning golden platform.</p>
+      <p>Her mother had trained her to balance and dance on moving blades since age seven.</p>
+      <p>When the prince spotted the silver rose mark on her gown, his goblet shattered.</p>
+      <h2>CHAPTER 2: THE KINGDOM BUILT UPON A LIE</h2>
+      <p>Beneath the marble throne lay an ancient iron chest bearing seven kings' seals.</p>
+      <p>The queen had waited twenty years in exile to reclaim what was stolen.</p>
+      <h2>CHAPTER 5: THE TRIAL OF TWO KINGS</h2>
+      <p>The morning after the surrender, the people awoke remembering their true lineage.</p>
+      <p>THE END.</p>
+      <div style="margin-top: 40px; border-top: 1px solid #edeff2cf;">
+        <h2 style="margin-top: 0;">Chapter 3: THE DAUGHTER NOBODY CLAIMED</h2>
+        <div class="recommended-thumbnail"><img src="https://cdn.example/rec.jpg" /></div>
+        <p>Unrelated recommended story text that must be stripped completely.</p>
+      </div>
+    </div>
+  </article>
+</body>
+</html>"""
+
+    pages = {
+        "https://dailyhumanity.cafex.biz/robots.txt": "User-agent: *\nSitemap: https://dailyhumanity.feji.io/sitemap.xml\n",
+        "https://dailyhumanity.feji.io/sitemap.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            "<sitemap><loc>https://dailyhumanity.feji.io/sitemap-pages.xml</loc></sitemap>"
+            "<sitemap><loc>https://dailyhumanity.feji.io/sitemap-posts.xml</loc></sitemap>"
+            "</sitemapindex>"
+        ),
+        "https://dailyhumanity.feji.io/sitemap-posts.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            "<url><loc>https://dailyhumanity.feji.io/blog/unrelated-christmas-story</loc></url>"
+            f"<url><loc>{resolved_url}</loc></url>"
+            "</urlset>"
+        ),
+        resolved_url: feji_html,
+    }
+    fetcher = FakeFetcher(pages)
+    res = asyncio.run(
+        scrape_full_story(
+            url=truncated_url,
+            story_root_dir=tmp_path / "story",
+            fetcher=fetcher,  # type: ignore[arg-type]
+            download_images=False,
+            translate_to_en=False,
+            delay_seconds=0.0,
+        )
+    )
+    assert res["parser_used"] == "feji_inkitt"
+    chapters = res["chapters"]
+    assert len(chapters) == 3
+    assert chapters[0]["chapter_number"] == 1
+    assert "royal court laughed" in chapters[0]["elements"][0]["text"]
+    assert "CHAPTER 2" in chapters[1]["title"].upper()
+    assert "CHAPTER 5" in chapters[2]["title"].upper()
+    all_text = " ".join(
+        el.get("text", "") for ch in chapters for el in ch["elements"]
+    )
+    assert "Unrelated recommended story" not in all_text
+    assert "DAUGHTER NOBODY CLAIMED" not in all_text
+
+    # Single marker ("CHAPTER 2") + meaningful leading Chapter 1 paragraphs must split into 2 chapters
+    single_marker_els = [
+        ContentElement(type="text", text="Opening paragraph of chapter one with enough words."),
+        ContentElement(type="text", text="Second paragraph of chapter one continuing the plot."),
+        ContentElement(type="heading", text="CHAPTER 2: THE NEXT DAY"),
+        ContentElement(type="text", text="Chapter two begins here with full details."),
+    ]
+    split = split_single_page_parts(single_marker_els, "https://example.com/s", "My Story")
+    assert split is not None and len(split) == 2
+    assert "Opening paragraph" in split[0].elements[0].text
+    assert "CHAPTER 2" in split[1].title.upper()
+
+    # JS redirect shim + Quizfoto START button
+    shim_url = "https://lifestoriesai.net/chapter-1-the-veil"
+    dest_url = "https://hotnewdaily.feji.io/blog/chapter-1-the-veil"
+    shim_pages = {
+        shim_url: f'<html><head><title>Redirect</title></head><body><script>window.location.href="{dest_url}";</script></body></html>',
+        dest_url: '<html><body><article><h1>THE VEIL</h1><p>Paragraph 1 of the story.</p><p>Paragraph 2 of the story.</p></article></body></html>',
+    }
+    res_shim = asyncio.run(
+        scrape_full_story(
+            url=shim_url,
+            story_root_dir=tmp_path / "story2",
+            fetcher=FakeFetcher(shim_pages),  # type: ignore[arg-type]
+            download_images=False,
+            translate_to_en=False,
+            delay_seconds=0.0,
+        )
+    )
+    assert len(res_shim["chapters"]) == 1
+    assert "Paragraph 1" in res_shim["chapters"][0]["elements"][0]["text"]
+
+    quizfoto_cover = (
+        '<html><body><h1>She Kicked His Cane</h1>'
+        '<a href="/story/11482/1/she-kicked-his-cane">START</a></body></html>'
+    )
+    q_meta = parse_story_entry(
+        "https://www.quizfoto.com/story-start/11482/she-kicked-his-cane",
+        quizfoto_cover,
+    )
+    assert q_meta.first_chapter_url == "https://www.quizfoto.com/story/11482/1/she-kicked-his-cane"

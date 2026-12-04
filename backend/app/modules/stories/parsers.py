@@ -390,6 +390,31 @@ def _is_article_link_anchor(a_tag: Tag, base_url: str) -> bool:
 def _strip_junk_widgets(container: Tag, base_url: str) -> None:
     total_text_len = max(len(container.get_text(" ", strip=True)), 1)
 
+    # 0. Remove embedded recommendation story blocks (e.g. Feji/Inkitt .recommended-thumbnail appended after THE END.)
+    for thumb in list(container.select(".recommended-thumbnail")):
+        if not isinstance(thumb, Tag) or thumb.parent is None:
+            continue
+        wrapper: Tag | None = None
+        cur: Tag | None = thumb
+        while cur is not None and cur is not container:
+            parent = cur.parent if isinstance(cur.parent, Tag) else None
+            if parent is container:
+                wrapper = cur
+                break
+            if cur.name in ("section", "aside", "article"):
+                wrapper = cur
+                break
+            if cur.name == "div" and (
+                cur.find(["h1", "h2", "h3"]) is not None
+                or "border-top" in str(cur.get("style") or "").lower()
+            ):
+                wrapper = cur
+            cur = parent
+        if wrapper is not None and wrapper is not container and wrapper.parent is not None:
+            wrapper_len = len(re.sub(r"\s+", " ", wrapper.get_text(" ", strip=True)))
+            if wrapper_len < total_text_len * 0.75:
+                wrapper.decompose()
+
     # 1. Remove nested sections/divs that start with or contain a junk widget heading
     #    (e.g. "May you like", "Related Stories", "Share", "Recommended", "Comments")
     candidates = [
@@ -584,10 +609,36 @@ def split_single_page_parts(
                 ch_title = f"Chapter {num}: {sub}" if sub else f"Chapter {num}"
                 split_indices.append((idx, num, ch_title))
 
-    if len(split_indices) < 2:
+    if not split_indices:
+        return None
+
+    first_marker_idx, first_marker_num, _ = split_indices[0]
+    leading = elements[:first_marker_idx] if first_marker_idx > 0 else []
+    leading_text_els = [e for e in leading if e.type in ("text", "quote") and e.text]
+    leading_words = sum(len((e.text or "").split()) for e in leading_text_els)
+    has_meaningful_leading = len(leading_text_els) >= 2 or leading_words >= 30
+
+    if len(split_indices) == 1 and not (first_marker_num >= 2 and has_meaningful_leading):
         return None
 
     chapters: list[ParsedChapter] = []
+    if has_meaningful_leading and (first_marker_num >= 2 or len(split_indices) >= 2):
+        ch1_title = fallback_title or "Chapter 1"
+        ch1_body = leading
+        if leading and leading[0].type == "heading" and leading[0].text and len(leading) > 1:
+            ch1_title = leading[0].text
+            ch1_body = leading[1:]
+        feat1 = next((e.url for e in ch1_body if e.type == "image" and e.url), None)
+        chapters.append(
+            ParsedChapter(
+                chapter_number=1,
+                title=format_chapter_display_title(1, ch1_title),
+                source_url=source_url,
+                elements=ch1_body,
+                featured_image_url=feat1,
+            )
+        )
+
     for i, (start_idx, num, ch_title) in enumerate(split_indices):
         end_idx = split_indices[i + 1][0] if i + 1 < len(split_indices) else len(elements)
         body = elements[start_idx + 1 : end_idx]
@@ -1321,8 +1372,15 @@ def parse_story_entry(
             if not isinstance(a, Tag) or _is_inside_related_widget(a):
                 continue
             label = a.get_text(" ", strip=True).lower()
-            if re.search(r"\b(start reading|read now|leia agora|chapter 1|đọc từ đầu|bắt đầu đọc)\b", label):
-                cand = normalize_url(clean_url, a.get("href") if isinstance(a.get("href"), str) else None)
+            cand = normalize_url(clean_url, a.get("href") if isinstance(a.get("href"), str) else None)
+            is_start_btn = bool(
+                re.search(r"\b(start reading|read now|leia agora|chapter 1|đọc từ đầu|bắt đầu đọc)\b", label)
+            ) or (
+                bool(re.fullmatch(r"start(?:\s+story)?", label))
+                and cand is not None
+                and bool(STORY_ID_CH_RE.search(urlparse(cand).path))
+            )
+            if is_start_btn:
                 if cand and cand.startswith(origin) and cand != clean_url:
                     first_chapter_url = cand
                     chapter_urls = [cand]
