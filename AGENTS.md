@@ -19,22 +19,26 @@ Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo m
 
 ---
 
-## 2. Quy trình Git bắt buộc (Feature Branch Workflow)
+## 2. Quy trình Git & Phát hành 2 kênh (`main` Dev / `release` Production)
 
-1. **Không bao giờ sửa code hoặc commit trực tiếp lên `main`**.
+1. **Không bao giờ sửa code hoặc commit trực tiếp lên `main` hoặc `release`**.
 2. **Không bao giờ tự ý tạo nhánh mới**: trước khi bắt đầu sửa code, Agent phải **đề xuất tạo nhánh mới** (nêu rõ tên nhánh gợi ý) hoặc **đề xuất code tiếp vào nhánh đã có** và **chờ người dùng xác nhận** rồi mới thực hiện `git checkout` / `git checkout -b`.
-3. Sau khi người dùng xác nhận nhánh làm việc:
-   - Nếu tạo nhánh mới từ `main`: đồng bộ `main` mới nhất (`git checkout main && git pull origin main`) rồi tạo theo quy ước:
-     - `feat/<ten-tinh-nang>` — tính năng mới (VD: `feat/fb-pages-auth`, `feat/fanpage-analytics`, `feat/auto-post`, `feat/media-studio`).
+3. **Lưu ý quy ước đặt tên nhánh**:
+   - Tạo nhánh làm việc từ `main`: `git checkout main && git pull origin main`
+     - `feat/<ten-tinh-nang>` — tính năng mới (VD: `feat/fb-pages-auth`, `feat/fanpage-analytics`).
      - `fix/<mo-ta-ngan>` — sửa lỗi.
      - `chore/<mo-ta-ngan>` — cấu hình, nâng cấp thư viện, tài liệu.
+   - **Cấm tạo nhánh dạng `release/...`** vì xung đột tên ref với nhánh `release` cố định.
 4. **Commit message** dùng **Conventional Commits**:
    - `feat(facebook): add encrypted system user token storage`
    - `fix(media): clamp ffmpeg concurrency limit on windows`
    - `chore(init): scaffold electron frontend and fastapi backend`
-5. **Push & Merge**:
-   - Chỉ push nhánh lên `origin` khi tất cả kiểm chứng (build, typecheck, test) đã đạt.
-   - Chỉ merge vào `main` sau khi người dùng review và xác nhận.
+5. **Luồng Push, Build Dev & Phát hành Release**:
+   - Chỉ push nhánh lên `origin` khi tất cả kiểm chứng (Alembic, `pytest`, `typecheck`, `build`) đã đạt.
+   - Chỉ merge nhánh vào `main` sau khi người dùng review và xác nhận:
+     - **Push/merge vào `main`**: CI/CD tự động build bản **Dev** (`AutoReel Studio Dev`, tag `vX.Y.Z-dev.N`, manifest `dev.yml`, chế độ `--prerelease`) để test trước (hỗ trợ nút Update riêng cho kênh `dev`).
+   - Chỉ merge `main` sang `release` khi người dùng báo đã test bản Dev OK và yêu cầu phát hành cho người dùng:
+     - **Push/merge `main` $\rightarrow$ `release`**: CI/CD tự động build bản **Release chính thức** (`AutoReel Studio`, tag `vX.Y.Z`, manifest `latest.yml`, chế độ `--latest`) để cập nhật cho toàn bộ người dùng.
 
 ---
 

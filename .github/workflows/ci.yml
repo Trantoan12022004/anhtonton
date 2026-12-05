@@ -4,15 +4,15 @@ on:
   pull_request:
     branches:
       - main
+      - release
     paths-ignore:
       - "**.md"
       - ".gitignore"
   push:
     branches:
-      - main
-      - "release/**"
       - "feat/**"
       - "fix/**"
+      - "chore/**"
     paths-ignore:
       - "**.md"
       - ".gitignore"
