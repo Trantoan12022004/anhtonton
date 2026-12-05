@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import subprocess
 import sys
 from fastapi.testclient import TestClient
@@ -298,6 +299,10 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
         for ci in content_res["items"]:
             assert ci["origin_mode"] == "option2_auto"
             assert ci["video_exists"] is True
+            assert re.fullmatch(r"\d{8}_\d{6}\.mp4", ci["video_filename"])
+            assert re.fullmatch(r"\d{8}_\d{6}", ci["title"])
+            assert ci["original_video_exists"] is True
+            assert ci["original_stream_url"] is not None
             assert ci["first_chapter_url"] in {
                 "https://cms.example.com/the-hidden-heir-ch-1",
                 "https://manual.example.com/story-2/chapter-1",

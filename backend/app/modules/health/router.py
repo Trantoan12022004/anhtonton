@@ -2,12 +2,41 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.health.schemas import HealthResponse
-from app.modules.health.service import get_health_status
+from app.modules.health.schemas import (
+    ClearCacheResponse,
+    HealthResponse,
+    SystemSettingsOut,
+    SystemSettingsUpdate,
+)
+from app.modules.health.service import (
+    clear_temp_cache,
+    get_health_status,
+    get_system_settings,
+    update_system_settings,
+)
 
 router = APIRouter(prefix="/health", tags=["Health"])
+system_router = APIRouter(prefix="/system", tags=["System Settings"])
 
 
 @router.get("", response_model=HealthResponse)
 def read_health(db: Session = Depends(get_db)) -> HealthResponse:
     return get_health_status(db)
+
+
+@system_router.get("/settings", response_model=SystemSettingsOut)
+def read_system_settings(db: Session = Depends(get_db)) -> SystemSettingsOut:
+    return get_system_settings(db)
+
+
+@system_router.patch("/settings", response_model=SystemSettingsOut)
+def patch_system_settings(
+    payload: SystemSettingsUpdate,
+    db: Session = Depends(get_db),
+) -> SystemSettingsOut:
+    return update_system_settings(db, payload)
+
+
+@system_router.post("/clear-cache", response_model=ClearCacheResponse)
+def post_clear_cache() -> ClearCacheResponse:
+    return clear_temp_cache()

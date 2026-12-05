@@ -675,7 +675,7 @@ async def verify_and_unlock_page(
         post_id = await graph_client.publish_test_post(
             page_token,
             page.fb_page_id,
-            "[Anhtonton Studio] Kiểm tra mở khóa Page",
+            "[AutoReel Studio] Kiểm tra mở khóa Page",
             published=False,
         )
         try:

@@ -114,6 +114,18 @@ def get_allowed_roots(db: Session) -> list[Path]:
         for vp in content_video_paths:
             if vp:
                 roots.append(Path(vp).parent)
+        original_video_paths = (
+            db.execute(
+                select(ContentItem.original_video_path)
+                .where(ContentItem.original_video_path.is_not(None))
+                .distinct()
+            )
+            .scalars()
+            .all()
+        )
+        for op in original_video_paths:
+            if op:
+                roots.append(Path(op).parent)
         sample_video_paths = (
             db.execute(
                 select(ContentSource.sample_video_path)

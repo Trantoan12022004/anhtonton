@@ -16,7 +16,7 @@ from app.modules.content import models as _content_models  # noqa: F401
 from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
-from app.modules.health.router import router as health_router
+from app.modules.health.router import router as health_router, system_router
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
 from app.modules.stories import models as _stories_models  # noqa: F401
@@ -75,6 +75,7 @@ def create_app() -> FastAPI:
     )
 
     application.include_router(health_router, prefix="/api/v1")
+    application.include_router(system_router, prefix="/api/v1")
     application.include_router(facebook_router, prefix="/api/v1")
     application.include_router(analytics_router, prefix="/api/v1")
     application.include_router(autopost_router, prefix="/api/v1")

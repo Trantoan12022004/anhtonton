@@ -35,7 +35,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "Anhtonton Studio"
+    app_name: str = "AutoReel Studio"
     app_version: str = "0.1.0"
     app_env: str = "development"
     api_host: str = "127.0.0.1"
@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     default_expected_tokens_per_page: int = 1
     story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     encryption_key: str | None = None
+
+    def model_post_init(self, __context: object) -> None:
+        if not self.app_name or self.app_name.strip() == "Anhtonton Studio":
+            object.__setattr__(self, "app_name", "AutoReel Studio")
 
     @property
     def resolved_app_data_root(self) -> Path:

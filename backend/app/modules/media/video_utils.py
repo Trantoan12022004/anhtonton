@@ -1,9 +1,11 @@
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import secrets
 import subprocess
 from typing import Any
 
@@ -237,3 +239,29 @@ def sanitize_filename(new_name: str, fallback_ext: str) -> str:
     if not Path(cleaned).suffix:
         cleaned = f"{cleaned}{fallback_ext}"
     return cleaned
+
+
+def generate_dated_random_video_stem(
+    target_dir: Path,
+    *,
+    ext: str = ".mp4",
+    reserved: set[str] | None = None,
+) -> str:
+    """Generate a collision-free video filename stem formatted as YYYYMMDD_<6 random digits>."""
+    date_part = datetime.now().strftime("%Y%m%d")
+    normalized_ext = ext if ext.startswith(".") else f".{ext}"
+    for _ in range(100):
+        rand_num = secrets.randbelow(900000) + 100000
+        stem = f"{date_part}_{rand_num}"
+        cand = (target_dir / f"{stem}{normalized_ext}").resolve()
+        cand_key = str(cand).lower()
+        if reserved is not None and cand_key in reserved:
+            continue
+        if not cand.exists():
+            if reserved is not None:
+                reserved.add(cand_key)
+            return stem
+    fallback_stem = f"{date_part}_{secrets.randbelow(90000000) + 10000000}"
+    if reserved is not None:
+        reserved.add(str((target_dir / f"{fallback_stem}{normalized_ext}").resolve()).lower())
+    return fallback_stem

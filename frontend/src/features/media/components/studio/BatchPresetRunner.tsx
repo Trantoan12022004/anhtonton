@@ -31,6 +31,7 @@ import {
   fetchBatchRenderJobDetail,
   fetchBatchRenderJobs,
   fetchStudioPresets,
+  fetchStudioSettings,
   startBatchRenderJob,
 } from "./api";
 import type { BatchRenderItem, BatchRenderJob, StudioPresetItem } from "./types";
@@ -57,6 +58,7 @@ export function BatchPresetRunner({
 
   const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
   const [maxConcurrency, setMaxConcurrency] = useState<number>(2);
+  const [concurrencySynced, setConcurrencySynced] = useState(false);
 
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [previewState, setPreviewState] = useState<{
@@ -98,6 +100,18 @@ export function BatchPresetRunner({
     queryKey: ["studio-presets"],
     queryFn: fetchStudioPresets,
   });
+
+  const studioSettingsQuery = useQuery({
+    queryKey: ["studio-settings"],
+    queryFn: fetchStudioSettings,
+  });
+
+  useEffect(() => {
+    if (!concurrencySynced && studioSettingsQuery.data?.max_concurrent_video_jobs) {
+      setMaxConcurrency(Math.max(1, Math.min(4, studioSettingsQuery.data.max_concurrent_video_jobs)));
+      setConcurrencySynced(true);
+    }
+  }, [concurrencySynced, studioSettingsQuery.data]);
 
   const jobsQuery = useQuery({
     queryKey: ["studio-batch-jobs"],
@@ -671,7 +685,9 @@ export function BatchPresetRunner({
             className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
           >
             <option value={1}>1 luồng (An toàn GPU)</option>
-            <option value={2}>2 luồng song song (Nhanh)</option>
+            <option value={2}>2 luồng song song</option>
+            <option value={3}>3 luồng song song (Khỏe)</option>
+            <option value={4}>4 luồng song song (Tối đa)</option>
           </select>
 
           <button

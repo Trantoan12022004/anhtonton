@@ -182,8 +182,8 @@ jobs:
           $ver = "${{ steps.version.outputs.next_version }}"
           $tag = "${{ steps.version.outputs.next_tag }}"
           $notesFile = "${{ steps.version.outputs.notes_file }}"
-          $installer = "release/Anhtonton-Studio-Setup-$ver.exe"
-          $blockmap = "release/Anhtonton-Studio-Setup-$ver.exe.blockmap"
+          $installer = "release/AutoReel-Studio-Setup-$ver.exe"
+          $blockmap = "release/AutoReel-Studio-Setup-$ver.exe.blockmap"
           $latestYml = "release/latest.yml"
 
           foreach ($asset in @($installer, $blockmap, $latestYml)) {
@@ -194,5 +194,5 @@ jobs:
 
           gh release create $tag $installer $blockmap $latestYml `
             --target "$env:GITHUB_SHA" `
-            --title "Anhtonton Studio $tag" `
+            --title "AutoReel Studio $tag" `
             --notes-file $notesFile

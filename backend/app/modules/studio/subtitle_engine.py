@@ -114,7 +114,7 @@ def build_ass_content(
 
     header = (
         "[Script Info]\n"
-        "Title: Anhtonton Studio Auto Subtitles\n"
+        "Title: AutoReel Studio Auto Subtitles\n"
         "ScriptType: v4.00+\n"
         "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n"

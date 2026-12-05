@@ -19,6 +19,7 @@ from app.modules.media.downloader import (
     VideoDownloader,
     get_video_downloader,
 )
+from app.modules.media.video_utils import generate_dated_random_video_stem
 from app.modules.stories import service as stories_service
 from app.modules.stories.models import ScrapedStory
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
@@ -440,10 +441,11 @@ async def _run_item_from_stage(
                 _live_auto_progress[item_id] = (mapped, f"Đang tải video Reels ({int(pct)}%)...")
 
             try:
+                dl_stem = generate_dated_random_video_stem(downloads_dir, ext=".mp4")
                 dl_res = await downloader.download_highest_quality(
                     url=reels_url,
                     output_dir=downloads_dir,
-                    stem_name=f"reel_{idx_num:02d}",
+                    stem_name=dl_stem,
                     on_progress=_on_dl_progress,
                 )
             except (VideoDownloadError, Exception) as exc:
@@ -686,16 +688,8 @@ async def _run_item_from_stage(
                             for w in subtitle_cache[spec.subtitle_model]
                         ]
 
-                    preset_slug = slugify_filter(preset_name, 28) or f"preset-{pid}"
-                    out_file = (
-                        out_dir / f"reel_{idx_num:02d}__{preset_slug}.mp4"
-                    ).resolve()
-                    suffix = 2
-                    while out_file.exists():
-                        out_file = (
-                            out_dir / f"reel_{idx_num:02d}__{preset_slug}_{suffix}.mp4"
-                        ).resolve()
-                        suffix += 1
+                    out_stem = generate_dated_random_video_stem(out_dir, ext=".mp4")
+                    out_file = (out_dir / f"{out_stem}.mp4").resolve()
 
                     def _on_render_progress(pct: float, msg: str, bp=base_pct, sp=span_pct, pn=preset_name) -> None:
                         mapped = bp + (pct / 100.0) * sp
@@ -721,8 +715,9 @@ async def _run_item_from_stage(
                             db_save,
                             ContentItemCreate(
                                 source_id=content_source_id,
-                                title=f"{story_title} · {preset_name}"[:255],
+                                title=out_stem,
                                 video_path=str(render_res.output_path.resolve()),
+                                original_video_path=str(src_video.resolve()),
                                 caption=final_cap,
                                 first_chapter_url=first_ch_url,
                                 source_reels_url=reels_url,

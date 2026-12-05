@@ -8,6 +8,7 @@ export interface StudioSettings {
   nvenc_available: boolean;
   whisper_model_default: string;
   use_nvenc: boolean;
+  max_concurrent_video_jobs: number;
   updated_at: string;
 }
 

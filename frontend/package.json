@@ -2,7 +2,7 @@
   "name": "anhtonton-frontend",
   "version": "0.1.0",
   "private": true,
-  "description": "Anhtonton Studio Desktop UI (Electron + React + Vite + TypeScript)",
+  "description": "AutoReel Studio - Windows Desktop App",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:vite": "vite --host 127.0.0.1 --port 5173",

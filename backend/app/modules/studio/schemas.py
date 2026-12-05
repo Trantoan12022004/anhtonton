@@ -19,6 +19,7 @@ class StudioSettingsOut(BaseModel):
     nvenc_available: bool = False
     whisper_model_default: str = "small.en"
     use_nvenc: bool = True
+    max_concurrent_video_jobs: int = 2
     updated_at: datetime
 
 
@@ -27,6 +28,7 @@ class StudioSettingsUpdate(BaseModel):
     realesrgan_bin_path: str | None = None
     whisper_model_default: WhisperModelLiteral | None = None
     use_nvenc: bool | None = None
+    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=4)
 
 
 class ColorFilterOut(BaseModel):
@@ -258,7 +260,7 @@ class TestRenderJobOut(BaseModel):
 class BatchRenderCreateRequest(BaseModel):
     video_paths: list[str] = Field(..., min_length=1)
     preset_ids: list[int] = Field(..., min_length=1)
-    max_concurrency: int = Field(default=2, ge=1, le=2)
+    max_concurrency: int | None = Field(default=None, ge=1, le=4)
 
 
 class BatchRenderItemOut(BaseModel):

@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import subprocess
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -143,6 +144,12 @@ def test_option1_batch_2_videos_x_2_presets_creates_4_videos_and_4_content_items
             assert ci["batch_id"] == job["batch_slug"]
             assert ci["video_exists"] is True
             assert ci["preset_name"] in {"Preset Alpha", "Preset Beta"}
+            assert re.fullmatch(r"\d{8}_\d{6}\.mp4", ci["video_filename"])
+            assert re.fullmatch(r"\d{8}_\d{6}", ci["title"])
+            assert ci["original_video_exists"] is True
+            assert ci["original_stream_url"] is not None
+            orig_stream = client.get(ci["original_stream_url"], headers={"Range": "bytes=0-255"})
+            assert orig_stream.status_code == 206
 
         # List & delete batch job history (must preserve Content items & output files)
         jobs_list = client.get("/api/v1/studio/jobs/batch").json()

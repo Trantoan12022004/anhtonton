@@ -89,6 +89,7 @@ def get_studio_settings_out(db: Session) -> StudioSettingsOut:
         nvenc_available=is_nvenc_available(cfg.ffmpeg_path),
         whisper_model_default=row.whisper_model_default or "small.en",
         use_nvenc=bool(row.use_nvenc),
+        max_concurrent_video_jobs=int(row.max_concurrent_video_jobs or 2),
         updated_at=row.updated_at,
     )
 
@@ -104,6 +105,8 @@ def update_studio_settings(db: Session, payload: StudioSettingsUpdate) -> Studio
         row.whisper_model_default = payload.whisper_model_default
     if payload.use_nvenc is not None:
         row.use_nvenc = payload.use_nvenc
+    if payload.max_concurrent_video_jobs is not None:
+        row.max_concurrent_video_jobs = max(1, min(int(payload.max_concurrent_video_jobs), 4))
     db.commit()
     db.refresh(row)
     return get_studio_settings_out(db)

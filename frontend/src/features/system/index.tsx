@@ -1,298 +1,683 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Activity,
   CheckCircle2,
   Cpu,
-  Database,
-  ExternalLink,
-  Film,
+  Download,
+  FileText,
   FolderOpen,
+  Gauge,
+  HardDrive,
+  Info,
+  Loader2,
+  MemoryStick,
+  MonitorCheck,
   RefreshCw,
-  RotateCw,
+  Save,
+  Settings,
+  Sliders,
   Sparkles,
-  XCircle,
+  Trash2,
+  Zap,
 } from "lucide-react";
-import { fetchHealth } from "./api";
-import { getBackendBaseUrl } from "../../shared/api/client";
-import { useAppUpdater } from "../updater/useAppUpdater";
+import { APP_BRAND_NAME } from "../../shared/brand";
+import { formatFileSize } from "../../shared/components/media";
+import type { UpdaterStatus } from "../../shared/types/desktop";
+import { fetchAutoPostSettings, updateAutoPostSettings } from "../autopost/api";
+import { clearSystemCache, fetchSystemSettings, updateSystemSettings } from "./api";
 
-export function SystemOverview() {
-  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
-  const updater = useAppUpdater();
+export interface SystemOverviewUpdaterProps {
+  status: UpdaterStatus;
+  isDesktopAvailable: boolean;
+  checkForUpdates: () => Promise<UpdaterStatus>;
+  downloadUpdate: (autoInstallAfterDownload?: boolean) => Promise<boolean>;
+  quitAndInstall: () => Promise<boolean>;
+}
 
-  const healthQuery = useQuery({
-    queryKey: ["system-health"],
-    queryFn: fetchHealth,
-    refetchInterval: 15000,
-    retry: 1,
+interface SystemOverviewProps {
+  updater?: SystemOverviewUpdaterProps;
+}
+
+export function SystemOverview({ updater }: SystemOverviewProps) {
+  const queryClient = useQueryClient();
+  const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  const settingsQuery = useQuery({
+    queryKey: ["system-settings"],
+    queryFn: fetchSystemSettings,
   });
 
-  const handleOpenSwagger = async () => {
-    const baseUrl = await getBackendBaseUrl();
-    const docsUrl = `${baseUrl}/docs`;
-    if (window.desktopApi) {
-      await window.desktopApi.openInAppBrowser(docsUrl, {
-        title: "Anhtonton Studio — Swagger API",
-        width: 1080,
-        height: 760,
-      });
-    } else {
-      window.open(docsUrl, "_blank", "noopener,noreferrer");
+  const autopostQuery = useQuery({
+    queryKey: ["autopost-settings"],
+    queryFn: fetchAutoPostSettings,
+  });
+
+  // Performance form state
+  const [concurrentJobs, setConcurrentJobs] = useState<number>(2);
+  const [useNvenc, setUseNvenc] = useState<boolean>(true);
+  const [whisperModel, setWhisperModel] = useState<"base.en" | "small.en">("small.en");
+  const [perfDirty, setPerfDirty] = useState(false);
+
+  // Operational Auto Post defaults form state
+  const [cooldownHours, setCooldownHours] = useState<number>(24);
+  const [delayMin, setDelayMin] = useState<number>(15);
+  const [delayMax, setDelayMax] = useState<number>(45);
+  const [hourlyCap, setHourlyCap] = useState<number>(6);
+  const [commentPrefix, setCommentPrefix] = useState<string>("Đọc tiếp tại đây: ");
+  const [opDirty, setOpDirty] = useState(false);
+
+  useEffect(() => {
+    const d = settingsQuery.data;
+    if (d && !perfDirty) {
+      setConcurrentJobs(d.max_concurrent_video_jobs);
+      setUseNvenc(d.use_nvenc);
+      setWhisperModel(d.whisper_model_default === "base.en" ? "base.en" : "small.en");
     }
+  }, [settingsQuery.data, perfDirty]);
+
+  useEffect(() => {
+    const a = autopostQuery.data;
+    if (a && !opDirty) {
+      setCooldownHours(a.default_cooldown_hours);
+      setDelayMin(a.delay_min_seconds);
+      setDelayMax(a.delay_max_seconds);
+      setHourlyCap(a.max_posts_per_token_per_hour);
+      setCommentPrefix(a.default_comment_prefix);
+    }
+  }, [autopostQuery.data, opDirty]);
+
+  const savePerfMutation = useMutation({
+    mutationFn: () =>
+      updateSystemSettings({
+        max_concurrent_video_jobs: concurrentJobs,
+        use_nvenc: useNvenc,
+        whisper_model_default: whisperModel,
+      }),
+    onSuccess: (updated) => {
+      setPerfDirty(false);
+      queryClient.setQueryData(["system-settings"], updated);
+      void queryClient.invalidateQueries({ queryKey: ["studio-settings"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã lưu cài đặt hiệu năng (${updated.max_concurrent_video_jobs} luồng xử lý video).`,
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
+    },
+  });
+
+  const saveOpMutation = useMutation({
+    mutationFn: () =>
+      updateAutoPostSettings({
+        default_cooldown_hours: Math.max(0, Math.round(cooldownHours)),
+        delay_min_seconds: Math.max(0, Math.round(delayMin)),
+        delay_max_seconds: Math.max(Math.round(delayMin), Math.round(delayMax)),
+        max_posts_per_token_per_hour: Math.max(1, Math.round(hourlyCap)),
+        default_comment_prefix: commentPrefix,
+      }),
+    onSuccess: (updated) => {
+      setOpDirty(false);
+      queryClient.setQueryData(["autopost-settings"], updated);
+      setBanner({
+        tone: "ok",
+        text: "Đã lưu cài đặt mặc định đăng bài & đồng bộ sang tab Auto Post.",
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
+    },
+  });
+
+  const clearCacheMutation = useMutation({
+    mutationFn: clearSystemCache,
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
+      setBanner({ tone: "ok", text: res.message });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
+    },
+  });
+
+  const openFolder = async (folderPath: string | undefined, label: string) => {
+    if (!folderPath) return;
+    if (window.desktopApi?.openLocalFolder) {
+      await window.desktopApi.openLocalFolder(folderPath);
+      return;
+    }
+    if (window.desktopApi?.revealInExplorer) {
+      await window.desktopApi.revealInExplorer(folderPath);
+      return;
+    }
+    await navigator.clipboard.writeText(folderPath);
+    setBanner({ tone: "ok", text: `Đã sao chép đường dẫn ${label}: ${folderPath}` });
   };
 
-  const handlePickFolder = async () => {
-    if (!window.desktopApi) return;
-    const picked = await window.desktopApi.selectDirectory();
-    if (picked) setSelectedFolder(picked);
-  };
-
-  const data = healthQuery.data;
+  const data = settingsQuery.data;
+  const hw = data?.hardware;
+  const storage = data?.storage;
+  const threadChoices = Array.from(
+    { length: hw?.max_allowed_concurrent_jobs ?? 4 },
+    (_v, i) => i + 1,
+  );
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="mx-auto max-w-6xl space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">
-            System &amp; Health
+          <h1 className="flex items-center gap-2.5 text-2xl font-semibold tracking-tight text-white">
+            <Settings className="h-6 w-6 text-indigo-400" />
+            Cài đặt {APP_BRAND_NAME}
           </h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Kiểm tra kết nối Desktop Frontend (Electron) với Local Backend (FastAPI), SQLite và FFmpeg.
+            Tinh chỉnh số luồng xử lý video theo cấu hình máy, dọn dẹp dung lượng ổ cứng và thiết lập thông số vận hành mặc định.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void handleOpenSwagger()}
-            className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
-          >
-            <ExternalLink className="h-4 w-4" />
-            Swagger API
-          </button>
-          <button
-            type="button"
-            onClick={() => void healthQuery.refetch()}
-            disabled={healthQuery.isFetching}
-            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-60"
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${healthQuery.isFetching ? "animate-spin" : ""}`}
-            />
-            Kiểm tra lại
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            void settingsQuery.refetch();
+            void autopostQuery.refetch();
+          }}
+          disabled={settingsQuery.isFetching}
+          className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${settingsQuery.isFetching ? "animate-spin" : ""}`} />
+          Kiểm tra lại cấu hình
+        </button>
       </div>
 
-      {healthQuery.isError && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
-          <div className="flex items-center gap-2 font-medium text-rose-300">
-            <XCircle className="h-4 w-4" />
-            Không kết nối được tới Local Backend (http://127.0.0.1:8765)
-          </div>
-          <p className="mt-1 text-rose-200/80">
-            Hãy chạy lệnh <code className="rounded bg-black/40 px-1.5 py-0.5">npm run dev:backend</code> ở terminal thư mục gốc rồi bấm &ldquo;Kiểm tra lại&rdquo;.
-          </p>
+      {/* Status Banner */}
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+            banner.tone === "ok"
+              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+              : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-xs opacity-75 hover:opacity-100"
+          >
+            Đóng
+          </button>
         </div>
       )}
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <StatusCard
-          icon={<Activity className="h-5 w-5 text-indigo-400" />}
-          label="Backend FastAPI"
-          ok={Boolean(data && data.status === "ok")}
-          value={data ? `v${data.app_version} (Python ${data.python_version})` : "Offline"}
-          detail={data ? `${data.os} · ${data.environment}` : "Chưa kết nối"}
-        />
+      {settingsQuery.isError && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+          Không kết nối được tới dịch vụ xử lý cục bộ. Vui lòng chờ giây lát hoặc khởi động lại ứng dụng.
+        </div>
+      )}
 
-        <StatusCard
-          icon={<Database className="h-5 w-5 text-emerald-400" />}
-          label="SQLite Database"
-          ok={Boolean(data?.database.connected)}
-          value={
-            data?.database.connected
-              ? `Connected (${(data.database.journal_mode ?? "default").toUpperCase()})`
-              : "Disconnected"
-          }
-          detail={data?.database.error ?? "Local WAL mode sẵn sàng"}
-        />
+      {/* Section 1: Performance & Video Concurrency */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+              <Gauge className="h-4 w-4 text-indigo-400" />
+              Hiệu năng &amp; Xử lý Video
+            </h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              Phần cứng máy tính được quét tự động để gợi ý số luồng render video mượt mà và an toàn nhất.
+            </p>
+          </div>
+          {hw && (
+            <button
+              type="button"
+              onClick={() => {
+                setConcurrentJobs(hw.recommended_concurrent_jobs);
+                setUseNvenc(hw.nvenc_available);
+                setPerfDirty(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Áp dụng đề xuất ({hw.recommended_concurrent_jobs} luồng)
+            </button>
+          )}
+        </div>
 
-        <StatusCard
-          icon={<Film className="h-5 w-5 text-amber-400" />}
-          label="FFmpeg Engine"
-          ok={Boolean(data?.ffmpeg.available)}
-          value={data?.ffmpeg.available ? "Sẵn sàng" : "Chưa tìm thấy"}
-          detail={data?.ffmpeg.version ?? data?.ffmpeg.error ?? "Đang kiểm tra..."}
-        />
+        {/* Hardware Summary Cards */}
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              Vi xử lý (CPU)
+            </div>
+            <div className="mt-1.5 text-base font-semibold text-white">
+              {hw ? `${hw.cpu_cores} luồng` : "..."}
+            </div>
+          </div>
 
-        <StatusCard
-          icon={<Cpu className="h-5 w-5 text-sky-400" />}
-          label="Media Worker Pool"
-          ok={Boolean(data)}
-          value={data ? `${data.max_concurrent_video_jobs} luồng song song` : "—"}
-          detail={data?.media_dir ?? "Chưa tải cấu hình"}
-        />
-      </div>
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <MemoryStick className="h-3.5 w-3.5 text-emerald-400" />
+              Bộ nhớ RAM
+            </div>
+            <div className="mt-1.5 text-base font-semibold text-white">
+              {hw ? `${hw.ram_total_gb} GB` : "..."}
+            </div>
+          </div>
 
-      {window.desktopApi && (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <MonitorCheck className="h-3.5 w-3.5 text-fuchsia-400" />
+              Card đồ họa (GPU)
+            </div>
+            <div className="mt-1.5 truncate text-sm font-semibold text-white" title={hw?.gpu_name ?? ""}>
+              {hw?.gpu_name ? hw.gpu_name : "Đồ họa tích hợp / CPU"}
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              {hw?.gpu_vram_gb ? `${hw.gpu_vram_gb} GB VRAM` : "Không phát hiện GPU NVIDIA"}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Tăng tốc GPU (NVENC)
+            </div>
+            <div className="mt-1.5 flex items-center gap-1.5 text-sm font-semibold">
+              {hw?.nvenc_available ? (
+                <span className="text-emerald-300">Hỗ trợ sẵn sàng</span>
+              ) : (
+                <span className="text-zinc-400">Chạy bằng CPU</span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Hardware Advice Banner */}
+        {hw && (
+          <div className="mt-4 rounded-xl border border-indigo-500/25 bg-indigo-500/10 px-4 py-3 text-xs leading-relaxed text-indigo-200">
+            <span className="font-semibold text-indigo-100">Đề xuất cho máy này: </span>
+            {hw.recommendation_reason}
+          </div>
+        )}
+
+        {/* Concurrent Threads Selector */}
+        <div className="mt-5 space-y-4">
+          <div>
+            <div className="text-xs font-medium text-zinc-200">
+              Số luồng xử lý video chạy đồng thời
+            </div>
+            <p className="mt-0.5 text-[11px] text-zinc-500">
+              Khi xuất hàng loạt nhiều video cùng lúc, tăng số luồng sẽ giúp xong nhanh hơn nhưng tốn thêm RAM và GPU.
+            </p>
+            <div className="mt-2.5 grid gap-2.5 sm:grid-cols-4">
+              {threadChoices.map((n) => {
+                const isSelected = concurrentJobs === n;
+                const isRecommended = hw?.recommended_concurrent_jobs === n;
+                return (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => {
+                      setConcurrentJobs(n);
+                      setPerfDirty(true);
+                    }}
+                    className={`flex flex-col items-start rounded-xl border px-3.5 py-3 text-left transition ${
+                      isSelected
+                        ? "border-indigo-500 bg-indigo-600/20 text-white ring-1 ring-indigo-500/50"
+                        : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-sm font-semibold">{n} luồng</span>
+                      {isRecommended && (
+                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          Đề xuất
+                        </span>
+                      )}
+                    </div>
+                    <span className="mt-1 text-[11px] text-zinc-400">
+                      {n === 1
+                        ? "Êm ái, ít chiếm tài nguyên"
+                        : n === 2
+                          ? "Cân bằng tốc độ & ổn định"
+                          : n === 3
+                            ? "Xử lý nhanh cho máy khỏe"
+                            : "Tối đa công suất phần cứng"}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid gap-4 pt-1 md:grid-cols-2">
+            {/* GPU NVENC Toggle */}
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
               <div>
-                <h2 className="flex items-center gap-1.5 text-sm font-medium text-zinc-200">
-                  <Sparkles className="h-4 w-4 text-indigo-400" />
-                  Cập nhật tự động (v{updater.status.currentVersion})
-                </h2>
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  {updater.status.phase === "dev-disabled"
-                    ? "Đang chạy ở chế độ Dev — tính năng tự cập nhật hoạt động trên bản cài .exe."
-                    : updater.status.phase === "available"
-                      ? `Đã có phiên bản mới v${updater.status.availableVersion}!`
-                      : updater.status.phase === "downloading"
-                        ? `Đang tải v${updater.status.availableVersion} (${updater.status.percent.toFixed(0)}%)...`
-                        : updater.status.phase === "downloaded"
-                          ? `Đã tải xong v${updater.status.availableVersion} — sẵn sàng khởi động lại để cài.`
-                          : updater.status.phase === "not-available"
-                            ? "Bạn đang sử dụng phiên bản mới nhất."
-                            : updater.status.error
-                              ? `Lỗi: ${updater.status.error}`
-                              : "Tự động kiểm tra bản phát hành mới từ GitHub Releases."}
-                </p>
+                <div className="text-xs font-medium text-white">
+                  Bật tăng tốc xuất video bằng GPU (NVENC)
+                </div>
+                <div className="mt-0.5 text-[11px] text-zinc-500">
+                  {hw?.nvenc_available
+                    ? "Giúp xuất video nhanh gấp nhiều lần và giảm tải cho CPU."
+                    : "Máy hiện tại chưa hỗ trợ NVENC, hệ thống sẽ tự dùng CPU."}
+                </div>
               </div>
-              <div className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={hw?.nvenc_available ? useNvenc : false}
+                disabled={!hw?.nvenc_available}
+                onChange={(e) => {
+                  setUseNvenc(e.target.checked);
+                  setPerfDirty(true);
+                }}
+                className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 text-indigo-600"
+              />
+            </label>
+
+            {/* Whisper Quality */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+              <label className="block text-xs font-medium text-white">
+                Chất lượng tạo phụ đề tự động mặc định
+              </label>
+              <select
+                value={whisperModel}
+                onChange={(e) => {
+                  setWhisperModel(e.target.value as "base.en" | "small.en");
+                  setPerfDirty(true);
+                }}
+                className="mt-2 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="small.en">Chuẩn xác cao (Small — Khuyên dùng)</option>
+                <option value="base.en">Tốc độ nhanh (Base — Nhẹ máy hơn)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={savePerfMutation.isPending || !data}
+              onClick={() => savePerfMutation.mutate()}
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {savePerfMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              Lưu cài đặt hiệu năng
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Storage & Cache */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+              <HardDrive className="h-4 w-4 text-emerald-400" />
+              Lưu trữ Video &amp; Dọn bộ nhớ đệm
+            </h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              Theo dõi dung lượng thư mục video và xóa các ảnh xem trước tạm thời để giải phóng ổ cứng.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          {/* Disk Bar */}
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-zinc-200">
+                Dung lượng ổ đĩa chứa kho Video
+              </span>
+              <span className="text-zinc-400">
+                Còn trống <strong className="text-emerald-300">{storage?.disk_free_gb ?? 0} GB</strong> /{" "}
+                {storage?.disk_total_gb ?? 0} GB ({storage?.disk_used_percent ?? 0}% đã dùng)
+              </span>
+            </div>
+            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-500 transition-all"
+                style={{ width: `${Math.min(100, Math.max(2, storage?.disk_used_percent ?? 0))}%` }}
+              />
+            </div>
+            <div className="mt-2 truncate text-[11px] text-zinc-500" title={storage?.media_dir ?? ""}>
+              Thư mục lưu: {storage?.media_dir ?? "..."}
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+              <div>
+                <div className="text-xs text-zinc-400">Dung lượng kho Video</div>
+                <div className="mt-1 text-base font-semibold text-white">
+                  {formatFileSize(storage?.media_size_bytes ?? 0)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void openFolder(storage?.media_dir, "thư mục Video")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                Mở thư mục Video
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+              <div>
+                <div className="text-xs text-zinc-400">Bộ nhớ đệm xem trước (Cache tạm)</div>
+                <div className="mt-1 text-base font-semibold text-white">
+                  {formatFileSize(storage?.cache_size_bytes ?? 0)}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={clearCacheMutation.isPending}
+                onClick={() => clearCacheMutation.mutate()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                {clearCacheMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Dọn bộ nhớ đệm tạm
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: Quick Operational Defaults */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+          <Sliders className="h-4 w-4 text-sky-400" />
+          Thông số vận hành mặc định (Auto Post)
+        </h2>
+        <p className="mt-1 text-xs text-zinc-400">
+          Áp dụng làm giá trị mặc định khi bạn tạo chiến dịch đăng bài tự động mới.
+        </p>
+
+        <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <label className="block space-y-1.5">
+            <span className="text-xs text-zinc-300">Giãn cách đăng lại cùng Page (giờ)</span>
+            <input
+              type="number"
+              min={0}
+              max={720}
+              value={cooldownHours}
+              onChange={(e) => {
+                setCooldownHours(Number(e.target.value));
+                setOpDirty(true);
+              }}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs text-zinc-300">Nghỉ giữa mỗi bài — Tối thiểu (giây)</span>
+            <input
+              type="number"
+              min={0}
+              max={3600}
+              value={delayMin}
+              onChange={(e) => {
+                setDelayMin(Number(e.target.value));
+                setOpDirty(true);
+              }}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs text-zinc-300">Nghỉ giữa mỗi bài — Tối đa (giây)</span>
+            <input
+              type="number"
+              min={0}
+              max={3600}
+              value={delayMax}
+              onChange={(e) => {
+                setDelayMax(Number(e.target.value));
+                setOpDirty(true);
+              }}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs text-zinc-300">Giới hạn bài/giờ mỗi Token</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={hourlyCap}
+              onChange={(e) => {
+                setHourlyCap(Number(e.target.value));
+                setOpDirty(true);
+              }}
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-end justify-between gap-3">
+          <label className="min-w-[260px] flex-1 space-y-1.5">
+            <span className="text-xs text-zinc-300">Tiền tố bình luận kèm Link Chương 1</span>
+            <input
+              type="text"
+              value={commentPrefix}
+              onChange={(e) => {
+                setCommentPrefix(e.target.value);
+                setOpDirty(true);
+              }}
+              placeholder="VD: Đọc tiếp tại đây: "
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+
+          <button
+            type="button"
+            disabled={saveOpMutation.isPending || autopostQuery.isLoading}
+            onClick={() => saveOpMutation.mutate()}
+            className="inline-flex items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+          >
+            {saveOpMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            Lưu cài đặt đăng bài
+          </button>
+        </div>
+      </section>
+
+      {/* Section 4: App Info, Auto Update & Support */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+              <Info className="h-4 w-4 text-zinc-400" />
+              Thông tin ứng dụng &amp; Cập nhật
+            </h2>
+            <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-zinc-400">
+              <span>
+                Phiên bản: <strong className="text-white">{updater?.status.currentVersion ?? data?.app_version ?? "1.0"}</strong>
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                  data?.engine_ready
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                <CheckCircle2 className="h-3 w-3" />
+                {data?.engine_ready ? "Bộ xử lý Video sẵn sàng" : "Đang kiểm tra bộ xử lý Video"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {updater?.isDesktopAvailable && (
+              <>
                 {updater.status.phase === "downloaded" ? (
                   <button
                     type="button"
                     onClick={() => void updater.quitAndInstall()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-500"
                   >
-                    <RotateCw className="h-3.5 w-3.5" />
-                    Tắt app &amp; Cài bản mới
+                    <Download className="h-3.5 w-3.5" />
+                    Cài đặt bản cập nhật mới
                   </button>
                 ) : updater.status.phase === "available" ? (
                   <button
                     type="button"
                     onClick={() => void updater.downloadUpdate(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500"
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Tải &amp; Cập nhật v{updater.status.availableVersion}
+                    <Download className="h-3.5 w-3.5" />
+                    Tải phiên bản {updater.status.availableVersion}
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={
-                      updater.status.phase === "checking" ||
-                      updater.status.phase === "downloading" ||
-                      updater.status.phase === "dev-disabled"
+                      updater.status.phase === "checking" || updater.status.phase === "downloading"
                     }
                     onClick={() => void updater.checkForUpdates()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${updater.status.phase === "checking" ? "animate-spin" : ""}`}
                     />
-                    Kiểm tra cập nhật
+                    {updater.status.phase === "checking"
+                      ? "Đang kiểm tra..."
+                      : updater.status.phase === "downloading"
+                        ? `Đang tải (${Math.round(updater.status.percent)}%)`
+                        : updater.status.phase === "not-available"
+                          ? "Đang dùng bản mới nhất"
+                          : "Kiểm tra cập nhật"}
                   </button>
                 )}
-              </div>
-            </div>
-          </div>
+              </>
+            )}
 
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-medium text-zinc-200">
-                  Kiểm tra tích hợp Windows Desktop (Electron IPC)
-                </h2>
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  {selectedFolder
-                    ? `Thư mục đã chọn: ${selectedFolder}`
-                    : "Thử mở hộp thoại chọn thư mục lưu trữ local của Windows."}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handlePickFolder()}
-                className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700"
-              >
-                <FolderOpen className="h-4 w-4" />
-                Chọn thư mục Windows
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => void openFolder(storage?.logs_dir, "thư mục nhật ký")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              <FileText className="h-3.5 w-3.5 text-zinc-400" />
+              Mở thư mục nhật ký (Logs)
+            </button>
           </div>
         </div>
-      )}
-
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-base font-medium text-white">
-            Kiến trúc Module (Lộ trình nhánh tính năng)
-          </h2>
-          <span className="text-xs text-zinc-400">
-            Mỗi tính năng phát triển trên 1 nhánh <code>feat/*</code>
-          </span>
-        </div>
-
-        <div className="grid gap-3 md:grid-cols-2">
-          {(data?.modules ?? []).map((mod) => {
-            const active = mod.status === "active";
-            return (
-              <div
-                key={mod.id}
-                className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-4"
-              >
-                <div>
-                  <div className="font-medium text-zinc-100">{mod.name}</div>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                    {mod.description}
-                  </p>
-                </div>
-                <span
-                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                    active
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-zinc-800 text-zinc-400"
-                  }`}
-                >
-                  {active ? "Active" : "Planned"}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-interface StatusCardProps {
-  icon: React.ReactNode;
-  label: string;
-  ok: boolean;
-  value: string;
-  detail: string;
-}
-
-function StatusCard({ icon, label, ok, value, detail }: StatusCardProps) {
-  return (
-    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wider text-zinc-400">
-          {icon}
-          <span>{label}</span>
-        </div>
-        {ok ? (
-          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-        ) : (
-          <XCircle className="h-4 w-4 text-zinc-600" />
-        )}
-      </div>
-      <div className="mt-3 text-base font-semibold text-white">{value}</div>
-      <div className="mt-1 truncate text-xs text-zinc-400" title={detail}>
-        {detail}
-      </div>
+      </section>
     </div>
   );
 }

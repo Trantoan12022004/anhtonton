@@ -326,7 +326,7 @@ function createMainWindow(): void {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: "#09090b",
-    title: "Anhtonton Studio",
+    title: "AutoReel Studio",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -353,7 +353,7 @@ function createMainWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle("app:get-info", () => ({
-    appName: "Anhtonton Studio",
+    appName: "AutoReel Studio",
     appVersion: app.getVersion(),
     platform: process.platform,
     electronVersion: process.versions.electron,
@@ -458,6 +458,17 @@ function registerIpcHandlers(): void {
     shell.showItemInFolder(normalized);
     return true;
   });
+
+  // Open an existing local directory in File Explorer (never for web URLs).
+  ipcMain.handle("fs:open-local-folder", async (_event, localPath: string) => {
+    if (typeof localPath !== "string" || !localPath.trim()) return false;
+    const normalized = path.resolve(localPath.trim());
+    if (!fs.existsSync(normalized)) {
+      fs.mkdirSync(normalized, { recursive: true });
+    }
+    const err = await shell.openPath(normalized);
+    return !err;
+  });
 }
 
 function isPortAvailable(port: number): Promise<boolean> {
@@ -553,7 +564,7 @@ function createSplashWindow(): BrowserWindow {
     @keyframes s{to{transform:rotate(360deg)}}
     h1{font-size:16px;margin:14px 0 4px;font-weight:600;}
     p{font-size:12px;color:#a1a1aa;margin:0;}
-  </style></head><body><div class="spin"></div><h1>Anhtonton Studio</h1><p>Đang khởi động dịch vụ nền &amp; đồng bộ dữ liệu...</p></body></html>`;
+  </style></head><body><div class="spin"></div><h1>AutoReel Studio</h1><p>Đang khởi động dịch vụ nền &amp; đồng bộ dữ liệu...</p></body></html>`;
   void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
   return win;
 }
@@ -623,7 +634,7 @@ async function startPackagedBackend(): Promise<boolean> {
   const res = await dialog.showMessageBox({
     type: "error",
     title: "Không khởi động được Backend",
-    message: "Dịch vụ nền Anhtonton Studio không phản hồi sau 40 giây.",
+    message: "Dịch vụ nền AutoReel Studio không phản hồi sau 40 giây.",
     detail: `Kiểm tra file log tại:\n${logPath}`,
     buttons: ["Mở file log", "Đóng"],
     defaultId: 0,
