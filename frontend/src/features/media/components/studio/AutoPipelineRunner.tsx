@@ -1008,9 +1008,18 @@ export function AutoPipelineRunner({
                         <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
                         {item.error_message && (() => {
                           const isCmsErr =
-                            /cms|feji|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                            (item.total_chapters !== null &&
+                              item.total_chapters > 0 &&
+                              !item.first_chapter_url) ||
+                            /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
                               item.error_message,
                             );
+                          const cmsTargetDomain =
+                            storyConfigQuery.data?.website_domain ||
+                            storyConfigQuery.data?.api_base_url
+                              ?.replace(/^https?:\/\//i, "")
+                              .split("/")[0] ||
+                            null;
                           const reportTargetUrl = item.story_url || item.reels_url;
                           return (
                             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
@@ -1026,9 +1035,7 @@ export function AutoPipelineRunner({
                                       quickReportMutation.mutate({
                                         url: reportTargetUrl,
                                         issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                                        cms_target_domain: isCmsErr
-                                          ? storyConfigQuery.data?.website_domain ?? null
-                                          : null,
+                                        cms_target_domain: isCmsErr ? cmsTargetDomain : null,
                                         source_mode: "auto",
                                         auto_item_id: item.id,
                                         story_id: item.scraped_story_id,

@@ -232,6 +232,7 @@ class FakeTtcCmsClient:
 class FakeTtcStudioClient:
     def __init__(self) -> None:
         self.published_calls: list[dict[str, Any]] = []
+        self.link_calls: list[dict[str, Any]] = []
         self.deleted_batches: list[list[int]] = []
 
     async def fetch_metadata(self, portal_url: str, email: str, password: str, *, target_site_id: str | None = None):
@@ -270,7 +271,11 @@ class FakeTtcStudioClient:
             "link_warning": None,
         }
 
-    async def verify_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, posts: list[dict[str, Any]], expect_published: bool = True):
+    async def link_existing_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, series_title: str, article_ids: list[int]):
+        self.link_calls.append({"domain_id": domain_id, "series_title": series_title, "article_ids": article_ids})
+        return True, None
+
+    async def verify_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, posts: list[dict[str, Any]], expect_published: bool = True, expect_linked: bool = False):
         return True, []
 
     async def delete_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, article_ids: list[int]) -> int:
@@ -1932,5 +1937,384 @@ def test_ttc_studio_config_connect_per_chapter_publish_and_unpublish(tmp_path: P
             assert unpub_res.status_code == 200
             assert unpub_res.json()["deleted_posts_count"] == 2
             assert ttc_studio.deleted_batches == [[420001, 420002]]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_real_ttc_cms_and_studio_clients_send_async_requests_via_httpx(tmp_path: Path, monkeypatch):
+    import asyncio
+    import httpx
+    from app.modules.stories import ttc_cms_client as ttc_cms_mod
+    from app.modules.stories import ttc_studio_client as ttc_studio_mod
+
+    # 1. Exercise real TtcCmsClient.create_story_post through real httpx.AsyncClient + MockTransport
+    #    (both without cover file -> urlencoded, and with local cover file -> multipart/form-data)
+    recorded_cms_requests: list[tuple[str, str, bytes]] = []
+
+    def cms_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body_bytes = request.content
+        recorded_cms_requests.append((request.method, path, body_bytes))
+        if request.method == "GET" and path == "/login":
+            return httpx.Response(200, text='<input name="csrf_token" value="csrf-login-1" />')
+        if request.method == "POST" and path == "/login":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "/admin/posts",
+                    "Set-Cookie": "treeiq_session=mock-cms-session; Path=/",
+                },
+            )
+        if request.method == "GET" and path == "/admin/posts":
+            return httpx.Response(200, text="<html><body>Admin Posts</body></html>")
+        if request.method == "GET" and path == "/admin/posts/new":
+            return httpx.Response(
+                200,
+                text=(
+                    '<form><input name="csrf_token" value="csrf-post-1" />'
+                    '<select name="category_id"><option value="7">Drama</option></select></form>'
+                ),
+            )
+        if request.method == "POST" and path == "/admin/posts":
+            return httpx.Response(
+                302,
+                headers={"Location": "/admin/posts/901"},
+            )
+        if request.method == "GET" and path == "/admin/posts/901":
+            return httpx.Response(
+                200,
+                text=(
+                    '<input name="slug" value="real-async-story" />'
+                    '<select name="status"><option value="published" selected>Published</option></select>'
+                ),
+            )
+        raise AssertionError(f"Unexpected TTC CMS request: {request.method} {request.url}")
+
+    real_async_client = httpx.AsyncClient
+
+    class MockCmsAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(cms_handler), **kwargs)
+
+    monkeypatch.setattr(ttc_cms_mod.httpx, "AsyncClient", MockCmsAsyncClient)
+
+    cover_file = tmp_path / "cover.png"
+    cover_file.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-bytes")
+
+    async def _run_cms():
+        c = ttc_cms_mod.TtcCmsClient()
+        res_no_file = await c.create_story_post(
+            "https://vmstoryav.teasy.live",
+            "user@example.com",
+            "pass",
+            title="Real Async Story",
+            category_id=7,
+            status_value="published",
+            excerpt="Short excerpt",
+            body_html="<p>Body HTML</p>",
+            body_text="Body Text",
+            cover_local_path=None,
+            cover_image_url=None,
+        )
+        res_with_file = await c.create_story_post(
+            "https://vmstoryav.teasy.live",
+            "user@example.com",
+            "pass",
+            title="Real Async Story Cover",
+            category_id=7,
+            status_value="published",
+            excerpt="Short excerpt",
+            body_html="<p>Body HTML</p>",
+            body_text="Body Text",
+            cover_local_path=str(cover_file),
+            cover_image_url=None,
+        )
+        return res_no_file, res_with_file
+
+    res_no_file, res_with_file = asyncio.run(_run_cms())
+    assert res_no_file["postId"] == 901
+    assert res_with_file["postId"] == 901
+    post_bodies = [body for m, p, body in recorded_cms_requests if m == "POST" and p == "/admin/posts"]
+    assert len(post_bodies) == 2
+    assert b'name="category_ids"' in post_bodies[0]
+    assert b"\r\n\r\n7\r\n" in post_bodies[0]
+    assert b'name="category_ids"' in post_bodies[1]
+    assert b'filename="cover.png"' in post_bodies[1]
+
+    # 2. Exercise real TtcStudioClient.publish_story (small batch /apply AND large batch /prepare + /apply-chunk)
+    studio_created_count = 0
+    yield_list_get_count = 0
+    create_bodies: list[bytes] = []
+    recorded_series_preview_bodies: list[bytes] = []
+    recorded_series_apply_bodies: list[bytes] = []
+    recorded_series_prepare_bodies: list[bytes] = []
+    recorded_chunk_bodies: list[bytes] = []
+
+    def studio_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal studio_created_count, yield_list_get_count
+        path = request.url.path
+        if request.method == "GET" and path == "/login":
+            return httpx.Response(200, text='<input name="csrf_token" value="st-login" />')
+        if request.method == "POST" and path == "/login":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "/partner/yield",
+                    "Set-Cookie": "treeiq_session=mock-studio-session; Path=/",
+                },
+            )
+        if request.method == "GET" and path == "/partner/yield":
+            yield_list_get_count += 1
+            return httpx.Response(200, text="<html><body>All Articles</body></html>")
+        if request.method == "GET" and path == "/partner/yield/new":
+            return httpx.Response(
+                200,
+                text=(
+                    '<form><input name="csrf_token" value="st-new" />'
+                    '<select name="domain"><option value="34">Site · dailydramaca.zaply.live</option></select></form>'
+                ),
+            )
+        if request.method == "POST" and path == "/partner/yield/create":
+            create_bodies.append(request.content)
+            studio_created_count += 1
+            aid = 500 + studio_created_count
+            return httpx.Response(
+                302,
+                headers={"Location": f"/partner/yield/edit?domain=34&article={aid}"},
+            )
+        if request.method == "GET" and path == "/partner/yield/edit":
+            aid_q = request.url.params.get("article", "501")
+            ch_idx = max(1, int(aid_q) - 500)
+            return httpx.Response(
+                200,
+                text=(
+                    f'<form><input name="slug" value="chapter-{ch_idx}-studio-async-novel" />'
+                    f'<input name="featured_image_url" value="https://cdn.yieldstudio.com/uploads/ch1-cover.webp" /></form>'
+                ),
+            )
+        if request.method == "GET" and path == "/partner/yield/series":
+            return httpx.Response(200, text='<input name="csrf_token" value="st-series" />')
+        if request.method == "POST" and path == "/partner/yield/series/preview":
+            body_b = request.content
+            recorded_series_preview_bodies.append(body_b)
+            # Extract articles=... ids from form body to mimic real small (<=10) vs large (>10) preview HTML
+            from urllib.parse import parse_qs as _parse_qs
+            parsed_form = _parse_qs(body_b.decode("utf-8"))
+            aids = parsed_form.get("articles", [])
+            hidden_inputs = f'<input type="hidden" name="csrf_token" value="st-apply" /><input type="hidden" name="domain" value="34" />'
+            for idx_a, aid_s in enumerate(aids, start=1):
+                hidden_inputs += f'<input type="hidden" name="articles" value="{aid_s}" /><input type="hidden" name="order_{aid_s}" value="{idx_a}" />'
+            if len(aids) > 10:
+                return httpx.Response(
+                    200,
+                    text=f'<form method="post" action="/partner/yield/series/apply" data-series-large-apply="">{hidden_inputs}</form>',
+                )
+            return httpx.Response(
+                200,
+                text=f'<form method="post" action="/partner/yield/series/apply">{hidden_inputs}</form>',
+            )
+        if request.method == "POST" and path == "/partner/yield/series/apply":
+            recorded_series_apply_bodies.append(request.content)
+            return httpx.Response(
+                302,
+                headers={"Location": "/partner/yield?domain=34&notice=DONE"},
+            )
+        if request.method == "POST" and path == "/partner/yield/series/prepare":
+            recorded_series_prepare_bodies.append(request.content)
+            return httpx.Response(200, json={"ok": True, "batch": "batch-large-12", "total": 12})
+        if request.method == "POST" and path == "/partner/yield/series/apply-chunk":
+            recorded_chunk_bodies.append(request.content)
+            return httpx.Response(200, json={"ok": True, "completed": 12, "total": 12, "done": True})
+        raise AssertionError(f"Unexpected TTC Studio request: {request.method} {request.url}")
+
+    class MockStudioAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(studio_handler), **kwargs)
+
+    monkeypatch.setattr(ttc_studio_mod.httpx, "AsyncClient", MockStudioAsyncClient)
+
+    async def _run_studio_small_and_large():
+        st = ttc_studio_mod.TtcStudioClient()
+        small_res = await st.publish_story(
+            "https://cms.ttcnetwork.site",
+            "studio@example.com",
+            "pass",
+            domain_id="34",
+            story_title="Studio Small Novel",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "paragraph", "text": "Para 1"}]},
+                {"chapter_number": 2, "title": "Ch 2", "elements": [{"type": "paragraph", "text": "Para 2"}]},
+            ],
+            category_id=None,
+            author_name="",
+            status_value="published",
+            chapter_mode="per_chapter_linked",
+        )
+        large_chapters = [
+            {"chapter_number": i, "title": f"Ch {i}", "elements": [{"type": "paragraph", "text": f"Para {i}"}]}
+            for i in range(1, 13)
+        ]
+        large_res = await st.publish_story(
+            "https://cms.ttcnetwork.site",
+            "studio@example.com",
+            "pass",
+            domain_id="34",
+            story_title="Studio Large Novel",
+            chapters=large_chapters,
+            category_id=None,
+            author_name="AuthorX",
+            status_value="published",
+            chapter_mode="per_chapter_linked",
+            cover_image_url="https://src.example.com/orig-cover.jpg",
+        )
+        return small_res, large_res
+
+    small_res, large_res = asyncio.run(_run_studio_small_and_large())
+
+    # Small batch assertions: /series/apply called directly
+    assert len(small_res["posts"]) == 2
+    assert small_res["linked_chapters"] is True
+    assert len(recorded_series_apply_bodies) == 1
+    assert b"articles=501&articles=502" in recorded_series_apply_bodies[0]
+    assert b"order_501=1&order_502=2" in recorded_series_apply_bodies[0]
+
+    # Large batch assertions: /series/prepare + /series/apply-chunk multipart FormData called, strict order preserved
+    assert len(large_res["posts"]) == 12
+    assert large_res["linked_chapters"] is True
+    assert large_res["link_warning"] is None
+    assert [p["title"] for p in large_res["posts"]] == [
+        f"Chapter {i} — Studio Large Novel" for i in range(1, 13)
+    ]
+    assert len(recorded_series_prepare_bodies) == 1
+    assert b'name="articles"' in recorded_series_prepare_bodies[0]
+    assert b'name="order_514"' in recorded_series_prepare_bodies[0]
+    assert len(recorded_chunk_bodies) == 1
+    assert b"batch-large-12" in recorded_chunk_bodies[0]
+
+    # Fast-path optimization assertions: cover hosted ONCE on Ch1, reused on Ch2..12 without host_cover_url, zero extra GET /partner/yield during chapter creations
+    assert yield_list_get_count == 3  # 2 login redirects + 1 /series/apply redirect; ZERO during 14 creates
+    large_create_bodies = create_bodies[2:]  # chapters 1..12 of large_res
+    assert len(large_create_bodies) == 12
+    assert b"host_cover_url" in large_create_bodies[0]
+    assert b"https://src.example.com/orig-cover.jpg" in large_create_bodies[0]
+    for rest_body in large_create_bodies[1:]:
+        assert b"host_cover_url" not in rest_body
+        assert b"https://cdn.yieldstudio.com/uploads/ch1-cover.webp" in rest_body
+
+
+def test_ttc_studio_verify_retries_linking_when_initially_unlinked(tmp_path: Path):
+    base = "https://retry-link-src.example/book"
+    pages = {
+        f"{base}/ch-1": f"""
+            <html><head><title>Retry Link Novel</title></head><body>
+            <article><h1>Retry Link Novel</h1>
+            <p>Chapter 1</p><p>First chapter paragraph with enough words to scrape cleanly.</p>
+            <p>Chapter 2</p><p>Second chapter paragraph with enough words to scrape cleanly.</p>
+            </article></body></html>
+        """
+    }
+
+    class PartiallyFailedStudioClient(FakeTtcStudioClient):
+        async def publish_story(self, portal_url: str, email: str, password: str, **kwargs: Any):
+            res = await super().publish_story(portal_url, email, password, **kwargs)
+            res["linked_chapters"] = False
+            res["link_warning"] = "Transient link timeout"
+            return res
+
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    ttc_studio = PartiallyFailedStudioClient()
+    client, _ = _build_test_client(fetcher, cms, ttc_studio_client=ttc_studio)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "cms_provider": "ttc_studio",
+                    "api_base_url": "https://cms.ttcnetwork.site",
+                    "cms_login_email": "nghiep6688@ttcnetwork.site",
+                    "cms_password": "StudioPassword99!",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            client.post("/api/v1/stories/cms/connect")
+            s_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": f"{base}/ch-1", "delay_seconds": 0.0},
+            )
+            story_id = s_res.json()["id"]
+
+            pub_res = client.post(f"/api/v1/stories/{story_id}/publish", json={})
+            assert pub_res.status_code == 200
+            pub_data = pub_res.json()
+            assert pub_data["verified"] is False
+            assert pub_data["story"]["status"] == "verifying"
+
+            # Verify endpoint automatically retries linking existing articles and resolves verifying -> published
+            ver_res = client.post(f"/api/v1/stories/{story_id}/verify")
+            assert ver_res.status_code == 200
+            ver_data = ver_res.json()
+            assert ver_data["verified"] is True
+            assert ver_data["story"]["status"] == "published"
+            assert len(ttc_studio.link_calls) == 1
+            assert ttc_studio.link_calls[0]["article_ids"] == [420001, 420002]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_publish_unexpected_exception_resets_status_and_marks_cms_error(tmp_path: Path):
+    story_url = "https://unexpected-err.example/story"
+    pages = {
+        story_url: """
+            <html><head><title>Unexpected Error Novel</title></head>
+            <body><article><h1>Unexpected Error Novel</h1>
+            <p>Chapter 1 paragraph with enough words for scraping cleanly before publish fails.</p>
+            </article></body></html>
+        """
+    }
+
+    class BrokenTtcCmsClient(FakeTtcCmsClient):
+        async def create_story_post(self, *args, **kwargs):
+            raise RuntimeError("Attempted to send a sync request with an AsyncClient instance.")
+
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    ttc_cms = BrokenTtcCmsClient()
+    client, _ = _build_test_client(fetcher, cms, ttc_cms_client=ttc_cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "cms_provider": "ttc_cms",
+                    "api_base_url": "https://vmstoryav.teasy.live",
+                    "cms_login_email": "vinhmai@teasy.live",
+                    "cms_password": "SecretPassword123!",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            s_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": story_url, "delay_seconds": 0.0},
+            )
+            assert s_res.status_code == 202
+            story_id = s_res.json()["id"]
+
+            pub_res = client.post(f"/api/v1/stories/{story_id}/publish", json={})
+            assert pub_res.status_code == 400
+            assert pub_res.json()["detail"].startswith("[Lỗi đăng CMS]")
+
+            detail = client.get(f"/api/v1/stories/{story_id}").json()
+            assert detail["status"] == "ready"
+            assert detail["total_chapters"] >= 1
+            assert (detail["error_message"] or "").startswith("[Lỗi đăng CMS]")
     finally:
         app.dependency_overrides.clear()

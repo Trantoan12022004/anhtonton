@@ -548,9 +548,15 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
               {detail.error_message && (() => {
                 const isCmsErr =
                   detail.status === "uncertain" ||
-                  /cms|feji|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                  detail.status === "verifying" ||
+                  (detail.status === "ready" && detail.total_chapters > 0) ||
+                  /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
                     detail.error_message,
                   );
+                const cmsTargetDomain =
+                  cfg?.website_domain ||
+                  cfg?.api_base_url?.replace(/^https?:\/\//i, "").split("/")[0] ||
+                  null;
                 return (
                   <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -570,7 +576,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                             quickReportMutation.mutate({
                               url: detail.source_url,
                               issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                              cms_target_domain: isCmsErr ? cfg?.website_domain ?? null : null,
+                              cms_target_domain: isCmsErr ? cmsTargetDomain : null,
                               source_mode: "manual",
                               story_id: detail.id,
                               story_title: detail.title,
@@ -594,7 +600,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                             setReportDefaults({
                               url: detail.source_url,
                               issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                              cms_target_domain: cfg?.website_domain ?? null,
+                              cms_target_domain: cmsTargetDomain,
                               source_mode: "manual",
                               story_id: detail.id,
                               story_title: detail.title,

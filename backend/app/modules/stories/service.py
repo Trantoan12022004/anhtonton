@@ -1215,6 +1215,13 @@ async def _publish_via_ttc_cms(
         story.progress_message = "Đăng bài lên TTC CMS gặp lỗi."
         db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+    except Exception as exc:
+        err_msg = f"[Lỗi đăng CMS] {exc}"
+        story.status = "ready"
+        story.error_message = err_msg
+        story.progress_message = "Đăng bài lên TTC CMS gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg) from exc
 
     first_url = created.get("link")
     post_slug = str(created.get("slug") or "")
@@ -1339,6 +1346,13 @@ async def _publish_via_ttc_studio(
         story.progress_message = "Đăng bài lên TTC Studio gặp lỗi."
         db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+    except Exception as exc:
+        err_msg = f"[Lỗi đăng CMS] {exc}"
+        story.status = "ready"
+        story.error_message = err_msg
+        story.progress_message = "Đăng bài lên TTC Studio gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg) from exc
 
     created_posts = res.get("posts") or []
     first_url = res.get("first_chapter_url")
@@ -1375,6 +1389,7 @@ async def _publish_via_ttc_studio(
     story.progress_message = "Đang xác minh bài viết vừa tạo trên TTC Studio..."
     db.commit()
 
+    expect_linked = len(created_posts) >= 2 and chapter_mode != "single_post"
     ok, v_errors = await ttc_studio_client.verify_articles(
         cfg.api_base_url,
         cfg.cms_login_email,
@@ -1382,9 +1397,14 @@ async def _publish_via_ttc_studio(
         domain_id=domain_id,
         posts=created_posts,
         expect_published=(pub_status != "draft"),
+        expect_linked=expect_linked,
     )
     if res.get("link_warning"):
         v_errors.append(str(res["link_warning"]))
+    if expect_linked and not res.get("linked_chapters"):
+        ok = False
+        if not res.get("link_warning") and not any("next chapter" in e.lower() for e in v_errors):
+            v_errors.append("Chưa gắn được liên kết Next/Prev Chapter giữa các chương trên TTC Studio.")
     pub_record["verified"] = ok
     pub_record["verify_errors"] = v_errors
     story.publication_json = json.dumps(pub_record, ensure_ascii=False)
@@ -1646,6 +1666,13 @@ async def publish_story(
         story.progress_message = "Đăng bài gặp lỗi."
         db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+    except Exception as exc:
+        err_msg = f"[Lỗi đăng CMS] {exc}"
+        story.status = "ready"
+        story.error_message = err_msg
+        story.progress_message = "Đăng bài gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg) from exc
 
     first_url = _extract_first_chapter_url(created_posts, cfg.api_base_url)
 
@@ -1753,14 +1780,34 @@ async def verify_story_publication(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC Studio.")
         password = decrypt_secret(cfg.encrypted_cms_password)
         client_st = ttc_studio_client or get_ttc_studio_client()
+        studio_domain_id = str(pub.get("target_site_id") or cfg.cms_target_site_id or "")
+        expect_linked = len(pub["posts"]) >= 2 and pub.get("chapter_mode") != "single_post"
+        if expect_linked and not pub.get("linked_chapters") and studio_domain_id:
+            article_ids = [int(p["postId"]) for p in pub["posts"] if p.get("postId")]
+            linked_ok, link_warn = await client_st.link_existing_articles(
+                target_url,
+                cfg.cms_login_email,
+                password,
+                domain_id=studio_domain_id,
+                series_title=str(pub.get("series_name") or story.title),
+                article_ids=article_ids,
+            )
+            pub["linked_chapters"] = linked_ok
+            pub["link_warning"] = link_warn
         ok, v_errors = await client_st.verify_articles(
             target_url,
             cfg.cms_login_email,
             password,
-            domain_id=str(pub.get("target_site_id") or cfg.cms_target_site_id or ""),
+            domain_id=studio_domain_id,
             posts=pub["posts"],
             expect_published=(pub.get("publish_status") != "draft"),
+            expect_linked=expect_linked,
         )
+        if expect_linked and not pub.get("linked_chapters"):
+            ok = False
+            warn_msg = str(pub.get("link_warning") or "Chưa gắn được liên kết Next/Prev Chapter giữa các chương trên TTC Studio.")
+            if warn_msg not in v_errors:
+                v_errors.append(warn_msg)
     else:
         if not cfg.encrypted_api_token:
             raise HTTPException(

@@ -540,6 +540,7 @@ async def _run_item_from_stage(
 
             _live_auto_progress[item_id] = (40.0, "Đang cào truyện & đăng lên CMS...")
 
+            story_id: int | None = None
             try:
                 with session_factory() as db_cms:
                     stories_service.require_cms_token_configured(db_cms)
@@ -588,16 +589,43 @@ async def _run_item_from_stage(
                     it.updated_at = _utcnow()
                     db.commit()
             except Exception as exc:
-                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                detail_str = str(exc.detail if isinstance(exc, HTTPException) else exc).strip()
                 with session_factory() as db:
                     it = db.get(StudioAutoItem, item_id)
+                    scraped_story = (
+                        db.get(ScrapedStory, story_id) if story_id is not None else None
+                    )
                     if it is not None:
                         it.status = "waiting_chapter_url"
                         it.progress_percent = 45.0
-                        it.progress_message = (
-                            "Cào truyện gặp lỗi — sửa link truyện để cào lại hoặc nhập tay Link Chương 1."
-                        )
-                        it.error_message = str(detail)
+                        if (
+                            scraped_story is not None
+                            and (scraped_story.total_chapters or 0) > 0
+                        ):
+                            it.scraped_story_id = scraped_story.id
+                            it.story_title = scraped_story.title
+                            it.total_chapters = scraped_story.total_chapters
+                            it.cover_image_url = scraped_story.cover_image_url
+                            it.progress_message = (
+                                f"Đã cào được {scraped_story.total_chapters} chương nhưng đăng lên CMS gặp lỗi"
+                                " — kiểm tra cấu hình CMS hoặc nhập tay Link Chương 1."
+                            )
+                            if "lỗi đăng cms" not in detail_str.lower():
+                                detail_str = f"[Lỗi đăng CMS] {detail_str}"
+                        elif story_id is None and any(
+                            kw in detail_str.lower()
+                            for kw in ("cms", "token", "ttc", "cài đặt cms")
+                        ):
+                            it.progress_message = (
+                                "Cấu hình CMS chưa sẵn sàng — kiểm tra Cài đặt CMS hoặc nhập tay Link Chương 1."
+                            )
+                            if "lỗi đăng cms" not in detail_str.lower():
+                                detail_str = f"[Lỗi đăng CMS] {detail_str}"
+                        else:
+                            it.progress_message = (
+                                "Cào truyện gặp lỗi — sửa link truyện để cào lại hoặc nhập tay Link Chương 1."
+                            )
+                        it.error_message = detail_str
                         it.updated_at = _utcnow()
                         db.commit()
                     _refresh_job_status(db, job_id)

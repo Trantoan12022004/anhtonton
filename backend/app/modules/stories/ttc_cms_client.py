@@ -252,27 +252,30 @@ class TtcCmsClient:
             last_error = ""
 
             for attempt in range(4):
-                form_data: list[tuple[str, str]] = [
-                    ("csrf_token", csrf),
-                    ("cover_media_id", ""),
-                    ("remove_featured", "0"),
-                    ("body_edited", "1"),
-                    ("title", clean_title),
-                    ("slug", candidate_slug),
-                    ("category_id", chosen_cat),
-                    ("status", cms_status),
-                    ("excerpt", excerpt),
-                    ("body_html", body_html),
-                    ("body_text", body_text),
-                    (
-                        "featured_image_url",
+                form_data: dict[str, Any] = {
+                    "csrf_token": csrf,
+                    "cover_media_id": "",
+                    "remove_featured": "0",
+                    "body_edited": "1",
+                    "title": clean_title,
+                    "slug": candidate_slug,
+                    "category_id": chosen_cat,
+                    "status": cms_status,
+                    "excerpt": excerpt,
+                    "body_html": body_html,
+                    "body_text": body_text,
+                    "featured_image_url": (
                         cover_image_url.strip()
-                        if (cover_image_url and cover_image_url.strip().startswith("https://") and not (cover_local_path and Path(cover_local_path).is_file()))
-                        else "",
+                        if (
+                            cover_image_url
+                            and cover_image_url.strip().startswith("https://")
+                            and not (cover_local_path and Path(cover_local_path).is_file())
+                        )
+                        else ""
                     ),
-                ]
+                }
                 if chosen_cat:
-                    form_data.append(("category_ids", chosen_cat))
+                    form_data["category_ids"] = [chosen_cat]
 
                 files = _build_multipart_files(cover_local_path)
                 try:
