@@ -36,6 +36,7 @@ logs/
 
 # Local Media files
 *.mp4
+!backend/app/modules/studio/bundled_assets/outros/*.mp4
 *.mov
 *.mkv
 *.avi
