@@ -17,6 +17,7 @@ import {
   PauseCircle,
   Play,
   RefreshCw,
+  Settings,
   Sparkles,
   Trash2,
   Wand2,
@@ -35,6 +36,7 @@ import {
   fetchAutoPipelineJobDetail,
   fetchAutoPipelineJobs,
   fetchStudioPresets,
+  fetchStudioSettings,
   resumeAutoPipelineItem,
   startAutoPipelineJob,
 } from "./api";
@@ -44,6 +46,7 @@ interface AutoPipelineRunnerProps {
   onOpenContentTab?: () => void;
   onOpenPresetEditor?: () => void;
   onOpenSiteIssues?: () => void;
+  onOpenSettingsTab?: () => void;
 }
 
 async function openInApp(url: string, title: string): Promise<void> {
@@ -69,6 +72,7 @@ export function AutoPipelineRunner({
   onOpenContentTab,
   onOpenPresetEditor,
   onOpenSiteIssues,
+  onOpenSettingsTab,
 }: AutoPipelineRunnerProps) {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
@@ -122,6 +126,12 @@ export function AutoPipelineRunner({
     queryKey: ["studio-presets"],
     queryFn: fetchStudioPresets,
   });
+
+  const studioSettingsQuery = useQuery({
+    queryKey: ["studio-settings"],
+    queryFn: fetchStudioSettings,
+  });
+  const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
 
   const jobsQuery = useQuery({
     queryKey: ["studio-auto-jobs"],
@@ -362,6 +372,15 @@ export function AutoPipelineRunner({
   };
 
   const isType2 = pipelineMode === "caption_only_wait_video";
+  const hasHeavyAiSelected = useMemo(() => {
+    if (isType2) return false;
+    const selectedSet = new Set(selectedPresetIds);
+    return presets.some(
+      (p) =>
+        selectedSet.has(p.id) &&
+        (p.enhance_mode === "ai_realesrgan" || p.subtitle_enabled),
+    );
+  }, [isType2, presets, selectedPresetIds]);
   const totalExpectedOutputs = isType2
     ? parsedReelsUrls.length
     : parsedReelsUrls.length * selectedPresetIds.length;
@@ -662,22 +681,46 @@ export function AutoPipelineRunner({
           </div>
           <p className="text-xs text-zinc-400">
             Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1.
+            {hasHeavyAiSelected && (
+              <span className="ml-1.5 text-amber-300">
+                (Model AI Upscale / phụ đề tự xếp hàng 1 luồng để chạy mượt; các bước khác vẫn chạy {configuredConcurrency} luồng)
+              </span>
+            )}
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={totalExpectedOutputs === 0 || startMutation.isPending}
-          onClick={() => startMutation.mutate()}
-          className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {startMutation.isPending ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Wand2 className="h-4 w-4" />
-          )}
-          Bắt đầu Tự động hóa
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200">
+            <Settings className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              Theo Cài đặt:{" "}
+              <strong className="text-white">{configuredConcurrency} luồng song song</strong>
+            </span>
+            {onOpenSettingsTab && (
+              <button
+                type="button"
+                onClick={onOpenSettingsTab}
+                className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+              >
+                Đổi
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={totalExpectedOutputs === 0 || startMutation.isPending}
+            onClick={() => startMutation.mutate()}
+            className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {startMutation.isPending ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Wand2 className="h-4 w-4" />
+            )}
+            Bắt đầu Tự động hóa
+          </button>
+        </div>
       </div>
 
       {/* Live Progress & History */}
@@ -786,6 +829,7 @@ export function AutoPipelineRunner({
                   <div className="mt-1 text-[11px] text-zinc-400">
                     Xong: <strong className="text-emerald-300">{activeJob.completed_items}</strong> /{" "}
                     {activeJob.total_items}
+                    {" "}· {activeJob.max_concurrency ?? 2} luồng song song
                     {activeJob.waiting_items > 0 && (
                       <>
                         {" "}· Chờ nhập tay:{" "}

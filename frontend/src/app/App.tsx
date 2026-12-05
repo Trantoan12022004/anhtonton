@@ -154,7 +154,10 @@ export function App() {
             initialHighlightCampaignId={autopostHighlightId}
           />
         ) : (
-          <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
+          <MediaStudioModule
+            onOpenContentTab={() => setActiveNav("content")}
+            onOpenSettingsTab={() => setActiveNav("system")}
+          />
         )}
       </main>
 

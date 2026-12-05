@@ -410,6 +410,7 @@ class AutoPipelineJobOut(BaseModel):
     completed_items: int
     waiting_items: int
     failed_items: int
+    max_concurrency: int = 2
     overall_progress_percent: float = 0.0
     output_dir: str
     started_at: datetime | None = None

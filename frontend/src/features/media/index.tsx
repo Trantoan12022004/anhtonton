@@ -44,9 +44,13 @@ type StudioSection =
 
 interface MediaStudioModuleProps {
   onOpenContentTab?: () => void;
+  onOpenSettingsTab?: () => void;
 }
 
-export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps = {}) {
+export function MediaStudioModule({
+  onOpenContentTab,
+  onOpenSettingsTab,
+}: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
   const [section, setSection] = useState<StudioSection>({ kind: "auto_option2" });
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -433,11 +437,13 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
               onOpenSiteIssues={() => setSection({ kind: "story_scraper", tab: "site_issues" })}
+              onOpenSettingsTab={onOpenSettingsTab}
             />
           ) : section?.kind === "batch_option1" ? (
             <BatchPresetRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
+              onOpenSettingsTab={onOpenSettingsTab}
             />
           ) : section?.kind === "studio_editor" ? (
             <VideoStudioEditorView />

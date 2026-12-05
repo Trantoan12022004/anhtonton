@@ -8,6 +8,7 @@ import tempfile
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.modules.media.video_utils import probe_video_metadata
+from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
 from app.modules.studio.schemas import CanvasOverlayItem, SubtitleConfigSchema
 from app.modules.studio.subtitle_engine import WordTiming, generate_ass_subtitles_for_video
@@ -521,20 +522,23 @@ def render_video_with_preset(
                     "Chưa cài gói AI Upscale (realesrgan-ncnn-vulkan.exe). "
                     "Hãy bấm nút 'Cài AI Upscale (GPU)' trong tab Làm nét hoặc chọn chế độ 'HD Nhanh'."
                 )
-            _emit(ai_start, "Đang làm nét AI 2x bằng GPU Real-ESRGAN...")
             upscaled_path = tmp_dir / "upscaled_ai.mp4"
-            working_video = upscale_video_realesrgan_vulkan(
-                ffmpeg_path,
-                input_video,
-                upscaled_path,
-                fps=src_fps,
-                realesrgan_bin=realesrgan_bin,
-                use_nvenc=spec.use_nvenc and is_nvenc_available(ffmpeg_path),
-                on_progress=lambda frac: _emit(
-                    ai_start + ai_span * frac,
-                    f"Đang làm nét AI GPU Real-ESRGAN ({int(round(frac * 100))}%)...",
-                ),
-            )
+            with acquire_heavy_ai_slot(
+                on_wait=lambda: _emit(ai_start, "Đang chờ lượt GPU AI (Real-ESRGAN)...")
+            ):
+                _emit(ai_start, "Đang làm nét AI 2x bằng GPU Real-ESRGAN...")
+                working_video = upscale_video_realesrgan_vulkan(
+                    ffmpeg_path,
+                    input_video,
+                    upscaled_path,
+                    fps=src_fps,
+                    realesrgan_bin=realesrgan_bin,
+                    use_nvenc=spec.use_nvenc and is_nvenc_available(ffmpeg_path),
+                    on_progress=lambda frac: _emit(
+                        ai_start + ai_span * frac,
+                        f"Đang làm nét AI GPU Real-ESRGAN ({int(round(frac * 100))}%)...",
+                    ),
+                )
             up_meta = probe_video_metadata(working_video, ffprobe_path)
             if up_meta.width and up_meta.height:
                 if up_meta.height >= up_meta.width and up_meta.width > 1080:
@@ -548,22 +552,41 @@ def render_video_with_preset(
         # Step 2: Optional Offline English Subtitles (.ass) via faster-whisper
         ass_path: Path | None = None
         if has_sub:
-            _emit(sub_start, f"Đang nhận diện thoại tiếng Anh offline ({spec.subtitle_model})...")
             sub_cfg = spec.subtitle_config or SubtitleConfigSchema()
             cand_ass = tmp_dir / "subtitles.ass"
-            subtitle_count = generate_ass_subtitles_for_video(
-                working_video,
-                cand_ass,
-                config=sub_cfg,
-                model_size=spec.subtitle_model,
-                speed=spec.speed,
-                play_res=(target_w, target_h),
-                precomputed_words=precomputed_words,
-                on_progress=lambda frac: _emit(
-                    sub_start + sub_span * frac,
-                    f"Đang tạo phụ đề offline ({int(round(frac * 100))}%)...",
-                ),
-            )
+            if precomputed_words is None:
+                with acquire_heavy_ai_slot(
+                    on_wait=lambda: _emit(sub_start, "Đang chờ lượt tạo phụ đề AI (Whisper)...")
+                ):
+                    _emit(sub_start, f"Đang nhận diện thoại tiếng Anh offline ({spec.subtitle_model})...")
+                    subtitle_count = generate_ass_subtitles_for_video(
+                        working_video,
+                        cand_ass,
+                        config=sub_cfg,
+                        model_size=spec.subtitle_model,
+                        speed=spec.speed,
+                        play_res=(target_w, target_h),
+                        precomputed_words=None,
+                        on_progress=lambda frac: _emit(
+                            sub_start + sub_span * frac,
+                            f"Đang tạo phụ đề offline ({int(round(frac * 100))}%)...",
+                        ),
+                    )
+            else:
+                _emit(sub_start, "Đang ghép phụ đề đã nhận diện...")
+                subtitle_count = generate_ass_subtitles_for_video(
+                    working_video,
+                    cand_ass,
+                    config=sub_cfg,
+                    model_size=spec.subtitle_model,
+                    speed=spec.speed,
+                    play_res=(target_w, target_h),
+                    precomputed_words=precomputed_words,
+                    on_progress=lambda frac: _emit(
+                        sub_start + sub_span * frac,
+                        f"Đang tạo phụ đề offline ({int(round(frac * 100))}%)...",
+                    ),
+                )
             if subtitle_count > 0 and cand_ass.is_file():
                 ass_path = cand_ass
 

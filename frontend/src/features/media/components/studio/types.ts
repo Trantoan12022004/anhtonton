@@ -318,6 +318,7 @@ export interface AutoPipelineJob {
   completed_items: number;
   waiting_items: number;
   failed_items: number;
+  max_concurrency: number;
   overall_progress_percent: number;
   output_dir: string;
   started_at: string | null;

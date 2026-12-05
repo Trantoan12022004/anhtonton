@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   Sparkles,
   Trash2,
   X,
@@ -39,11 +40,13 @@ import type { BatchRenderItem, BatchRenderJob, StudioPresetItem } from "./types"
 interface BatchPresetRunnerProps {
   onOpenContentTab?: () => void;
   onOpenPresetEditor?: () => void;
+  onOpenSettingsTab?: () => void;
 }
 
 export function BatchPresetRunner({
   onOpenContentTab,
   onOpenPresetEditor,
+  onOpenSettingsTab,
 }: BatchPresetRunnerProps) {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
@@ -57,8 +60,6 @@ export function BatchPresetRunner({
   const [showManualInput, setShowManualInput] = useState(false);
 
   const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
-  const [maxConcurrency, setMaxConcurrency] = useState<number>(2);
-  const [concurrencySynced, setConcurrencySynced] = useState(false);
 
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [previewState, setPreviewState] = useState<{
@@ -106,12 +107,7 @@ export function BatchPresetRunner({
     queryFn: fetchStudioSettings,
   });
 
-  useEffect(() => {
-    if (!concurrencySynced && studioSettingsQuery.data?.max_concurrent_video_jobs) {
-      setMaxConcurrency(Math.max(1, Math.min(4, studioSettingsQuery.data.max_concurrent_video_jobs)));
-      setConcurrencySynced(true);
-    }
-  }, [concurrencySynced, studioSettingsQuery.data]);
+  const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
 
   const jobsQuery = useQuery({
     queryKey: ["studio-batch-jobs"],
@@ -158,7 +154,6 @@ export function BatchPresetRunner({
       startBatchRenderJob({
         video_paths: selectedVideos.map((v) => v.path),
         preset_ids: selectedPresetIds,
-        max_concurrency: maxConcurrency,
       }),
     onSuccess: (created) => {
       setActiveJobId(created.id);
@@ -671,24 +666,29 @@ export function BatchPresetRunner({
             Mỗi video render xong sẽ lưu thành 1 dòng độc lập trong Tab Content (để trống Caption &amp; Link Chương 1).
             {hasHeavyAiSelected && (
               <span className="ml-1.5 text-amber-300">
-                (Tự động giới hạn 1 luồng song song để bảo vệ 4GB VRAM khi dùng AI Upscale / Sub Whisper)
+                (Model AI Upscale / phụ đề tự xếp hàng 1 luồng để chạy mượt; các bước khác vẫn chạy {configuredConcurrency} luồng)
               </span>
             )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <select
-            value={hasHeavyAiSelected ? 1 : maxConcurrency}
-            disabled={hasHeavyAiSelected}
-            onChange={(e) => setMaxConcurrency(Number(e.target.value))}
-            className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
-          >
-            <option value={1}>1 luồng (An toàn GPU)</option>
-            <option value={2}>2 luồng song song</option>
-            <option value={3}>3 luồng song song (Khỏe)</option>
-            <option value={4}>4 luồng song song (Tối đa)</option>
-          </select>
+          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200">
+            <Settings className="h-3.5 w-3.5 text-indigo-400" />
+            <span>
+              Theo Cài đặt:{" "}
+              <strong className="text-white">{configuredConcurrency} luồng song song</strong>
+            </span>
+            {onOpenSettingsTab && (
+              <button
+                type="button"
+                onClick={onOpenSettingsTab}
+                className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+              >
+                Đổi
+              </button>
+            )}
+          </div>
 
           <button
             type="button"

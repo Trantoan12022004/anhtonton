@@ -16,6 +16,7 @@ from app.modules.media.video_utils import (
     probe_video_metadata,
 )
 from app.modules.studio import service as studio_service
+from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import slugify_filter
 from app.modules.studio.models import StudioBatchItem, StudioBatchJob, StudioPreset
 from app.modules.studio.render_engine import render_video_with_preset
@@ -259,15 +260,29 @@ async def _run_batch_job(
                     lock = subtitle_locks.setdefault(cache_key, asyncio.Lock())
                     async with lock:
                         if cache_key not in subtitle_cache:
-                            _live_item_progress[item_id] = (
-                                10.0,
-                                f"Đang nhận diện phụ đề EN ({spec.subtitle_model})...",
-                            )
+                            def _run_whisper_queued(
+                                vp=src_path,
+                                msize=spec.subtitle_model,
+                                iid=item_id,
+                            ) -> list[WordTiming]:
+                                with acquire_heavy_ai_slot(
+                                    on_wait=lambda: _live_item_progress.__setitem__(
+                                        iid,
+                                        (8.0, "Đang chờ lượt tạo phụ đề AI (Whisper)..."),
+                                    )
+                                ):
+                                    _live_item_progress[iid] = (
+                                        10.0,
+                                        f"Đang nhận diện phụ đề EN ({msize})...",
+                                    )
+                                    return transcribe_video_to_words(
+                                        vp,
+                                        model_size=msize,
+                                        speed=1.0,
+                                    )
+
                             subtitle_cache[cache_key] = await asyncio.to_thread(
-                                transcribe_video_to_words,
-                                src_path,
-                                model_size=spec.subtitle_model,
-                                speed=1.0,
+                                _run_whisper_queued
                             )
                         spd = max(0.25, float(spec.speed or 1.0))
                         precomputed_words = [
@@ -398,17 +413,15 @@ async def start_batch_render_job(
     for pid in unique_preset_ids:
         presets.append(studio_service.get_preset_or_404(db, pid))
 
-    # Respect StudioSettings.max_concurrent_video_jobs unless overridden; clamp to 1 for heavy AI
-    has_heavy_ai = any(
-        p.enhance_mode == "ai_realesrgan" or p.subtitle_enabled for p in presets
-    )
+    # Run at the exact concurrency configured in Settings; heavy AI steps serialize internally to 1 slot
     studio_cfg = studio_service.ensure_studio_settings(db)
+    configured_concurrency = max(1, min(int(studio_cfg.max_concurrent_video_jobs or 2), 4))
     requested_concurrency = (
         payload.max_concurrency
         if payload.max_concurrency is not None
-        else int(studio_cfg.max_concurrent_video_jobs or 2)
+        else configured_concurrency
     )
-    effective_concurrency = 1 if has_heavy_ai else max(1, min(requested_concurrency, 4))
+    effective_concurrency = max(1, min(int(requested_concurrency), 4))
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_slug = f"batch-{stamp}-{uuid.uuid4().hex[:4]}"
