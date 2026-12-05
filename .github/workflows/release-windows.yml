@@ -183,36 +183,46 @@ jobs:
 
           $proc = [System.Diagnostics.Process]::Start($psi)
           try {
-            $ok = $false
-            for ($i = 0; $i -lt 45; $i++) {
+            $healthy = $false
+            $lastHealthErr = ""
+            for ($i = 0; $i -lt 60; $i++) {
               Start-Sleep -Milliseconds 500
               try {
                 $h = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 2
                 if ($h.status -eq "ok" -and $h.ffmpeg.available) {
-                  $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/stories/config" -TimeoutSec 2
-                  if (-not $cfg.cms_provider) {
-                    throw "Missing cms_provider from /api/v1/stories/config"
-                  }
-                  $flts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/filters" -TimeoutSec 5)
-                  $prts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/presets" -TimeoutSec 5)
-                  if ($flts.Count -lt 12) {
-                    throw "Expected >= 12 bundled+builtin studio filters, got $($flts.Count)"
-                  }
-                  if ($prts.Count -lt 3) {
-                    throw "Expected >= 3 bundled studio presets, got $($prts.Count)"
-                  }
-                  Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider), filters=$($flts.Count), presets=$($prts.Count)"
-                  $ok = $true
+                  $healthy = $true
                   break
                 }
               } catch {
+                $lastHealthErr = $_.Exception.Message
                 if ($proc.HasExited) { break }
               }
             }
-            if (-not $ok) {
+            if (-not $healthy) {
               $logFile = Join-Path $tmpApp "logs\backend.log"
               if (Test-Path $logFile) { Get-Content $logFile -Tail 60 }
+              if ($lastHealthErr) { Write-Host "Last health error: $lastHealthErr" }
               throw "Packaged anhtonton-backend.exe failed health smoke test."
+            }
+
+            try {
+              $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/stories/config" -TimeoutSec 10
+              if (-not $cfg.cms_provider) {
+                throw "Missing cms_provider from /api/v1/stories/config"
+              }
+              $flts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/filters" -TimeoutSec 30)
+              $prts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/presets" -TimeoutSec 30)
+              if ($flts.Count -lt 12) {
+                throw "Expected >= 12 bundled+builtin studio filters, got $($flts.Count)"
+              }
+              if ($prts.Count -lt 3) {
+                throw "Expected >= 3 bundled studio presets, got $($prts.Count)"
+              }
+              Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider), filters=$($flts.Count), presets=$($prts.Count)"
+            } catch {
+              $logFile = Join-Path $tmpApp "logs\backend.log"
+              if (Test-Path $logFile) { Get-Content $logFile -Tail 60 }
+              throw "Packaged smoke check failed: $($_.Exception.Message)"
             }
           } finally {
             if (-not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
