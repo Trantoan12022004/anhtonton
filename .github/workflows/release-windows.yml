@@ -2,27 +2,39 @@ name: Build & Release Windows Installer
 
 on:
   push:
-    branches:
-      - main
-    paths-ignore:
-      - "**.md"
-      - ".gitignore"
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       bump_type:
-        description: "Loại tăng phiên bản (patch = 0.1.X+1, minor = 0.X+1.0)"
+        description: "Loại tăng phiên bản (patch = X.Y.Z+1, minor = X.Y+1.0, major = X+1.0.0)"
         required: false
         default: "patch"
         type: choice
         options:
           - patch
           - minor
+          - major
+      explicit_version:
+        description: "Phiên bản chỉ định thủ công (VD: 1.0.0; để trống = tự tính)"
+        required: false
+        default: ""
+        type: string
+      release_mode:
+        description: "Chế độ phát hành GitHub Release"
+        required: false
+        default: "publish"
+        type: choice
+        options:
+          - publish
+          - draft
+          - prerelease
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-windows-main
+  group: release-windows-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -92,6 +104,22 @@ jobs:
         shell: pwsh
         run: npm --prefix frontend ci
 
+      - name: Verify Clean Alembic Migration (upgrade head)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpDb = Join-Path $env:RUNNER_TEMP "release-alembic.db"
+          Remove-Item $tmpDb -ErrorAction SilentlyContinue
+          $env:DATABASE_URL = "sqlite:///" + ($tmpDb -replace "\\", "/")
+          Push-Location backend
+          try {
+            alembic upgrade head
+            if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+            Remove-Item $tmpDb -ErrorAction SilentlyContinue
+          }
+
       - name: Run Backend Tests (pytest)
         shell: pwsh
         run: pytest backend/tests
@@ -102,8 +130,13 @@ jobs:
         run: |
           $bump = "${{ github.event.inputs.bump_type }}"
           if (-not $bump) { $bump = "patch" }
+          $explicit = "${{ github.event.inputs.explicit_version }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          & ./scripts/compute-next-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
+          if ($explicit.Trim()) {
+            & ./scripts/compute-next-version.ps1 -BumpType $bump -ExplicitVersion $explicit -Apply -NotesOutPath $notesFile
+          } else {
+            & ./scripts/compute-next-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
+          }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
 
       - name: Run Frontend Typecheck & Production Build
@@ -150,7 +183,11 @@ jobs:
               try {
                 $h = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/health" -TimeoutSec 2
                 if ($h.status -eq "ok" -and $h.ffmpeg.available) {
-                  Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK"
+                  $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/stories/config" -TimeoutSec 2
+                  if (-not $cfg.cms_provider) {
+                    throw "Missing cms_provider from /api/v1/stories/config"
+                  }
+                  Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider)"
                   $ok = $true
                   break
                 }
@@ -192,7 +229,25 @@ jobs:
             }
           }
 
-          gh release create $tag $installer $blockmap $latestYml `
-            --target "$env:GITHUB_SHA" `
-            --title "AutoReel Studio $tag" `
-            --notes-file $notesFile
+          $mode = "${{ github.event.inputs.release_mode }}"
+          if (-not $mode) { $mode = "publish" }
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            $installer, $blockmap, $latestYml,
+            "--target", "$env:GITHUB_SHA",
+            "--title", "AutoReel Studio $tag",
+            "--notes-file", $notesFile
+          )
+          if ($mode -eq "draft") {
+            $ghArgs += "--draft"
+          } elseif ($mode -eq "prerelease") {
+            $ghArgs += "--prerelease"
+          } else {
+            $ghArgs += "--latest"
+          }
+
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }

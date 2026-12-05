@@ -1,6 +1,7 @@
 param(
-    [ValidateSet("patch", "minor")]
+    [ValidateSet("patch", "minor", "major")]
     [string]$BumpType = "patch",
+    [string]$ExplicitVersion = "",
     [switch]$Apply,
     [switch]$DryRun,
     [string]$NotesOutPath = ""
@@ -11,6 +12,7 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
 $FrontendPkgPath = Join-Path $RepoRoot "frontend\package.json"
+$FrontendLockPath = Join-Path $RepoRoot "frontend\package-lock.json"
 $RootPkgPath = Join-Path $RepoRoot "package.json"
 $BackendConfigPath = Join-Path $RepoRoot "backend\app\core\config.py"
 
@@ -24,7 +26,26 @@ $Major = [int]$Matches[1]
 $Minor = [int]$Matches[2]
 $BasePatch = [int]$Matches[3]
 
-# Scan all existing semver tags vMAJOR.MINOR.PATCH
+# Resolve explicit version (parameter or pushed git tag vX.Y.Z)
+$ResolvedExplicit = ""
+if ($ExplicitVersion -and $ExplicitVersion.Trim()) {
+    $ResolvedExplicit = $ExplicitVersion.Trim().TrimStart("v", "V")
+} elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+    $ResolvedExplicit = $Matches[1]
+}
+
+if ($ResolvedExplicit) {
+    if ($ResolvedExplicit -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+        throw "Phien ban chi dinh khong hop le (phai co dang X.Y.Z): $ResolvedExplicit"
+    }
+    $NextVersion = $ResolvedExplicit
+    $NextTag = "v$NextVersion"
+} else {
+    $NextVersion = ""
+    $NextTag = ""
+}
+
+# Scan all existing semver tags vMAJOR.MINOR.PATCH (exclude NextTag itself when computing release notes)
 $AllTags = @(& git tag -l "v*.*.*" 2>$null)
 $LastTag = ""
 $MaxMajor = $Major
@@ -34,6 +55,9 @@ $MaxPatch = $BasePatch
 $SemverTags = @()
 foreach ($t in $AllTags) {
     $trimmed = "$t".Trim()
+    if ($NextTag -and $trimmed -eq $NextTag) {
+        continue
+    }
     if ($trimmed -match '^v(\d+)\.(\d+)\.(\d+)$') {
         $SemverTags += [PSCustomObject]@{
             Tag = $trimmed
@@ -58,18 +82,23 @@ if ($SemverTags.Count -gt 0) {
     }
 }
 
-if ($BumpType -eq "minor") {
-    $NextMajor = $MaxMajor
-    $NextMinor = $MaxMinor + 1
-    $NextPatch = 0
-} else {
-    $NextMajor = $MaxMajor
-    $NextMinor = $MaxMinor
-    $NextPatch = $MaxPatch + 1
+if (-not $NextVersion) {
+    if ($BumpType -eq "major") {
+        $NextMajor = $MaxMajor + 1
+        $NextMinor = 0
+        $NextPatch = 0
+    } elseif ($BumpType -eq "minor") {
+        $NextMajor = $MaxMajor
+        $NextMinor = $MaxMinor + 1
+        $NextPatch = 0
+    } else {
+        $NextMajor = $MaxMajor
+        $NextMinor = $MaxMinor
+        $NextPatch = $MaxPatch + 1
+    }
+    $NextVersion = "$NextMajor.$NextMinor.$NextPatch"
+    $NextTag = "v$NextVersion"
 }
-
-$NextVersion = "$NextMajor.$NextMinor.$NextPatch"
-$NextTag = "v$NextVersion"
 
 # Build release notes from commits since last tag
 if ($LastTag) {
@@ -82,7 +111,7 @@ if (-not $CommitLines -or $CommitLines.Count -eq 0) {
 }
 
 $ReleaseNotes = @(
-    "## Anhtonton Studio $NextTag"
+    "## AutoReel Studio $NextTag"
     ""
     "### Thay doi trong phien ban nay"
 ) + $CommitLines
@@ -102,6 +131,14 @@ if ($Apply -and -not $DryRun) {
     $feRaw = ([System.IO.File]::ReadAllText($FrontendPkgPath, $Utf8NoBom)).TrimStart([char]0xFEFF)
     $feUpdated = [regex]::Replace($feRaw, '("version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
     [System.IO.File]::WriteAllText($FrontendPkgPath, $feUpdated, $Utf8NoBom)
+
+    # Update frontend/package-lock.json root & packages[""] versions
+    if (Test-Path $FrontendLockPath) {
+        $lockRaw = ([System.IO.File]::ReadAllText($FrontendLockPath, $Utf8NoBom)).TrimStart([char]0xFEFF)
+        $lockUpdated = [regex]::Replace($lockRaw, '(?s)^(\{\s*"name"\s*:\s*"anhtonton-frontend",\s*"version"\s*:\s*")([^"]+)(")', "`${1}$NextVersion`${3}", 1)
+        $lockUpdated = [regex]::Replace($lockUpdated, '""\s*:\s*\{\s*"name"\s*:\s*"anhtonton-frontend",\s*"version"\s*:\s*"([^"]+)"', { param($m) $m.Value.Substring(0, $m.Value.LastIndexOf($m.Groups[1].Value)) + $NextVersion + '"' }, 1)
+        [System.IO.File]::WriteAllText($FrontendLockPath, $lockUpdated, $Utf8NoBom)
+    }
 
     # Update root package.json
     $rootRaw = ([System.IO.File]::ReadAllText($RootPkgPath, $Utf8NoBom)).TrimStart([char]0xFEFF)

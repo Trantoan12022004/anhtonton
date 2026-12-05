@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AutoReel Studio"
-    app_version: str = "0.1.0"
+    app_version: str = "1.0.0"
     app_env: str = "development"
     api_host: str = "127.0.0.1"
     api_port: int = 8765
