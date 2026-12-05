@@ -57,6 +57,7 @@ hiddenimports += collect_submodules("alembic")
 datas = [
     (str(spec_dir / "alembic"), "alembic"),
     (str(spec_dir / "alembic.ini"), "."),
+    (str(spec_dir / "app" / "modules" / "studio" / "bundled_assets"), "app/modules/studio/bundled_assets"),
 ]
 binaries = []
 

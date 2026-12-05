@@ -7,10 +7,10 @@ import shutil
 from urllib.parse import quote
 import uuid
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import BACKEND_ROOT, get_settings
 from app.core.database import SessionLocal
 from app.modules.media import service as media_service
 from app.modules.media.video_utils import probe_video_metadata
@@ -204,13 +204,201 @@ def ensure_builtin_filters(db: Session) -> None:
         db.commit()
 
 
+def ensure_bundled_studio_defaults(db: Session) -> None:
+    """Seed bundled color filters, icons, outro, and presets once per studio media directory."""
+    ensure_builtin_filters(db)
+    settings = get_settings()
+    studio_dir = settings.resolved_studio_dir
+    marker = studio_dir / ".studio_defaults_v1_seeded"
+    if marker.is_file():
+        return
+
+    bundle_dir = BACKEND_ROOT / "app" / "modules" / "studio" / "bundled_assets"
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+
+    changed = False
+
+    # 1. Seed bundled color filters (skip if already imported by CapCut scan or previous run)
+    filters_root = settings.resolved_studio_filters_dir
+    filter_id_by_name: dict[str, int] = {
+        r.name.lower(): r.id
+        for r in db.execute(select(StudioColorFilter)).scalars().all()
+    }
+    for f_spec in manifest.get("filters") or []:
+        f_name = str(f_spec.get("name") or "").strip()
+        f_slug_base = str(f_spec.get("slug") or slugify_filter(f_name)).strip()
+        if not f_name or not f_slug_base:
+            continue
+        full_slug = f"bundled-{f_slug_base}"
+        existing_filter = db.execute(
+            select(StudioColorFilter).where(
+                (StudioColorFilter.slug == full_slug)
+                | (func.lower(StudioColorFilter.name) == f_name.lower())
+            )
+        ).scalar_one_or_none()
+        if existing_filter is not None:
+            filter_id_by_name[f_name.lower()] = existing_filter.id
+            continue
+
+        src_cube = bundle_dir / str(f_spec.get("cube_rel") or "")
+        if not src_cube.is_file():
+            continue
+        fdir = filters_root / full_slug
+        fdir.mkdir(parents=True, exist_ok=True)
+        dest_cube = (fdir / "filter.cube").resolve()
+        shutil.copy2(src_cube, dest_cube)
+
+        dest_cover_str: str | None = None
+        cov_rel = f_spec.get("cover_rel")
+        if cov_rel:
+            src_cov = bundle_dir / str(cov_rel)
+            if src_cov.is_file():
+                dest_cov = (fdir / src_cov.name).resolve()
+                shutil.copy2(src_cov, dest_cov)
+                dest_cover_str = str(dest_cov)
+
+        row_flt = StudioColorFilter(
+            name=f_name,
+            slug=full_slug,
+            source_type="builtin",
+            capcut_effect_id=None,
+            category=f_spec.get("category"),
+            is_vip_tag=bool(f_spec.get("is_vip_tag", False)),
+            lut_cube_path=str(dest_cube),
+            cover_local_path=dest_cover_str,
+            lut_size=int(f_spec.get("lut_size") or 33),
+        )
+        db.add(row_flt)
+        db.flush()
+        filter_id_by_name[f_name.lower()] = row_flt.id
+        changed = True
+
+    # 2. Seed bundled icon assets
+    icons_root = settings.resolved_studio_icons_dir
+    icon_id_by_name: dict[str, int] = {
+        r.name: r.id for r in db.execute(select(StudioIconAsset)).scalars().all()
+    }
+    for i_spec in manifest.get("icons") or []:
+        i_name = str(i_spec.get("name") or "").strip()
+        if not i_name:
+            continue
+        if i_name in icon_id_by_name:
+            continue
+        src_ico = bundle_dir / str(i_spec.get("file_rel") or "")
+        if not src_ico.is_file():
+            continue
+        dest_ico = (icons_root / src_ico.name).resolve()
+        shutil.copy2(src_ico, dest_ico)
+        row_ico = StudioIconAsset(
+            name=i_name,
+            file_path=str(dest_ico),
+            width=int(i_spec.get("width") or 0),
+            height=int(i_spec.get("height") or 0),
+            has_removed_bg=bool(i_spec.get("has_removed_bg", False)),
+        )
+        db.add(row_ico)
+        db.flush()
+        icon_id_by_name[i_name] = row_ico.id
+        changed = True
+
+    # 3. Seed bundled outro assets
+    outros_root = settings.resolved_studio_outros_dir
+    outro_id_by_name: dict[str, int] = {
+        r.name: r.id for r in db.execute(select(StudioOutroAsset)).scalars().all()
+    }
+    for o_spec in manifest.get("outros") or []:
+        o_name = str(o_spec.get("name") or "").strip()
+        if not o_name or o_name in outro_id_by_name:
+            continue
+        src_out = bundle_dir / str(o_spec.get("file_rel") or "")
+        if not src_out.is_file():
+            continue
+        dest_out = (outros_root / src_out.name).resolve()
+        shutil.copy2(src_out, dest_out)
+        row_out = StudioOutroAsset(
+            name=o_name,
+            file_path=str(dest_out),
+            duration_seconds=o_spec.get("duration_seconds"),
+            width=o_spec.get("width"),
+            height=o_spec.get("height"),
+            size_bytes=dest_out.stat().st_size,
+        )
+        db.add(row_out)
+        db.flush()
+        outro_id_by_name[o_name] = row_out.id
+        changed = True
+
+    # 4. Seed bundled presets (with remapped filter_id, outro_id, and overlay icon_id)
+    existing_preset_names = set(db.execute(select(StudioPreset.name)).scalars().all())
+    for p_spec in manifest.get("presets") or []:
+        p_name = str(p_spec.get("name") or "").strip()
+        if not p_name or p_name in existing_preset_names:
+            continue
+
+        flt_name = str(p_spec.get("filter_name") or "").strip()
+        mapped_filter_id = filter_id_by_name.get(flt_name.lower()) if flt_name else None
+        out_name = str(p_spec.get("outro_name") or "").strip()
+        mapped_outro_id = outro_id_by_name.get(out_name) if out_name else None
+
+        raw_overlays = p_spec.get("overlays") or []
+        mapped_overlays: list[dict] = []
+        for ov in raw_overlays:
+            if not isinstance(ov, dict):
+                continue
+            ov_item = dict(ov)
+            ov_icon_name = ov_item.pop("icon_name", None)
+            if ov_icon_name:
+                ov_item["icon_id"] = icon_id_by_name.get(str(ov_icon_name))
+            mapped_overlays.append(ov_item)
+
+        db.add(
+            StudioPreset(
+                name=p_name,
+                description=p_spec.get("description"),
+                filter_id=mapped_filter_id,
+                filter_intensity=float(p_spec.get("filter_intensity", 100.0)),
+                outro_id=mapped_outro_id,
+                zoom_percent=float(p_spec.get("zoom_percent", 100.0)),
+                offset_x_percent=float(p_spec.get("offset_x_percent", 0.0)),
+                offset_y_percent=float(p_spec.get("offset_y_percent", 0.0)),
+                background_mode=str(p_spec.get("background_mode") or "blur"),
+                speed=float(p_spec.get("speed", 1.0)),
+                enhance_mode=str(p_spec.get("enhance_mode") or "none"),
+                enhance_strength=float(p_spec.get("enhance_strength", 40.0)),
+                subtitle_enabled=bool(p_spec.get("subtitle_enabled", False)),
+                subtitle_model=str(p_spec.get("subtitle_model") or "small.en"),
+                subtitle_config_json=json.dumps(
+                    p_spec.get("subtitle_config") or {}, ensure_ascii=False
+                ),
+                overlays_json=json.dumps(mapped_overlays, ensure_ascii=False),
+                preview_video_path=None,
+            )
+        )
+        existing_preset_names.add(p_name)
+        changed = True
+
+    if changed:
+        db.commit()
+    try:
+        marker.write_text("v1\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def list_color_filters(
     db: Session,
     *,
     source_type: str | None = None,
     search: str | None = None,
 ) -> list[ColorFilterOut]:
-    ensure_builtin_filters(db)
+    ensure_bundled_studio_defaults(db)
     stmt = select(StudioColorFilter)
     if source_type and source_type != "all":
         stmt = stmt.where(StudioColorFilter.source_type == source_type)
@@ -242,6 +430,15 @@ def scan_and_import_capcut_filters(db: Session, *, capcut_cache_dir_override: st
         existing = db.execute(
             select(StudioColorFilter).where(StudioColorFilter.capcut_effect_id == item.effect_id)
         ).scalar_one_or_none()
+        was_bundled_upgrade = False
+        if existing is None:
+            existing = db.execute(
+                select(StudioColorFilter).where(
+                    func.lower(StudioColorFilter.name) == item.title.lower(),
+                    StudioColorFilter.capcut_effect_id.is_(None),
+                )
+            ).scalar_one_or_none()
+            was_bundled_upgrade = existing is not None
 
         slug = existing.slug if existing else _unique_slug(db, item.title, prefix="capcut")
         fdir = filters_root / slug
@@ -292,13 +489,18 @@ def scan_and_import_capcut_filters(db: Session, *, capcut_cache_dir_override: st
             imported_new += 1
         else:
             existing.name = item.title
+            existing.source_type = "capcut_cache"
+            existing.capcut_effect_id = item.effect_id
             existing.category = item.category
             existing.is_vip_tag = item.is_vip_tag
             existing.lut_cube_path = str(cube_path)
             existing.lut_size = lut_size
             if cover_local:
                 existing.cover_local_path = str(cover_local)
-            updated_existing += 1
+            if was_bundled_upgrade:
+                imported_new += 1
+            else:
+                updated_existing += 1
 
     db.commit()
     all_filters = list_color_filters(db)
@@ -531,6 +733,7 @@ def _serialize_icon(row: StudioIconAsset) -> IconAssetOut:
 
 
 def list_icon_assets(db: Session) -> list[IconAssetOut]:
+    ensure_bundled_studio_defaults(db)
     rows = db.execute(select(StudioIconAsset).order_by(desc(StudioIconAsset.id))).scalars().all()
     return [_serialize_icon(r) for r in rows]
 
@@ -616,6 +819,7 @@ def _serialize_outro(row: StudioOutroAsset) -> OutroAssetOut:
 
 
 def list_outro_assets(db: Session) -> list[OutroAssetOut]:
+    ensure_bundled_studio_defaults(db)
     rows = db.execute(select(StudioOutroAsset).order_by(desc(StudioOutroAsset.id))).scalars().all()
     return [_serialize_outro(r) for r in rows]
 
@@ -763,6 +967,7 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
 
 
 def list_presets(db: Session) -> list[StudioPresetOut]:
+    ensure_bundled_studio_defaults(db)
     rows = db.execute(select(StudioPreset).order_by(desc(StudioPreset.updated_at), desc(StudioPreset.id))).scalars().all()
     return [_serialize_preset(db, r) for r in rows]
 

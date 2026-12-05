@@ -415,3 +415,69 @@ def test_three_tier_split_banner_italic_cta_and_2d_video_transform(
             assert res.output_path.stat().st_size > 2000
     finally:
         app.dependency_overrides.clear()
+
+
+def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(cfg_mod.get_settings(), "media_dir", str(tmp_path / "media"))
+    client = _build_test_client()
+    try:
+        with client:
+            presets = client.get("/api/v1/studio/presets").json()
+            filters = client.get("/api/v1/studio/filters").json()
+            icons = client.get("/api/v1/studio/icons").json()
+            outros = client.get("/api/v1/studio/outros").json()
+
+            # 6 parametric builtins + 6 bundled filters = 12 filters total
+            assert len(filters) >= 12
+            flt_by_name = {f["name"]: f for f in filters}
+            for expected_name in (
+                "Neon Tide",
+                "Cool Skin",
+                "Calm",
+                "Sunless Sky",
+                "Cloud Glow",
+                "Moody Blue City",
+            ):
+                assert expected_name in flt_by_name
+                assert Path(flt_by_name[expected_name]["lut_cube_path"]).is_file()
+                assert flt_by_name[expected_name]["cover_url"] is not None
+
+            # 3 icons and 1 outro copied into studio media directory
+            assert len(icons) == 3
+            for ico in icons:
+                assert Path(ico["file_path"]).is_file()
+            icon_ids = {ico["id"] for ico in icons}
+
+            assert len(outros) == 1
+            assert outros[0]["name"] == "video_ghep_san"
+            assert Path(outros[0]["file_path"]).is_file()
+            outro_id = outros[0]["id"]
+
+            # 3 presets with remapped filter_id, outro_id, and overlay icon_id
+            assert len(presets) == 3
+            preset_by_name = {p["name"]: p for p in presets}
+            assert set(preset_by_name.keys()) == {"Preset 2", "Preset 3", "Preset 2 (Copy)"}
+
+            p2 = preset_by_name["Preset 2"]
+            assert p2["filter_id"] == flt_by_name["Neon Tide"]["id"]
+            assert p2["outro_id"] == outro_id
+            p2_icon_overlays = [ov for ov in p2["overlays"] if ov["kind"] == "icon"]
+            assert p2_icon_overlays and p2_icon_overlays[0]["icon_id"] in icon_ids
+
+            p3 = preset_by_name["Preset 3"]
+            assert p3["filter_id"] == flt_by_name["Neon Tide"]["id"]
+            assert p3["outro_id"] == outro_id
+
+            p2_copy = preset_by_name["Preset 2 (Copy)"]
+            assert p2_copy["filter_id"] == flt_by_name["Moody Blue City"]["id"]
+            assert p2_copy["outro_id"] == outro_id
+
+            # Idempotency check: deleting a bundled preset must NOT re-seed it on next API call
+            del_res = client.delete(f"/api/v1/studio/presets/{p2_copy['id']}")
+            assert del_res.status_code == 204
+            after_del = client.get("/api/v1/studio/presets").json()
+            assert {p["name"] for p in after_del} == {"Preset 2", "Preset 3"}
+    finally:
+        app.dependency_overrides.clear()
