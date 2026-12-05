@@ -19,26 +19,23 @@ Tài liệu này quy định kiến trúc, quy trình Git, chuẩn code, bảo m
 
 ---
 
-## 2. Quy trình Git & Phát hành 2 kênh (`main` Dev / `release` Production)
+## 2. Quy trình Git & Phát hành (`main` test nội bộ / `release/v*` CI/CD phát hành)
 
-1. **Không bao giờ sửa code hoặc commit trực tiếp lên `main` hoặc `release`**.
-2. **Không bao giờ tự ý tạo nhánh mới**: trước khi bắt đầu sửa code, Agent phải **đề xuất tạo nhánh mới** (nêu rõ tên nhánh gợi ý) hoặc **đề xuất code tiếp vào nhánh đã có** và **chờ người dùng xác nhận** rồi mới thực hiện `git checkout` / `git checkout -b`.
-3. **Lưu ý quy ước đặt tên nhánh**:
+1. **Không tự ý sửa code hay commit trực tiếp lên `main` khi chưa được xác nhận**: trước khi bắt đầu sửa code, Agent phải **đề xuất tên nhánh làm việc** (`feat/...`, `fix/...`, `chore/...`) hoặc hỏi xác nhận nhánh đích rồi mới thực hiện `git checkout` / `git checkout -b`.
+2. **Quy ước đặt tên nhánh**:
    - Tạo nhánh làm việc từ `main`: `git checkout main && git pull origin main`
-     - `feat/<ten-tinh-nang>` — tính năng mới (VD: `feat/fb-pages-auth`, `feat/fanpage-analytics`).
+     - `feat/<ten-tinh-nang>` — tính năng mới.
      - `fix/<mo-ta-ngan>` — sửa lỗi.
      - `chore/<mo-ta-ngan>` — cấu hình, nâng cấp thư viện, tài liệu.
-   - **Cấm tạo nhánh dạng `release/...`** vì xung đột tên ref với nhánh `release` cố định.
-4. **Commit message** dùng **Conventional Commits**:
+   - Nhánh phát hành: **`release/v<phiên_bản>`** (VD: `release/v1.0.1`, `release/v1.1`). **Không tạo nhánh tên `release` trơn** (không có `/v...`) để tránh xung đột ref với `release/v*`.
+3. **Commit message** dùng **Conventional Commits**:
    - `feat(facebook): add encrypted system user token storage`
    - `fix(media): clamp ffmpeg concurrency limit on windows`
    - `chore(init): scaffold electron frontend and fastapi backend`
-5. **Luồng Push, Build Dev & Phát hành Release**:
-   - Chỉ push nhánh lên `origin` khi tất cả kiểm chứng (Alembic, `pytest`, `typecheck`, `build`) đã đạt.
-   - Chỉ merge nhánh vào `main` sau khi người dùng review và xác nhận:
-     - **Push/merge vào `main`**: CI/CD tự động build bản **Dev** (`AutoReel Studio Dev`, tag `vX.Y.Z-dev.N`, manifest `dev.yml`, chế độ `--prerelease`) để test trước (hỗ trợ nút Update riêng cho kênh `dev`).
-   - Chỉ merge `main` sang `release` khi người dùng báo đã test bản Dev OK và yêu cầu phát hành cho người dùng:
-     - **Push/merge `main` $\rightarrow$ `release`**: CI/CD tự động build bản **Release chính thức** (`AutoReel Studio`, tag `vX.Y.Z`, manifest `latest.yml`, chế độ `--latest`) để cập nhật cho toàn bộ người dùng.
+4. **Luồng Push & Phát hành CI/CD**:
+   - **Nhánh `main` & nhánh `feat/*`, `fix/*`, `chore/*`**: **Không chạy CI/CD** trên GitHub. Người dùng tự test cục bộ rồi mới phát hành.
+   - Chỉ push và merge vào `main` sau khi bộ kiểm chứng cục bộ (Alembic, `pytest`, `typecheck`, `build`) đã đạt và người dùng xác nhận.
+   - Khi người dùng báo đã test xong và yêu cầu phát hành bản mới: tạo nhánh `release/vX.Y.Z` (hoặc `release/vX.Y`) từ `main` và push lên `origin` $\rightarrow$ GitHub Actions (`release-windows.yml`) tự chạy full kiểm chứng, build `AutoReel-Studio-Setup-X.Y.Z.exe` + `latest.yml`, và đăng bản Latest lên GitHub Releases để người dùng tự cập nhật.
 
 ---
 

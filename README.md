@@ -56,66 +56,55 @@ npm run check:frontend
 
 ---
 
-## Quy trình sửa code, build bản Dev (`main`) và phát hành bản Release (`release`)
+## Quy trình sửa code, test và phát hành bản cập nhật (`release/v*`)
 
-Hệ thống CI/CD ([.github/workflows/release-windows.yml](./.github/workflows/release-windows.yml)) hỗ trợ **2 kênh ứng dụng độc lập** cài song song được trên cùng một máy Windows và đều có **nút kiểm tra & tự động cập nhật (Auto-Updater)** trong tab **Cài đặt hệ thống**:
+> **Không chạy CI/CD trên `main`**: nhánh `main` chỉ dùng để lưu code phát triển và test trực tiếp ở máy bạn (push lên `main` không tốn phút GitHub Actions hay tự tạo file `.exe`). CI/CD chỉ kích hoạt khi tạo và đẩy nhánh phát hành **`release/v*`**.
 
-| Kênh | Nhánh Git | Tên App & `appId` | File cài đặt & Manifest | Đối tượng sử dụng |
-| :--- | :--- | :--- | :--- | :--- |
-| **Bản Dev** | `main` | `AutoReel Studio Dev` (`com.anhtonton.studio.dev`) | `AutoReel-Studio-Dev-Setup-X.Y.Z-dev.N.exe` + `dev.yml` | Dev/QA test trực tiếp trước khi phát hành |
-| **Bản Release** | `release` | `AutoReel Studio` (`com.anhtonton.studio`) | `AutoReel-Studio-Setup-X.Y.Z.exe` + `latest.yml` | Bản chính thức cho toàn bộ người dùng |
-
-> **Lưu ý Git**: Không tạo nhánh con dạng `release/...` (VD `release/v1.1`) vì sẽ xung đột tên ref với nhánh `release` cố định. Hãy dùng tên nhánh `feat/...`, `fix/...`, hoặc `chore/...`.
-
-### Bước 1: Sửa bug / làm tính năng mới & test cục bộ
-1. Đồng bộ code mới nhất từ `main` và làm việc trên nhánh riêng (hoặc trực tiếp nếu sửa nhanh theo quy trình repo):
+### Bước 1: Sửa bug / làm tính năng mới & tự test cục bộ
+1. Lấy code mới nhất từ `main`, sửa code và tự test trực tiếp trên máy:
    ```powershell
    git checkout main
    git pull origin main
-   git checkout -b fix/ten-loi-hoac-feat
    ```
-2. Sửa code, chạy dev server để test thực tế (`npm run dev:backend` & `npm run dev:frontend`).
-3. Chạy đầy đủ bộ kiểm chứng trước khi đưa lên `main`:
+   *(Có thể tạo nhánh `fix/...` hoặc `feat/...` khi cần tách việc, sau đó merge vào `main`.)*
+2. Chạy ứng dụng để test thực tế (`npm run dev:backend` & `npm run dev:frontend`), và kiểm tra nhanh:
    ```powershell
    backend\.venv\Scripts\pytest backend\tests
    npm --prefix frontend run typecheck
    npm --prefix frontend run build
    ```
+3. Đẩy code đã test lên `main`:
+   ```powershell
+   git push origin main
+   ```
 
-### Bước 2: Đẩy code lên `main` $\rightarrow$ Tự động ra file `.exe` bản Dev để test
-Khi code đã ổn, merge vào `main` và push lên GitHub:
-```powershell
-git checkout main
-git pull origin main
-git merge --no-ff fix/ten-loi-hoac-feat
-git push origin main
-```
-- GitHub Actions sẽ tự động chạy test + build và đăng bản **Pre-release** mới dạng `v1.0.1-dev.1`, `v1.0.1-dev.2`... tại mục **Releases**.
-- **Cài đặt lần đầu**: tải `AutoReel-Studio-Dev-Setup-*.exe` từ GitHub Releases về cài (chạy song song với bản chính thức, thư mục dữ liệu Windows tách riêng tại `%APPDATA%\AutoReel Studio Dev`).
-- **Các lần sau**: mở app **AutoReel Studio Dev** $\rightarrow$ vào tab **Cài đặt hệ thống** $\rightarrow$ bấm **Kiểm tra cập nhật** $\rightarrow$ **Cập nhật ngay** để app tự tải bản Dev mới nhất mà không cần tải tay.
+### Bước 2: Phát hành bản mới để cập nhật cho người dùng (`release/v*`)
+Khi mọi thứ trên `main` đã test xong và muốn ra bản cập nhật mới:
+1. Tạo nhánh **`release/v<phiên_bản>`** từ `main` và đẩy lên GitHub:
+   ```powershell
+   git checkout -b release/v1.0.1 main
+   git push -u origin release/v1.0.1
+   ```
+2. GitHub Actions ([.github/workflows/release-windows.yml](./.github/workflows/release-windows.yml)) sẽ **tự động**:
+   - Chạy kiểm tra migration (`alembic upgrade head`), test `pytest`, `typecheck`, và build Frontend/Electron.
+   - Đóng gói Backend thành `.exe` (PyInstaller) + smoke test `/api/v1/health` và `/api/v1/stories/config`.
+   - Build bộ cài đặt Windows **`AutoReel-Studio-Setup-X.Y.Z.exe`**, `.blockmap` và `latest.yml`.
+   - Đăng bản **Latest Release** mới lên mục **GitHub Releases** của repo.
 
-### Bước 3: Test Dev đạt $\rightarrow$ Đẩy `main` lên `release` để cập nhật bản mới nhất cho người dùng
-Sau khi test bản Dev trên Windows hoạt động ổn định, hợp nhất `main` vào nhánh `release` và đẩy lên GitHub:
-```powershell
-git checkout release
-git pull origin release
-git merge --no-ff main -m "release: publish next stable version"
-git push origin release
-```
-- GitHub Actions sẽ tự động tính số phiên bản ổn định tiếp theo (`v1.0.1`, `v1.0.2`...), build `AutoReel-Studio-Setup-X.Y.Z.exe` + `latest.yml`, và phát hành bản chính thức (**Latest**) lên GitHub Releases.
-- Người dùng đang mở **AutoReel Studio** (bản chính thức) sẽ tự động nhận thông báo cập nhật qua nút **Cập nhật** trong tab **Cài đặt hệ thống** (và dữ liệu người dùng tại `%APPDATA%\AutoReel Studio` được giữ nguyên).
+### Quy ước đặt tên nhánh `release/v*` & Tự động tính số phiên bản
+| Tên nhánh đẩy lên GitHub | Phiên bản tạo ra | Trường hợp dùng |
+| :--- | :--- | :--- |
+| `release/v1.0.1` | `v1.0.1` | Ra bản vá lỗi cụ thể `1.0.1` |
+| `release/v1.1` | `v1.1.0` | Ra phiên bản tính năng mới `1.1.0` |
+| Push thêm commit lên `release/v1.1` (đã có `v1.1.0`) | `v1.1.1` | Vá nóng trực tiếp trên nhánh phát hành |
+| `release/v2` | `v2.0.0` | Ra phiên bản lớn `2.0.0` |
 
-### Bước 4: Tùy chọn tăng phiên bản lớn (`minor` / `major`) hoặc đóng gói cục bộ
-- **Phát hành bản `minor` (`v1.1.0`) hoặc `major` (`v2.0.0`)**: trên GitHub $\rightarrow$ tab **Actions** $\rightarrow$ chọn **Build & Release Windows Installer** $\rightarrow$ bấm **Run workflow**:
-  - `Use workflow from`: chọn nhánh **`release`** (hoặc `main` nếu build Dev)
-  - `channel`: `auto` (hoặc chọn rõ `release` / `dev`)
-  - `bump_type`: chọn **`minor`** (tăng `0.X.0`) hoặc **`major`** (tăng `X.0.0`)
-  - `explicit_version`: hoặc nhập thẳng số phiên bản mong muốn (VD `1.1.0`)
-  - `release_mode`: `auto` (hoặc `draft` nếu muốn tạo bản nháp kiểm tra trước)
-- **Đóng gói `.exe` thủ công trên máy Windows** (cần có `ffmpeg.exe` & `ffprobe.exe` trong `build-assets/bin/`):
-  ```powershell
-  npm run dist:win
-  ```
+> **Lưu ý Git**: Không đặt tên nhánh là `release` (không có `/v...`) vì Git sẽ xung đột với các nhánh `release/v*`. Nếu có hotfix trên nhánh `release/v*`, nhớ merge ngược về `main` sau khi phát hành xong.
+
+### Bước 3: Cập nhật trên máy người dùng
+- Sau khi workflow trên nhánh `release/v*` chạy xong (~8–10 phút), bản mới đã xuất hiện ở **GitHub Releases**.
+- Người dùng đang mở **AutoReel Studio** vào tab **Cài đặt hệ thống** $\rightarrow$ app tự báo có bản mới và hiện nút **Cập nhật** để tải + cài đặt tự động qua `latest.yml` (giữ nguyên toàn bộ cấu hình và dữ liệu người dùng).
+- **Tùy chọn build `.exe` cục bộ** (cần có `ffmpeg.exe` & `ffprobe.exe` trong `build-assets/bin/`): `npm run dist:win`.
 
 ## Quy trình phát triển
 

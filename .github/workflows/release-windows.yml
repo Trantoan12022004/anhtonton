@@ -3,26 +3,14 @@ name: Build & Release Windows Installer
 on:
   push:
     branches:
-      - main
-      - release
+      - "release/v*"
     paths-ignore:
       - "**.md"
       - ".gitignore"
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
     inputs:
-      channel:
-        description: "Kênh phát hành (auto = theo nhánh: main->dev, release->release)"
-        required: false
-        default: "auto"
-        type: choice
-        options:
-          - auto
-          - dev
-          - release
       bump_type:
-        description: "Loại tăng phiên bản (patch = X.Y.Z+1, minor = X.Y+1.0, major = X+1.0.0)"
+        description: "Loại tăng phiên bản khi chạy tay (patch / minor / major)"
         required: false
         default: "patch"
         type: choice
@@ -31,17 +19,16 @@ on:
           - minor
           - major
       explicit_version:
-        description: "Phiên bản chỉ định thủ công (VD: 1.1.0; để trống = tự tính)"
+        description: "Phiên bản chỉ định thủ công (VD: 1.0.1; để trống = tự lấy theo nhánh release/v* hoặc tăng từ tag cũ)"
         required: false
         default: ""
         type: string
       release_mode:
-        description: "Chế độ phát hành (auto: dev->prerelease, release->publish)"
+        description: "Chế độ phát hành GitHub Release"
         required: false
-        default: "auto"
+        default: "publish"
         type: choice
         options:
-          - auto
           - publish
           - draft
           - prerelease
@@ -145,26 +132,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $reqChannel = "${{ github.event.inputs.channel }}"
-          if ($reqChannel -in @("dev", "release")) {
-            $channel = $reqChannel
-          } elseif ($env:GITHUB_REF_TYPE -eq "tag") {
-            if ($env:GITHUB_REF_NAME -match '-dev\.') { $channel = "dev" } else { $channel = "release" }
-          } elseif ($env:GITHUB_REF_NAME -eq "release") {
-            $channel = "release"
-          } else {
-            $channel = "dev"
-          }
-
           $bump = "${{ github.event.inputs.bump_type }}"
           if (-not $bump) { $bump = "patch" }
           $explicit = "${{ github.event.inputs.explicit_version }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
 
           if ($explicit.Trim()) {
-            & ./scripts/compute-next-version.ps1 -Channel $channel -BumpType $bump -ExplicitVersion $explicit -Apply -NotesOutPath $notesFile
+            & ./scripts/compute-next-version.ps1 -BumpType $bump -ExplicitVersion $explicit -Apply -NotesOutPath $notesFile
           } else {
-            & ./scripts/compute-next-version.ps1 -Channel $channel -BumpType $bump -Apply -NotesOutPath $notesFile
+            & ./scripts/compute-next-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
           }
           if ($LASTEXITCODE -ne 0) { throw "compute-next-version.ps1 failed" }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
@@ -234,22 +210,11 @@ jobs:
             if (-not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
           }
 
-      - name: Build Windows Installer (.exe + .blockmap + channel yml)
+      - name: Build Windows Installer (.exe + .blockmap + latest.yml)
         shell: pwsh
         working-directory: frontend
         run: |
-          $ErrorActionPreference = "Stop"
-          $channel = "${{ steps.version.outputs.channel }}"
-          if ($channel -eq "dev") {
-            & ".\node_modules\.bin\electron-builder.cmd" --win --x64 --config electron-builder.dev.yml --publish never
-            if ($LASTEXITCODE -ne 0) { throw "electron-builder dev failed" }
-            if (-not (Test-Path "../release/dev.yml") -and (Test-Path "../release/latest.yml")) {
-              Copy-Item "../release/latest.yml" "../release/dev.yml" -Force
-            }
-          } else {
-            & ".\node_modules\.bin\electron-builder.cmd" --win --x64 --config electron-builder.yml --publish never
-            if ($LASTEXITCODE -ne 0) { throw "electron-builder release failed" }
-          }
+          & ".\node_modules\.bin\electron-builder.cmd" --win --x64 --config electron-builder.yml --publish never
 
       - name: Publish GitHub Release & Upload Assets
         shell: pwsh
@@ -257,39 +222,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          $channel = "${{ steps.version.outputs.channel }}"
           $ver = "${{ steps.version.outputs.next_version }}"
           $tag = "${{ steps.version.outputs.next_tag }}"
           $notesFile = "${{ steps.version.outputs.notes_file }}"
+          $installer = "release/AutoReel-Studio-Setup-$ver.exe"
+          $blockmap = "release/AutoReel-Studio-Setup-$ver.exe.blockmap"
+          $latestYml = "release/latest.yml"
 
-          if ($channel -eq "dev") {
-            $installer = "release/AutoReel-Studio-Dev-Setup-$ver.exe"
-            $blockmap = "release/AutoReel-Studio-Dev-Setup-$ver.exe.blockmap"
-            $channelYml = "release/dev.yml"
-            $title = "AutoReel Studio Dev $tag"
-          } else {
-            $installer = "release/AutoReel-Studio-Setup-$ver.exe"
-            $blockmap = "release/AutoReel-Studio-Setup-$ver.exe.blockmap"
-            $channelYml = "release/latest.yml"
-            $title = "AutoReel Studio $tag"
-          }
-
-          foreach ($asset in @($installer, $blockmap, $channelYml)) {
+          foreach ($asset in @($installer, $blockmap, $latestYml)) {
             if (-not (Test-Path $asset)) {
               throw "Thieu file release bat buoc: $asset"
             }
           }
 
           $mode = "${{ github.event.inputs.release_mode }}"
-          if (-not $mode -or $mode -eq "auto") {
-            $mode = if ($channel -eq "dev") { "prerelease" } else { "publish" }
-          }
+          if (-not $mode) { $mode = "publish" }
 
           $ghArgs = @(
             "release", "create", $tag,
-            $installer, $blockmap, $channelYml,
+            $installer, $blockmap, $latestYml,
             "--target", "$env:GITHUB_SHA",
-            "--title", $title,
+            "--title", "AutoReel Studio $tag",
             "--notes-file", $notesFile
           )
           if ($mode -eq "draft") {
