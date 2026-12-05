@@ -10,12 +10,13 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Star,
   Trash2,
   Unlock,
   XCircle,
 } from "lucide-react";
 import { fetchTokenPages, toggleTokenPage } from "../api";
-import type { FbTokenItem, TokenGroup } from "../types";
+import type { FbTokenItem } from "../types";
 
 export function formatVnDateTime(iso: string | null): string {
   if (!iso) return "—";
@@ -33,30 +34,30 @@ export function formatVnDateTime(iso: string | null): string {
 
 interface TokenCardProps {
   token: FbTokenItem;
-  groups: TokenGroup[];
   selected: boolean;
   onToggleSelect: (id: number) => void;
-  onChangeGroup: (tokenId: number, groupId: number | null) => void;
+  onPromotePrimary: (tokenId: number) => void;
   onSync: (tokenId: number) => void;
   onOpenVerify: (token: FbTokenItem, unlockFirst?: boolean) => void;
   onLock: (tokenId: number) => void;
   onUnlockOnly: (tokenId: number) => void;
   onDelete: (token: FbTokenItem) => void;
   isSyncing: boolean;
+  isPromoting?: boolean;
 }
 
 export function TokenCard({
   token,
-  groups,
   selected,
   onToggleSelect,
-  onChangeGroup,
+  onPromotePrimary,
   onSync,
   onOpenVerify,
   onLock,
   onUnlockOnly,
   onDelete,
   isSyncing,
+  isPromoting = false,
 }: TokenCardProps) {
   const [expanded, setExpanded] = useState(false);
   const queryClient = useQueryClient();
@@ -74,6 +75,7 @@ export function TokenCard({
       void queryClient.invalidateQueries({ queryKey: ["fb-token-pages", token.id] });
       void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
       void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
     },
   });
 
@@ -100,31 +102,19 @@ export function TokenCard({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-semibold text-white">{token.name}</h3>
-                {token.group_name ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-white"
-                    style={{ backgroundColor: `${token.group_color ?? "#6366f1"}33` }}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: token.group_color ?? "#6366f1" }}
-                    />
-                    {token.group_name}
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
-                    Chưa phân nhóm
-                  </span>
-                )}
                 {token.app_label && (
                   <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
                     App: {token.app_label}
                   </span>
                 )}
-                {token.is_locked && (
+                {token.is_locked ? (
                   <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-2 py-0.5 text-[11px] font-semibold text-rose-300">
                     <Lock className="h-3 w-3" />
                     Đã khóa
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                    Hoạt động
                   </span>
                 )}
               </div>
@@ -145,24 +135,20 @@ export function TokenCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <select
-              value={token.group_id ?? ""}
-              onChange={(e) =>
-                onChangeGroup(token.id, e.target.value ? Number(e.target.value) : null)
-              }
-              title="Chuyển nhóm ca"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="">Chưa phân nhóm</option>
-              {groups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
-
             {!token.is_locked && (
               <>
+                {token.page_count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onPromotePrimary(token.id)}
+                    disabled={isPromoting}
+                    title="Đặt Token này làm Token Chính (#1) cho tất cả Fanpage nó quản lý"
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <Star className="h-3.5 w-3.5" />
+                    Đặt làm Chính
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onOpenVerify(token, false)}
@@ -290,6 +276,7 @@ export function TokenCard({
                 <thead>
                   <tr className="border-b border-zinc-800 text-zinc-400">
                     <th className="pb-2 pr-3 font-medium">Fanpage</th>
+                    <th className="pb-2 pr-3 font-medium">Vai trò trên Page</th>
                     <th className="pb-2 pr-3 font-medium">Page ID</th>
                     <th className="pb-2 pr-3 font-medium">Followers</th>
                     <th className="pb-2 pr-3 font-medium">Quyền BM (tasks)</th>
@@ -313,23 +300,23 @@ export function TokenCard({
                             </div>
                           )}
                           <div>
-                            <div className="flex items-center gap-1.5 font-medium text-zinc-100">
-                              <span>{p.name}</span>
-                              {p.duplicate_in_group && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
-                                  title="Page này đang xuất hiện ở hơn 1 Token trong cùng nhóm"
-                                >
-                                  <AlertTriangle className="h-2.5 w-2.5" />
-                                  Trùng trong nhóm
-                                </span>
-                              )}
-                            </div>
+                            <div className="font-medium text-zinc-100">{p.name}</div>
                             {p.category && (
                               <div className="text-[11px] text-zinc-500">{p.category}</div>
                             )}
                           </div>
                         </div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            p.priority <= 1
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-sky-500/15 text-sky-300"
+                          }`}
+                        >
+                          #{p.priority} {p.role_label}
+                        </span>
                       </td>
                       <td className="py-2 pr-3 font-mono text-zinc-400">{p.fb_page_id}</td>
                       <td className="py-2 pr-3 text-zinc-300">

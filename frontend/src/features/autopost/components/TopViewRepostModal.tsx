@@ -28,7 +28,6 @@ import {
   fetchPageTopViews,
   importTopViewToLocal,
 } from "../api";
-import { describeShiftTimePeriod, pickTokenGroupForTime } from "../shiftUtils";
 import type { PageTopViewItem } from "../types";
 
 export interface TopViewRepostModalProps {
@@ -65,8 +64,6 @@ export function TopViewRepostModal({
 
   const [limit, setLimit] = useState<number>(initialReelId ? 50 : 3);
   const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
-  const [selectedTokenGroupId, setSelectedTokenGroupId] = useState<number | null>(null);
-  const [isManualShift, setIsManualShift] = useState<boolean>(false);
   const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
@@ -86,19 +83,9 @@ export function TopViewRepostModal({
   }, [settingsQuery.data, initialReelId]);
 
   const targetsQuery = useQuery({
-    queryKey: ["autopost-targets", selectedTokenGroupId],
-    queryFn: () => fetchAutoPostTargets(selectedTokenGroupId),
+    queryKey: ["autopost-targets", null],
+    queryFn: () => fetchAutoPostTargets(null),
   });
-
-  const tokenGroups = targetsQuery.data?.token_groups ?? [];
-
-  useEffect(() => {
-    if (isManualShift || tokenGroups.length === 0) return;
-    const matched = pickTokenGroupForTime(tokenGroups, scheduledLocal);
-    if (matched && matched.id !== selectedTokenGroupId) {
-      setSelectedTokenGroupId(matched.id);
-    }
-  }, [isManualShift, tokenGroups, scheduledLocal, selectedTokenGroupId]);
 
   const topViewsQuery = useQuery({
     queryKey: ["autopost-page-top-views", pageId, limit, period],
@@ -180,13 +167,9 @@ export function TopViewRepostModal({
 
   const repostMutation = useMutation({
     mutationFn: () => {
-      if (!selectedTokenGroupId) {
-        throw new Error("Vui lòng chọn Nhóm Token trước khi đăng lại.");
-      }
       const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
       return createSingleRepost({
         page_id: pageId,
-        token_group_id: selectedTokenGroupId,
         content_item_id: isDirectContentMode
           ? initialContentItem?.id ?? null
           : selectedReel?.content_item_id ?? null,
@@ -237,7 +220,6 @@ export function TopViewRepostModal({
       pageTarget.effective_status === "locked_post_error");
 
   const canSubmit =
-    Boolean(selectedTokenGroupId) &&
     hasSourceSelected &&
     !pageBlocked &&
     !(pageTarget && pageTarget.ineligible_reason) &&
@@ -506,52 +488,32 @@ export function TopViewRepostModal({
 
           {/* Repost Configuration */}
           <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
-            {/* Token Group */}
+            {/* Auto Token Info (Primary -> Backup) */}
             <div className="space-y-1.5">
-              <label className="flex items-center justify-between gap-1.5 text-xs font-medium text-zinc-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                  Nhóm Token thực hiện đăng
-                </span>
-                {tokenGroups.length > 0 && (
-                  <span className="text-[10px] font-normal text-indigo-300">
-                    {isManualShift ? (
-                      <button
-                        type="button"
-                        onClick={() => setIsManualShift(false)}
-                        className="text-sky-400 hover:underline"
-                      >
-                        Theo giờ lại
-                      </button>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                Token thực hiện đăng (Tự động Chính → Dự phòng)
+              </label>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs">
+                {pageTarget?.primary_token_name && !pageTarget.token_locked_for_group ? (
+                  <div className="space-y-0.5">
+                    <div className="text-emerald-400">
+                      Chính (#1): <strong>{pageTarget.primary_token_name}</strong>
+                    </div>
+                    {pageTarget.backup_token_names && pageTarget.backup_token_names.length > 0 ? (
+                      <div className="text-[11px] text-sky-400">
+                        Dự phòng: {pageTarget.backup_token_names.join(" → ")}
+                      </div>
                     ) : (
-                      `Tự chọn: ${describeShiftTimePeriod(scheduledLocal)}`
+                      <div className="text-[11px] text-zinc-500">Không có Token dự phòng</div>
                     )}
+                  </div>
+                ) : (
+                  <span className="text-rose-400">
+                    {pageTarget?.ineligible_reason || "Chưa có Token hoạt động cho Page này"}
                   </span>
                 )}
-              </label>
-              <select
-                value={selectedTokenGroupId ?? ""}
-                onChange={(e) => {
-                  setIsManualShift(true);
-                  setSelectedTokenGroupId(Number(e.target.value) || null);
-                }}
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-              >
-                <option value="">-- Chọn Nhóm Token --</option>
-                {tokenGroups.map((tg) => (
-                  <option key={tg.id} value={tg.id}>
-                    {tg.name} ({tg.active_token_count} hoạt động · {tg.unique_page_count} Page)
-                  </option>
-                ))}
-              </select>
-              {pageTarget?.ineligible_reason && !pageBlocked && (
-                <p className="text-[11px] text-rose-400">{pageTarget.ineligible_reason}</p>
-              )}
-              {pageTarget?.token_name_for_group && !pageTarget.token_locked_for_group && (
-                <p className="text-[11px] text-emerald-400">
-                  Sẽ dùng Token: <strong>{pageTarget.token_name_for_group}</strong>
-                </p>
-              )}
+              </div>
             </div>
 
             {/* Optional Schedule */}

@@ -3,9 +3,31 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 AutoPostMode = Literal["normal", "repost", "top_views"]
-CampaignStatus = Literal["scheduled", "running", "completed", "partial", "failed", "cancelled"]
+CampaignStatus = Literal[
+    "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
+]
 AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped"]
 AutoPostErrorType = Literal["none", "token_error", "page_error", "transient"]
+RuntimeActivityType = Literal[
+    "idle",
+    "queued",
+    "paused",
+    "downloading",
+    "publishing",
+    "commenting",
+    "delay_post",
+    "delay_comment",
+    "delay_hourly_quota",
+]
+ItemActivePhase = Literal[
+    "idle",
+    "downloading",
+    "publishing",
+    "commenting",
+    "waiting_post",
+    "waiting_comment",
+    "waiting_quota",
+]
 
 
 class AutoPostSettingsOut(BaseModel):
@@ -69,6 +91,11 @@ class AutoPostTargetPageOut(BaseModel):
     token_id_for_group: int | None = None
     token_name_for_group: str | None = None
     token_locked_for_group: bool = False
+    primary_token_id: int | None = None
+    primary_token_name: str | None = None
+    backup_token_names: list[str] = Field(default_factory=list)
+    active_token_count: int = 0
+    total_token_count: int = 0
     eligible_for_post: bool = False
     ineligible_reason: str | None = None
     reels_count: int = 0
@@ -151,7 +178,7 @@ class AutoPostPairInput(BaseModel):
 
 
 class AutoPostPreviewRequest(BaseModel):
-    token_group_id: int
+    token_group_id: int | None = None
     page_ids: list[int] = Field(default_factory=list)
     page_group_ids: list[int] = Field(default_factory=list)
     content_item_ids: list[int] = Field(default_factory=list)
@@ -166,6 +193,7 @@ class AutoPostPreviewRowOut(BaseModel):
     page_group_name: str | None = None
     token_id: int | None = None
     token_name: str | None = None
+    backup_token_names: list[str] = Field(default_factory=list)
     content_item_id: int | None = None
     content_title: str | None = None
     source_id: int | None = None
@@ -177,8 +205,8 @@ class AutoPostPreviewRowOut(BaseModel):
 
 
 class AutoPostPreviewResponse(BaseModel):
-    token_group_id: int
-    token_group_name: str
+    token_group_id: int | None = None
+    token_group_name: str | None = None
     ready_count: int
     blocked_count: int
     unmatched_pages_count: int
@@ -187,7 +215,7 @@ class AutoPostPreviewResponse(BaseModel):
 
 class AutoPostCampaignCreateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=200)
-    token_group_id: int
+    token_group_id: int | None = None
     pairs: list[AutoPostPairInput] = Field(..., min_length=1)
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True
@@ -199,7 +227,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
 
 class AutoPostSingleRepostRequest(BaseModel):
     page_id: int
-    token_group_id: int
+    token_group_id: int | None = None
     content_item_id: int | None = None
     reel_id: int | None = None
     caption_override: str | None = None
@@ -211,7 +239,7 @@ class AutoPostSingleRepostRequest(BaseModel):
 
 
 class BulkTopViewRepostRequest(BaseModel):
-    token_group_id: int
+    token_group_id: int | None = None
     period: Literal["7d", "30d", "all"] = "all"
     page_ids: list[int] = Field(default_factory=list)
     page_group_id: int | None = None
@@ -242,8 +270,8 @@ class BulkTopViewPreviewRowOut(BaseModel):
 
 
 class BulkTopViewPreviewResponse(BaseModel):
-    token_group_id: int
-    token_group_name: str
+    token_group_id: int | None = None
+    token_group_name: str | None = None
     period: str
     total_pages: int
     eligible_count: int
@@ -281,6 +309,14 @@ class AutoPostItemOut(BaseModel):
     error_message: str | None = None
     published_at: datetime | None = None
     created_at: datetime
+    active_phase: ItemActivePhase = "idle"
+    progress_percent: int | None = None
+    estimated_total_seconds: float | None = None
+    estimated_remaining_seconds: float | None = None
+    delay_remaining_seconds: float | None = None
+    delay_total_seconds: float | None = None
+    stage_label: str | None = None
+    failover_note: str | None = None
 
 
 class AutoPostCampaignOut(BaseModel):
@@ -296,6 +332,7 @@ class AutoPostCampaignOut(BaseModel):
     delay_max_seconds: int
     scheduled_at: datetime | None = None
     status: CampaignStatus
+    queue_position: int | None = None
     total_items: int
     succeeded_items: int
     failed_items: int
@@ -304,4 +341,12 @@ class AutoPostCampaignOut(BaseModel):
     finished_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    runtime_activity: RuntimeActivityType = "idle"
+    runtime_message: str | None = None
+    active_item_id: int | None = None
+    active_progress_percent: int | None = None
+    active_estimated_remaining_seconds: float | None = None
+    delay_remaining_seconds: float | None = None
+    delay_total_seconds: float | None = None
+    server_time: datetime | None = None
     items: list[AutoPostItemOut] = Field(default_factory=list)

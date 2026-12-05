@@ -448,3 +448,73 @@ def test_unlinked_pages_purged_on_sync_delete_and_overview() -> None:
                 assert db.execute(select(FbReelSnapshot)).scalars().all() == []
     finally:
         _clear_overrides()
+
+
+def test_page_token_priority_ordering_and_promote_primary() -> None:
+    fake = FakeMetaGraphClient()
+    tok_1 = "EAA_PRIO_TOKEN_ONE_1111"
+    tok_2 = "EAA_PRIO_TOKEN_TWO_2222"
+    tok_3 = "EAA_PRIO_TOKEN_THREE_3333"
+    fake.users[tok_1] = MetaSystemUser(id="su_p1", name="SU P1")
+    fake.users[tok_2] = MetaSystemUser(id="su_p2", name="SU P2")
+    fake.users[tok_3] = MetaSystemUser(id="su_p3", name="SU P3")
+    fake.pages_by_token[tok_1] = _make_pages("p1", [1, 2])
+    fake.pages_by_token[tok_2] = _make_pages("p2", [1])
+    fake.pages_by_token[tok_3] = _make_pages("p3", [1])
+
+    client, _ = _make_test_client(fake)
+    try:
+        with client:
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token 1", "access_token": tok_1},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token 2", "access_token": tok_2},
+            ).json()["token"]
+            t3 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token 3", "access_token": tok_3},
+            ).json()["token"]
+
+            ov = client.get("/api/v1/facebook/pages").json()
+            assert ov["expected_token_count"] == 1
+            pg1 = next(p for p in ov["pages"] if p["fb_page_id"] == "pg_1")
+            assert [(a["token_id"], a["priority"], a["role_label"]) for a in pg1["assignments"]] == [
+                (t1["id"], 1, "Chính"),
+                (t2["id"], 2, "Dự phòng #2"),
+                (t3["id"], 3, "Dự phòng #3"),
+            ]
+
+            # Reorder priorities on Page 1 -> T3 becomes Primary (#1)
+            reordered = client.put(
+                f"/api/v1/facebook/pages/{pg1['id']}/token-priorities",
+                json={"token_ids_in_order": [t3["id"], t1["id"], t2["id"]]},
+            )
+            assert reordered.status_code == 200
+            assert [(a["token_id"], a["priority"]) for a in reordered.json()["assignments"]] == [
+                (t3["id"], 1),
+                (t1["id"], 2),
+                (t2["id"], 3),
+            ]
+
+            # Promote T2 as Primary across all its managed pages
+            promoted = client.post(f"/api/v1/facebook/tokens/{t2['id']}/set-primary")
+            assert promoted.status_code == 200
+            assert promoted.json()["updated_pages_count"] == 1
+
+            ov2 = client.get("/api/v1/facebook/pages").json()
+            pg1_after = next(p for p in ov2["pages"] if p["fb_page_id"] == "pg_1")
+            assert [a["token_id"] for a in pg1_after["assignments"]] == [t2["id"], t3["id"], t1["id"]]
+
+            # Delete primary T2 -> remaining priorities re-normalize cleanly to 1, 2
+            assert client.delete(f"/api/v1/facebook/tokens/{t2['id']}").status_code == 204
+            ov3 = client.get("/api/v1/facebook/pages").json()
+            pg1_del = next(p for p in ov3["pages"] if p["fb_page_id"] == "pg_1")
+            assert [(a["token_id"], a["priority"], a["role_label"]) for a in pg1_del["assignments"]] == [
+                (t3["id"], 1, "Chính"),
+                (t1["id"], 2, "Dự phòng #2"),
+            ]
+    finally:
+        _clear_overrides()

@@ -195,8 +195,17 @@ export interface TokenPageLink {
   fan_count: number;
   tasks: string[];
   is_enabled: boolean;
+  priority: number;
+  role_label: string;
   duplicate_in_group: boolean;
   last_synced_at: string | null;
+}
+
+export interface TokenPromotePrimaryResponse {
+  token_id: number;
+  token_name: string;
+  updated_pages_count: number;
+  message: string;
 }
 
 export interface PageTokenAssignment {
@@ -207,6 +216,8 @@ export interface PageTokenAssignment {
   group_color: string | null;
   app_label: string | null;
   is_enabled: boolean;
+  priority: number;
+  role_label: string;
   is_locked: boolean;
   locked_at: string | null;
   post_check_status: string;

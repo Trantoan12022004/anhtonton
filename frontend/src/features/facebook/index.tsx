@@ -1,38 +1,28 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   Building2,
-  FolderPlus,
+  CheckCircle2,
   KeyRound,
   Layers,
   Lock,
-  Pencil,
   Plus,
-  RefreshCw,
   Search,
   ShieldCheck,
-  Trash2,
 } from "lucide-react";
 import {
-  createGroup,
   createToken,
-  deleteGroup,
   deleteToken,
-  fetchGroups,
   fetchTokens,
   lockToken,
-  syncGroupTokens,
+  promoteTokenAsPrimary,
   syncToken,
   unlockToken,
-  updateGroup,
-  updateToken,
   verifyToken,
   verifyTokensBatch,
 } from "./api";
 import { AddTokenModal } from "./components/AddTokenModal";
 import { BmAdminTab } from "./components/BmAdminTab";
-import { GroupModal } from "./components/GroupModal";
 import { PagesOverviewTab } from "./components/PagesOverviewTab";
 import { TokenCard } from "./components/TokenCard";
 import { VerifyModal, type VerifyTarget } from "./components/VerifyModal";
@@ -40,22 +30,17 @@ import type {
   FbTokenItem,
   TokenBatchVerifyPayload,
   TokenBatchVerifyResponse,
-  TokenGroup,
   TokenVerifyPayload,
   TokenVerifyResponse,
 } from "./types";
 
 type ActiveTab = "tokens" | "pages" | "bm_admin";
-type SidebarFilter =
-  | { kind: "all" }
-  | { kind: "locked" }
-  | { kind: "ungrouped" }
-  | { kind: "group"; groupId: number };
+type TokenFilter = "all" | "active" | "locked";
 
 export function FacebookPagesModule() {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<ActiveTab>("tokens");
-  const [filter, setFilter] = useState<SidebarFilter>({ kind: "all" });
+  const [filter, setFilter] = useState<TokenFilter>("all");
   const [search, setSearch] = useState("");
   const [selectedTokenIds, setSelectedTokenIds] = useState<number[]>([]);
   const [banner, setBanner] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(
@@ -63,26 +48,18 @@ export function FacebookPagesModule() {
   );
 
   // Modals
-  const [groupModalOpen, setGroupModalOpen] = useState(false);
-  const [editingGroup, setEditingGroup] = useState<TokenGroup | null>(null);
   const [addTokenOpen, setAddTokenOpen] = useState(false);
   const [verifyTarget, setVerifyTarget] = useState<VerifyTarget | null>(null);
   const [singleVerifyResult, setSingleVerifyResult] = useState<TokenVerifyResponse | null>(null);
   const [batchVerifyResult, setBatchVerifyResult] = useState<TokenBatchVerifyResponse | null>(null);
   const [syncingTokenId, setSyncingTokenId] = useState<number | null>(null);
-
-  const groupsQuery = useQuery({
-    queryKey: ["fb-groups"],
-    queryFn: fetchGroups,
-  });
+  const [promotingTokenId, setPromotingTokenId] = useState<number | null>(null);
 
   const tokensQuery = useQuery({
     queryKey: ["fb-tokens", filter, search],
     queryFn: () =>
       fetchTokens({
-        groupId: filter.kind === "group" ? filter.groupId : null,
-        ungroupedOnly: filter.kind === "ungrouped",
-        lockedFilter: filter.kind === "locked" ? "locked" : null,
+        lockedFilter: filter === "all" ? null : filter,
         search,
       }),
   });
@@ -93,32 +70,15 @@ export function FacebookPagesModule() {
   });
 
   const invalidateAll = () => {
-    void queryClient.invalidateQueries({ queryKey: ["fb-groups"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens-count"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-token-pages"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-page-groups"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
   };
-
-  const groupMutation = useMutation({
-    mutationFn: (payload: { name: string; description?: string | null; color?: string }) =>
-      editingGroup ? updateGroup(editingGroup.id, payload) : createGroup(payload),
-    onSuccess: () => {
-      setGroupModalOpen(false);
-      setEditingGroup(null);
-      invalidateAll();
-    },
-  });
-
-  const deleteGroupMutation = useMutation({
-    mutationFn: deleteGroup,
-    onSuccess: () => {
-      if (filter.kind === "group") setFilter({ kind: "all" });
-      invalidateAll();
-    },
-  });
 
   const addTokenMutation = useMutation({
     mutationFn: createToken,
@@ -134,17 +94,29 @@ export function FacebookPagesModule() {
     },
   });
 
-  const updateTokenMutation = useMutation({
-    mutationFn: ({ tokenId, groupId }: { tokenId: number; groupId: number | null }) =>
-      updateToken(tokenId, groupId === null ? { clear_group: true } : { group_id: groupId }),
-    onSuccess: invalidateAll,
-  });
-
   const deleteTokenMutation = useMutation({
     mutationFn: deleteToken,
     onSuccess: (_data, tokenId) => {
       setSelectedTokenIds((prev) => prev.filter((id) => id !== tokenId));
       invalidateAll();
+    },
+  });
+
+  const promotePrimaryMutation = useMutation({
+    mutationFn: async (tokenId: number) => {
+      setPromotingTokenId(tokenId);
+      try {
+        return await promoteTokenAsPrimary(tokenId);
+      } finally {
+        setPromotingTokenId(null);
+      }
+    },
+    onSuccess: (res) => {
+      setBanner({ tone: "ok", text: res.message });
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
     },
   });
 
@@ -172,20 +144,6 @@ export function FacebookPagesModule() {
         });
       }
       void queryClient.invalidateQueries({ queryKey: ["fb-token-pages", res.token.id] });
-      invalidateAll();
-    },
-    onError: (err: Error) => {
-      setBanner({ tone: "error", text: err.message });
-    },
-  });
-
-  const syncGroupMutation = useMutation({
-    mutationFn: syncGroupTokens,
-    onSuccess: (res) => {
-      setBanner({
-        tone: res.failed_count > 0 ? "warn" : "ok",
-        text: `Quét nhóm '${res.group_name}': ${res.synced_count} thành công, ${res.failed_count} lỗi/khóa, ${res.skipped_locked_count} bỏ qua vì đang khóa.`,
-      });
       invalidateAll();
     },
     onError: (err: Error) => {
@@ -245,16 +203,12 @@ export function FacebookPagesModule() {
     },
   });
 
-  const groups = groupsQuery.data ?? [];
   const tokens = tokensQuery.data ?? [];
   const allTokens = allTokensQuery.data ?? [];
 
   const totalTokenCount = allTokens.length;
   const lockedCount = useMemo(() => allTokens.filter((t) => t.is_locked).length, [allTokens]);
-  const ungroupedCount = useMemo(
-    () => allTokens.filter((t) => t.group_id === null).length,
-    [allTokens],
-  );
+  const activeCount = totalTokenCount - lockedCount;
 
   const visibleTokenIds = useMemo(() => tokens.map((t) => t.id), [tokens]);
   const allVisibleSelected =
@@ -282,16 +236,13 @@ export function FacebookPagesModule() {
     setVerifyTarget({ kind: "single", token, unlockFirst });
   };
 
-  const openVerifyBatch = (title: string, opts: { tokenIds?: number[]; groupId?: number | null }) => {
+  const openVerifyBatch = (title: string, opts: { tokenIds?: number[] }) => {
     setSingleVerifyResult(null);
     setBatchVerifyResult(null);
     singleVerifyMutation.reset();
     batchVerifyMutation.reset();
     setVerifyTarget({ kind: "batch", title, ...opts });
   };
-
-  const activeGroup =
-    filter.kind === "group" ? groups.find((g) => g.id === filter.groupId) ?? null : null;
 
   return (
     <div className="space-y-6">
@@ -302,23 +253,11 @@ export function FacebookPagesModule() {
             Facebook Pages &amp; System User Token
           </h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Quản lý Nhóm Ca, tự động quét Fanpage, kiểm tra đăng bài thật &amp; đọc thống kê Page, tự khóa Token lỗi.
+            Quản lý Token trực tiếp không cần chia nhóm · Hỗ trợ Token Chính (#1) và tự động chuyển sang Dự phòng (#2, #3) khi lỗi hoặc bị khóa.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setEditingGroup(null);
-              groupMutation.reset();
-              setGroupModalOpen(true);
-            }}
-            className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm font-medium text-zinc-200 hover:bg-zinc-800"
-          >
-            <FolderPlus className="h-4 w-4" />
-            Tạo nhóm ca
-          </button>
           <button
             type="button"
             onClick={() => {
@@ -345,7 +284,7 @@ export function FacebookPagesModule() {
           }`}
         >
           <KeyRound className="h-4 w-4" />
-          Nhóm Ca &amp; Token ({totalTokenCount})
+          System User Token ({totalTokenCount})
         </button>
         <button
           type="button"
@@ -357,7 +296,7 @@ export function FacebookPagesModule() {
           }`}
         >
           <Layers className="h-4 w-4" />
-          Tổng quan Fanpage (Độ phủ Token)
+          Tổng quan Fanpage (Chính &amp; Dự phòng)
         </button>
         <button
           type="button"
@@ -395,314 +334,153 @@ export function FacebookPagesModule() {
       )}
 
       {activeTab === "pages" ? (
-        <PagesOverviewTab groups={groups} />
+        <PagesOverviewTab />
       ) : activeTab === "bm_admin" ? (
         <BmAdminTab />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[270px_1fr]">
-          {/* Left Groups Sidebar */}
-          <div className="space-y-2">
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5">
-              <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                Bộ lọc nhanh
-              </div>
+        <div className="space-y-4">
+          {/* Quick Status Filter Pills & Search / Batch Verify Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="mr-1 flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                  className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-indigo-600"
+                />
+                <span>Chọn tất cả ({tokens.length})</span>
+              </label>
 
-              <SidebarButton
-                active={filter.kind === "all"}
-                label="Tất cả Token"
-                count={totalTokenCount}
-                onClick={() => setFilter({ kind: "all" })}
-              />
-              <SidebarButton
-                active={filter.kind === "locked"}
-                label="Đang bị khóa"
-                count={lockedCount}
-                tone={lockedCount > 0 ? "red" : "neutral"}
-                icon={<Lock className="h-3.5 w-3.5" />}
-                onClick={() => setFilter({ kind: "locked" })}
-              />
-              <SidebarButton
-                active={filter.kind === "ungrouped"}
-                label="Chưa phân nhóm"
-                count={ungroupedCount}
-                onClick={() => setFilter({ kind: "ungrouped" })}
-              />
-
-              <div className="my-3 border-t border-zinc-800" />
-
-              <div className="mb-2 flex items-center justify-between px-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Nhóm Ca ({groups.length})
-                </span>
+              <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingGroup(null);
-                    groupMutation.reset();
-                    setGroupModalOpen(true);
-                  }}
-                  className="text-xs text-indigo-400 hover:text-indigo-300"
+                  onClick={() => setFilter("all")}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    filter === "all"
+                      ? "bg-indigo-600 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
                 >
-                  + Thêm
+                  Tất cả ({totalTokenCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilter("active")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                    filter === "active"
+                      ? "bg-emerald-600 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <CheckCircle2 className="h-3 w-3" />
+                  Hoạt động ({activeCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilter("locked")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                    filter === "locked"
+                      ? "bg-rose-600 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Lock className="h-3 w-3" />
+                  Đang khóa ({lockedCount})
                 </button>
               </div>
 
-              {groups.length === 0 ? (
-                <div className="px-2 py-3 text-xs text-zinc-500">
-                  Chưa có nhóm nào. Hãy tạo nhóm VD: Sáng, Chiều, Đêm.
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  {groups.map((g) => {
-                    const isActive = filter.kind === "group" && filter.groupId === g.id;
-                    return (
-                      <div
-                        key={g.id}
-                        className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-xs transition ${
-                          isActive
-                            ? "bg-indigo-600/20 text-indigo-200"
-                            : "text-zinc-300 hover:bg-zinc-800/70"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setFilter({ kind: "group", groupId: g.id })}
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                        >
-                          <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: g.color }}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1 truncate font-medium">
-                              <span className="truncate">{g.name}</span>
-                              {g.duplicate_page_ids_in_group.length > 0 && (
-                                <span
-                                  title={`${g.duplicate_page_ids_in_group.length} Page bị trùng trong nhóm này`}
-                                >
-                                  <AlertTriangle className="h-3 w-3 text-amber-400" />
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[10px] text-zinc-500">
-                              {g.token_count} token · {g.unique_page_count} page
-                              {g.locked_token_count > 0 ? ` · ${g.locked_token_count} khóa` : ""}
-                            </div>
-                          </div>
-                        </button>
-
-                        <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingGroup(g);
-                              groupMutation.reset();
-                              setGroupModalOpen(true);
-                            }}
-                            title="Sửa nhóm"
-                            className="rounded p-1 text-zinc-400 hover:bg-zinc-700 hover:text-white"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Xóa nhóm '${g.name}'? Các Token trong nhóm sẽ được giữ lại ở mục Chưa phân nhóm.`,
-                                )
-                              ) {
-                                deleteGroupMutation.mutate(g.id);
-                              }
-                            }}
-                            title="Xóa nhóm"
-                            className="rounded p-1 text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Tìm tên Token, App, System User..."
+                  className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
             </div>
-          </div>
 
-          {/* Right Token Workspace */}
-          <div className="space-y-4">
-            {/* Group Action Header */}
-            {activeGroup && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-                <div className="flex items-center gap-2.5">
-                  <span
-                    className="h-3.5 w-3.5 rounded-full"
-                    style={{ backgroundColor: activeGroup.color }}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      Nhóm: {activeGroup.name}
-                    </div>
-                    <div className="text-xs text-zinc-400">
-                      {activeGroup.token_count} Token · {activeGroup.unique_page_count} Fanpage duy nhất
-                      {activeGroup.description ? ` · ${activeGroup.description}` : ""}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => syncGroupMutation.mutate(activeGroup.id)}
-                    disabled={syncGroupMutation.isPending}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${syncGroupMutation.isPending ? "animate-spin" : ""}`}
-                    />
-                    Quét lại cả nhóm
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openVerifyBatch(`Nhóm ${activeGroup.name}`, { groupId: activeGroup.id })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    Kiểm tra cả nhóm
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Search & Batch Verify Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
-              <div className="flex items-center gap-3">
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={allVisibleSelected}
-                    onChange={toggleSelectAllVisible}
-                    className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-indigo-600"
-                  />
-                  <span>Chọn tất cả ({tokens.length})</span>
-                </label>
-
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Tìm tên Token, App, System User..."
-                    className="w-56 rounded-lg border border-zinc-700 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-white placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {selectedTokenIds.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openVerifyBatch(`${selectedTokenIds.length} Token đã chọn`, {
-                        tokenIds: selectedTokenIds,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    Kiểm tra {selectedTokenIds.length} Token đã chọn
-                  </button>
-                )}
-
+            <div className="flex items-center gap-2">
+              {selectedTokenIds.length > 0 && (
                 <button
                   type="button"
-                  disabled={tokens.length === 0}
                   onClick={() =>
-                    openVerifyBatch(
-                      activeGroup ? `Nhóm ${activeGroup.name}` : "Toàn bộ Token hiện tại",
-                      activeGroup
-                        ? { groupId: activeGroup.id }
-                        : { tokenIds: visibleTokenIds },
-                    )
+                    openVerifyBatch(`${selectedTokenIds.length} Token đã chọn`, {
+                      tokenIds: selectedTokenIds,
+                    })
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  Kiểm tra hàng loạt
+                  Kiểm tra {selectedTokenIds.length} Token đã chọn
                 </button>
-              </div>
-            </div>
+              )}
 
-            {/* Token Cards List */}
-            {tokensQuery.isLoading ? (
-              <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-400">
-                Đang tải danh sách Token...
-              </div>
-            ) : tokens.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-10 text-center">
-                <KeyRound className="mx-auto h-8 w-8 text-zinc-600" />
-                <div className="mt-3 text-sm font-medium text-zinc-200">
-                  Chưa có System User Token nào trong mục này
-                </div>
-                <p className="mt-1 text-xs text-zinc-500">
-                  Bấm &ldquo;Thêm System User Token&rdquo; để dán mã tạo từ Meta BM và tự động quét Fanpage.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {tokens.map((tok) => (
-                  <TokenCard
-                    key={tok.id}
-                    token={tok}
-                    groups={groups}
-                    selected={selectedTokenIds.includes(tok.id)}
-                    onToggleSelect={toggleSelectOne}
-                    onChangeGroup={(tokenId, groupId) =>
-                      updateTokenMutation.mutate({ tokenId, groupId })
-                    }
-                    onSync={(tokenId) => syncTokenMutation.mutate(tokenId)}
-                    onOpenVerify={openVerifySingle}
-                    onLock={(tokenId) => lockMutation.mutate(tokenId)}
-                    onUnlockOnly={(tokenId) => unlockOnlyMutation.mutate(tokenId)}
-                    onDelete={(token) => {
-                      if (
-                        window.confirm(
-                          `Xóa Token '${token.name}' khỏi hệ thống? Các Fanpage chỉ thuộc Token này cũng sẽ được dọn dẹp.`,
-                        )
-                      ) {
-                        deleteTokenMutation.mutate(token.id);
-                      }
-                    }}
-                    isSyncing={syncingTokenId === tok.id}
-                  />
-                ))}
-              </div>
-            )}
+              <button
+                type="button"
+                disabled={tokens.length === 0}
+                onClick={() =>
+                  openVerifyBatch("Toàn bộ Token hiện tại", { tokenIds: visibleTokenIds })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Kiểm tra hàng loạt
+              </button>
+            </div>
           </div>
+
+          {/* Token Cards List */}
+          {tokensQuery.isLoading ? (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-400">
+              Đang tải danh sách Token...
+            </div>
+          ) : tokens.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-10 text-center">
+              <KeyRound className="mx-auto h-8 w-8 text-zinc-600" />
+              <div className="mt-3 text-sm font-medium text-zinc-200">
+                Chưa có System User Token nào trong mục này
+              </div>
+              <p className="mt-1 text-xs text-zinc-500">
+                Bấm &ldquo;Thêm System User Token&rdquo; để dán mã tạo từ Meta BM và tự động quét Fanpage.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {tokens.map((tok) => (
+                <TokenCard
+                  key={tok.id}
+                  token={tok}
+                  selected={selectedTokenIds.includes(tok.id)}
+                  onToggleSelect={toggleSelectOne}
+                  onPromotePrimary={(tokenId) => promotePrimaryMutation.mutate(tokenId)}
+                  onSync={(tokenId) => syncTokenMutation.mutate(tokenId)}
+                  onOpenVerify={openVerifySingle}
+                  onLock={(tokenId) => lockMutation.mutate(tokenId)}
+                  onUnlockOnly={(tokenId) => unlockOnlyMutation.mutate(tokenId)}
+                  onDelete={(token) => {
+                    if (
+                      window.confirm(
+                        `Xóa Token '${token.name}' khỏi hệ thống? Các Fanpage chỉ thuộc Token này cũng sẽ được dọn dẹp.`,
+                      )
+                    ) {
+                      deleteTokenMutation.mutate(token.id);
+                    }
+                  }}
+                  isSyncing={syncingTokenId === tok.id}
+                  isPromoting={promotingTokenId === tok.id}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {/* Modals */}
-      {groupModalOpen && (
-        <GroupModal
-          initial={editingGroup}
-          isSubmitting={groupMutation.isPending}
-          error={groupMutation.error?.message ?? null}
-          onClose={() => {
-            setGroupModalOpen(false);
-            setEditingGroup(null);
-          }}
-          onSubmit={(payload) => groupMutation.mutate(payload)}
-        />
-      )}
-
       {addTokenOpen && (
         <AddTokenModal
-          groups={groups}
-          defaultGroupId={filter.kind === "group" ? filter.groupId : null}
           isSubmitting={addTokenMutation.isPending}
           error={addTokenMutation.error?.message ?? null}
           onClose={() => setAddTokenOpen(false)}
@@ -731,47 +509,5 @@ export function FacebookPagesModule() {
         />
       )}
     </div>
-  );
-}
-
-function SidebarButton({
-  active,
-  label,
-  count,
-  icon,
-  tone = "neutral",
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  count: number;
-  icon?: React.ReactNode;
-  tone?: "neutral" | "red";
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
-        active
-          ? "bg-indigo-600/20 text-indigo-200"
-          : "text-zinc-300 hover:bg-zinc-800/70"
-      }`}
-    >
-      <span className="flex items-center gap-2">
-        {icon}
-        <span>{label}</span>
-      </span>
-      <span
-        className={`rounded-full px-2 py-0.5 text-[11px] ${
-          tone === "red"
-            ? "bg-rose-500/20 text-rose-300"
-            : "bg-zinc-800 text-zinc-400"
-        }`}
-      >
-        {count}
-      </span>
-    </button>
   );
 }

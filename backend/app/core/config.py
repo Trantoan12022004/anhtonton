@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     max_concurrent_video_jobs: int = 2
     meta_graph_api_version: str = "v21.0"
     meta_graph_timeout_seconds: float = 20.0
-    default_expected_tokens_per_page: int = 3
+    default_expected_tokens_per_page: int = 1
     story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     encryption_key: str | None = None
 

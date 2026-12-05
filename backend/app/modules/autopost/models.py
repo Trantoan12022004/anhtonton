@@ -48,7 +48,7 @@ class AutoPostCampaign(Base):
     scheduled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
-    # scheduled | running | completed | partial | failed | cancelled
+    # scheduled | queued | running | paused | completed | partial | failed | cancelled
     status: Mapped[str] = mapped_column(String(24), default="running", nullable=False, index=True)
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     succeeded_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -101,6 +101,7 @@ class AutoPostItem(Base):
     # pending | uploading | published | failed | skipped
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
     fb_reel_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    fb_post_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     permalink_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     comment_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     comment_error: Mapped[str | None] = mapped_column(Text, nullable=True)

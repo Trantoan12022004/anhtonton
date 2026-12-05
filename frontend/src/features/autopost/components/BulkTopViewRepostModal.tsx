@@ -18,10 +18,8 @@ import { formatCompactNumber } from "../../analytics/components/StatusBadge";
 import {
   createBulkTopViewsRepost,
   fetchAutoPostSettings,
-  fetchAutoPostTargets,
   previewBulkTopViewsRepost,
 } from "../api";
-import { describeShiftTimePeriod, pickTokenGroupForTime } from "../shiftUtils";
 
 export interface BulkTopViewRepostModalProps {
   initialPageIds?: number[];
@@ -43,8 +41,6 @@ export function BulkTopViewRepostModal({
     queryFn: fetchAutoPostSettings,
   });
 
-  const [selectedTokenGroupId, setSelectedTokenGroupId] = useState<number | null>(null);
-  const [isManualShift, setIsManualShift] = useState(false);
   const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
   const [scopeMode, setScopeMode] = useState<"all" | "selected">(
     initialPageIds.length > 0 ? "selected" : "all",
@@ -61,37 +57,19 @@ export function BulkTopViewRepostModal({
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
   }, [settingsQuery.data]);
 
-  const targetsQuery = useQuery({
-    queryKey: ["autopost-targets", selectedTokenGroupId],
-    queryFn: () => fetchAutoPostTargets(selectedTokenGroupId),
-  });
-
-  const tokenGroups = targetsQuery.data?.token_groups ?? [];
-
-  useEffect(() => {
-    if (isManualShift || tokenGroups.length === 0) return;
-    const matched = pickTokenGroupForTime(tokenGroups, scheduledLocal);
-    if (matched && matched.id !== selectedTokenGroupId) {
-      setSelectedTokenGroupId(matched.id);
-    }
-  }, [isManualShift, tokenGroups, scheduledLocal, selectedTokenGroupId]);
-
   const effectivePageIds = scopeMode === "selected" ? initialPageIds : [];
   const effectiveGroupId = scopeMode === "all" ? initialPageGroupId : null;
 
   const previewQuery = useQuery({
     queryKey: [
       "autopost-bulk-top-views-preview",
-      selectedTokenGroupId,
       period,
       scopeMode,
       effectivePageIds,
       effectiveGroupId,
     ],
-    enabled: Boolean(selectedTokenGroupId),
     queryFn: () =>
       previewBulkTopViewsRepost({
-        token_group_id: selectedTokenGroupId!,
         period,
         page_ids: effectivePageIds,
         page_group_id: effectiveGroupId,
@@ -100,12 +78,8 @@ export function BulkTopViewRepostModal({
 
   const launchMutation = useMutation({
     mutationFn: () => {
-      if (!selectedTokenGroupId) {
-        throw new Error("Vui lòng chọn Nhóm Token (Ca) trước.");
-      }
       const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
       return createBulkTopViewsRepost({
-        token_group_id: selectedTokenGroupId,
         period,
         page_ids: effectivePageIds,
         page_group_id: effectiveGroupId,
@@ -164,44 +138,15 @@ export function BulkTopViewRepostModal({
 
           {/* Config Grid */}
           <div className="grid gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-3">
-            {/* Token Group */}
+            {/* Token Info */}
             <div className="space-y-1.5">
-              <label className="flex items-center justify-between gap-1 text-xs font-medium text-zinc-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                  Ca / Nhóm Token
-                </span>
-                {tokenGroups.length > 0 && (
-                  <span className="text-[10px] font-normal text-indigo-300">
-                    {isManualShift ? (
-                      <button
-                        type="button"
-                        onClick={() => setIsManualShift(false)}
-                        className="text-sky-400 hover:underline"
-                      >
-                        Theo giờ lại
-                      </button>
-                    ) : (
-                      `Tự chọn: ${describeShiftTimePeriod(scheduledLocal)}`
-                    )}
-                  </span>
-                )}
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+                Chế độ chọn Token
               </label>
-              <select
-                value={selectedTokenGroupId ?? ""}
-                onChange={(e) => {
-                  setIsManualShift(true);
-                  setSelectedTokenGroupId(Number(e.target.value) || null);
-                }}
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-              >
-                <option value="">-- Chọn Nhóm Token --</option>
-                {tokenGroups.map((tg) => (
-                  <option key={tg.id} value={tg.id}>
-                    {tg.name} ({tg.active_token_count}/{tg.token_count} Token · {tg.unique_page_count} Page)
-                  </option>
-                ))}
-              </select>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-emerald-300">
+                Tự động ưu tiên <strong>#1 Chính → #2, #3 Dự phòng</strong>
+              </div>
             </div>
 
             {/* Period */}
@@ -407,7 +352,6 @@ export function BulkTopViewRepostModal({
             <button
               type="button"
               disabled={
-                !selectedTokenGroupId ||
                 !preview ||
                 preview.eligible_count === 0 ||
                 launchMutation.isPending

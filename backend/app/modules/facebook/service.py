@@ -2,7 +2,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
@@ -21,6 +21,7 @@ from app.modules.facebook.schemas import (
     PageMasterOut,
     PagesOverviewResponse,
     PageTokenAssignmentOut,
+    PageTokenPriorityUpdateRequest,
     PostCheckResult,
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
@@ -31,6 +32,7 @@ from app.modules.facebook.schemas import (
     TokenLockRequest,
     TokenOut,
     TokenPageLinkOut,
+    TokenPromotePrimaryResponse,
     TokenSyncResponse,
     TokenUnlockRequest,
     TokenUnlockResponse,
@@ -49,6 +51,33 @@ RECOMMENDED_SCOPES = [
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _priority_role_label(priority: int) -> str:
+    return "Chính" if priority <= 1 else f"Dự phòng #{priority}"
+
+
+def _normalize_page_token_priorities(db: Session, page_ids: list[int]) -> None:
+    """Ensure every affected page has contiguous 1..N priorities ordered by (priority ASC, id ASC)."""
+    unique_pids = list(dict.fromkeys(page_ids))
+    if not unique_pids:
+        return
+    links = (
+        db.execute(
+            select(FbTokenPage)
+            .where(FbTokenPage.page_id.in_(unique_pids))
+            .order_by(FbTokenPage.page_id.asc(), FbTokenPage.priority.asc(), FbTokenPage.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    counters: dict[int, int] = {}
+    for lnk in links:
+        next_prio = counters.get(lnk.page_id, 0) + 1
+        counters[lnk.page_id] = next_prio
+        if lnk.priority != next_prio:
+            lnk.priority = next_prio
+    db.flush()
 
 
 def _loads_str_list(raw: str | None) -> list[str]:
@@ -360,12 +389,17 @@ async def _apply_page_sync(
         encrypted_page_token = encrypt_secret(rp.access_token or raw_token)
         existing_link = existing_links.get(rp.fb_page_id)
         if existing_link is None:
+            max_prio = db.execute(
+                select(func.max(FbTokenPage.priority)).where(FbTokenPage.page_id == page.id)
+            ).scalar()
+            next_priority = int(max_prio or 0) + 1
             link = FbTokenPage(
                 token_id=token.id,
                 page_id=page.id,
                 encrypted_page_access_token=encrypted_page_token,
                 tasks_json=json.dumps(rp.tasks),
                 is_enabled=True,
+                priority=next_priority,
                 last_synced_at=now,
             )
             db.add(link)
@@ -386,6 +420,7 @@ async def _apply_page_sync(
     if removed_page_ids:
         db.flush()
         _purge_orphan_pages(db, removed_page_ids)
+        _normalize_page_token_priorities(db, removed_page_ids)
 
     warning = None
     if len(remote_pages) == 0:
@@ -541,6 +576,7 @@ def delete_token(db: Session, token_id: int) -> None:
 
     # Clean up orphan pages (and their analytics data) no longer managed by any remaining token
     _purge_orphan_pages(db, page_ids)
+    _normalize_page_token_priorities(db, page_ids)
     db.commit()
 
 
@@ -994,6 +1030,8 @@ def list_token_pages(db: Session, token_id: int) -> list[TokenPageLinkOut]:
                 fan_count=link.page.fan_count,
                 tasks=_loads_str_list(link.tasks_json),
                 is_enabled=link.is_enabled,
+                priority=int(link.priority or 1),
+                role_label=_priority_role_label(int(link.priority or 1)),
                 duplicate_in_group=link.page.fb_page_id in duplicate_fb_ids,
                 last_synced_at=link.last_synced_at,
             )
@@ -1026,7 +1064,7 @@ def toggle_token_page(db: Session, token_id: int, page_id: int, is_enabled: bool
 def list_pages_overview(
     db: Session,
     *,
-    expected_tokens: int = 3,
+    expected_tokens: int = 1,
     group_id: int | None = None,
     coverage: str = "all",
     search: str | None = None,
@@ -1065,7 +1103,11 @@ def list_pages_overview(
         active_count = 0
         locked_count = 0
 
-        for link in page.token_links:
+        sorted_links = sorted(
+            page.token_links,
+            key=lambda lnk: (int(lnk.priority or 1), lnk.id),
+        )
+        for link in sorted_links:
             tok = link.token
             if tok is None:
                 continue
@@ -1080,6 +1122,7 @@ def list_pages_overview(
             if tok.is_locked:
                 locked_count += 1
 
+            prio = int(link.priority or 1)
             assignments.append(
                 PageTokenAssignmentOut(
                     token_id=tok.id,
@@ -1089,6 +1132,8 @@ def list_pages_overview(
                     group_color=tok.group.color if tok.group else None,
                     app_label=tok.app_label,
                     is_enabled=link.is_enabled,
+                    priority=prio,
+                    role_label=_priority_role_label(prio),
                     is_locked=tok.is_locked,
                     locked_at=tok.locked_at,
                     post_check_status=tok.post_check_status,
@@ -1164,4 +1209,95 @@ def list_pages_overview(
         excess_or_duplicate_count=excess_count,
         pages_with_locked_tokens=with_locked_count,
         pages=filtered,
+    )
+
+
+def update_page_token_priorities(
+    db: Session,
+    page_id: int,
+    payload: PageTokenPriorityUpdateRequest,
+) -> PageMasterOut:
+    page = db.execute(
+        select(FbPage)
+        .options(
+            selectinload(FbPage.token_links)
+            .selectinload(FbTokenPage.token)
+            .selectinload(FbToken.group)
+        )
+        .where(FbPage.id == page_id)
+    ).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+    links_by_token = {lnk.token_id: lnk for lnk in (page.token_links or [])}
+    ordered_links: list[FbTokenPage] = []
+    seen_tids: set[int] = set()
+    for tid in payload.token_ids_in_order:
+        if tid in links_by_token and tid not in seen_tids:
+            ordered_links.append(links_by_token[tid])
+            seen_tids.add(tid)
+
+    # Append any remaining linked tokens preserving existing priority order
+    remaining = sorted(
+        [lnk for tid, lnk in links_by_token.items() if tid not in seen_tids],
+        key=lambda lnk: (int(lnk.priority or 1), lnk.id),
+    )
+    ordered_links.extend(remaining)
+
+    for idx, lnk in enumerate(ordered_links, start=1):
+        lnk.priority = idx
+    db.commit()
+
+    overview = list_pages_overview(db, expected_tokens=1)
+    for item in overview.pages:
+        if item.id == page_id:
+            return item
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Fanpage.")
+
+
+def promote_token_as_primary(db: Session, token_id: int) -> TokenPromotePrimaryResponse:
+    token = _load_token_full(db, token_id)
+    page_ids = [lnk.page_id for lnk in (token.page_links or [])]
+    if not page_ids:
+        return TokenPromotePrimaryResponse(
+            token_id=token.id,
+            token_name=token.name,
+            updated_pages_count=0,
+            message=f"Token '{token.name}' chưa quản lý Fanpage nào.",
+        )
+
+    all_links = (
+        db.execute(
+            select(FbTokenPage)
+            .where(FbTokenPage.page_id.in_(page_ids))
+            .order_by(FbTokenPage.page_id.asc(), FbTokenPage.priority.asc(), FbTokenPage.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    by_page: dict[int, list[FbTokenPage]] = defaultdict(list)
+    for lnk in all_links:
+        by_page[lnk.page_id].append(lnk)
+
+    updated_pages = 0
+    for pid, plinks in by_page.items():
+        target = next((l for l in plinks if l.token_id == token_id), None)
+        if target is None:
+            continue
+        others = [l for l in plinks if l.token_id != token_id]
+        ordered = [target, *others]
+        changed = False
+        for idx, lnk in enumerate(ordered, start=1):
+            if lnk.priority != idx:
+                lnk.priority = idx
+                changed = True
+        if changed:
+            updated_pages += 1
+
+    db.commit()
+    return TokenPromotePrimaryResponse(
+        token_id=token.id,
+        token_name=token.name,
+        updated_pages_count=updated_pages,
+        message=f"Đã đặt '{token.name}' làm Token Chính (#1) cho {len(by_page)} Fanpage ({updated_pages} Page thay đổi thứ tự).",
     )

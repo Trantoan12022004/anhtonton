@@ -948,3 +948,310 @@ def test_autopost_circuit_breaker_368_halts_campaign_and_two_phase_comments(tmp_
     finally:
         reset_guard_state()
         app.dependency_overrides.clear()
+
+
+def test_token_failover_primary_to_backup2_and_backup3_without_groups(tmp_path: Path):
+    from app.core.meta_rate_guard import reset_guard_state
+
+    reset_guard_state()
+
+    class TokenAwareFailoverPublisher(FakeReelsPublisher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_tokens: dict[str, MetaGraphError] = {}
+
+        async def publish_reel(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            video_path: Path,
+            description: str,
+        ) -> PublishedReelResult:
+            for prefix, err in self.fail_tokens.items():
+                if page_access_token.startswith(prefix):
+                    raise err
+            return await super().publish_reel(page_access_token, fb_page_id, video_path, description)
+
+    pub = TokenAwareFailoverPublisher()
+    client, TestingSession, _ = _build_client(tmp_path)
+    app.dependency_overrides[get_reels_publisher] = lambda: pub
+    try:
+        v1 = tmp_path / "fo1.mp4"
+        v2 = tmp_path / "fo2.mp4"
+        v1.write_bytes(b"mp4-failover-1")
+        v2.write_bytes(b"mp4-failover-2")
+
+        # Add 3 tokens WITHOUT any Token Group: T1 (#1 Chính), T2 (#2 Dự phòng), T3 (#3 Dự phòng)
+        t1 = client.post(
+            "/api/v1/facebook/tokens",
+            json={"name": "Chính #1", "access_token": "EAA_FO_PRIMARY_0001"},
+        ).json()["token"]["id"]
+        t2 = client.post(
+            "/api/v1/facebook/tokens",
+            json={"name": "Dự phòng #2", "access_token": "EAA_FO_BACKUP2_0002"},
+        ).json()["token"]["id"]
+        t3 = client.post(
+            "/api/v1/facebook/tokens",
+            json={"name": "Dự phòng #3", "access_token": "EAA_FO_BACKUP3_0003"},
+        ).json()["token"]["id"]
+
+        targets = client.get("/api/v1/autopost/targets").json()
+        p1 = targets["pages"][0]
+        assert p1["primary_token_name"] == "Chính #1"
+        assert p1["backup_token_names"] == ["Dự phòng #2", "Dự phòng #3"]
+        p1_id, p2_id = targets["pages"][0]["id"], targets["pages"][1]["id"]
+
+        c1_id = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Clip Failover 1",
+                "video_path": str(v1),
+                "caption": "Cap FO 1",
+                "first_chapter_url": "https://example.com/fo1",
+            },
+        ).json()["id"]
+        c2_id = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Clip Failover 2",
+                "video_path": str(v2),
+                "caption": "Cap FO 2",
+                "first_chapter_url": "https://example.com/fo2",
+            },
+        ).json()["id"]
+
+        # Primary (#1) fails with #190 and Backup #2 fails with #368 -> auto failover to Backup #3!
+        pub.fail_tokens["EAA_FO_PRIMARY_0001"] = MetaGraphError("Session expired", code=190, status_code=400)
+        pub.fail_tokens["EAA_FO_BACKUP2_0002"] = MetaGraphError("Action blocked #368", code=368, status_code=400)
+
+        res = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "cooldown_hours": 0,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c1_id},
+                    {"page_id": p2_id, "content_item_id": c2_id},
+                ],
+            },
+        )
+        assert res.status_code == 201, res.text
+        camp = res.json()
+        assert camp["status"] == "completed"
+        assert camp["succeeded_items"] == 2
+        assert all(it["token_id"] == t3 for it in camp["items"])
+        assert all(it["comment_id"] is not None for it in camp["items"])
+
+        with TestingSession() as db:
+            assert db.get(FbToken, t1).is_locked is True
+            assert db.get(FbToken, t2).is_locked is True
+            assert db.get(FbToken, t3).is_locked is False
+
+        # Now T3 also fails -> no backup left -> stops posting cleanly!
+        v3 = tmp_path / "fo3.mp4"
+        v4 = tmp_path / "fo4.mp4"
+        v3.write_bytes(b"mp4-failover-3")
+        v4.write_bytes(b"mp4-failover-4")
+        c3_id = client.post("/api/v1/content", json={"title": "FO 3", "video_path": str(v3)}).json()["id"]
+        c4_id = client.post("/api/v1/content", json={"title": "FO 4", "video_path": str(v4)}).json()["id"]
+        pub.fail_tokens["EAA_FO_BACKUP3_0003"] = MetaGraphError("Token revoked", code=190, status_code=400)
+
+        res2 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "cooldown_hours": 0,
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c3_id},
+                    {"page_id": p2_id, "content_item_id": c4_id},
+                ],
+            },
+        )
+        assert res2.status_code == 201
+        camp2 = res2.json()
+        assert camp2["status"] == "failed"
+        assert camp2["failed_items"] == 1
+        assert camp2["skipped_items"] == 1
+        assert camp2["items"][0]["error_type"] == "token_error"
+    finally:
+        reset_guard_state()
+        app.dependency_overrides.clear()
+
+
+def test_sequential_campaign_queue_and_pause_resume_and_live_progress(tmp_path: Path):
+    import asyncio
+    from app.modules.autopost import service as ap_service
+    from app.modules.autopost.models import AutoPostCampaign, AutoPostItem
+
+    client, TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        v1 = tmp_path / "q1.mp4"
+        v2 = tmp_path / "q2.mp4"
+        v3 = tmp_path / "q3.mp4"
+        for f in (v1, v2, v3):
+            f.write_bytes(b"mp4-queue-test-data")
+
+        client.post(
+            "/api/v1/facebook/tokens",
+            json={"name": "Tok Queue", "access_token": "EAA_QUEUE_TOKEN_9999"},
+        )
+        pages = client.get("/api/v1/autopost/targets").json()["pages"]
+        p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+
+        c1_id = client.post(
+            "/api/v1/content",
+            json={"title": "Q Clip 1", "video_path": str(v1), "first_chapter_url": "https://example.com/q1"},
+        ).json()["id"]
+        c2_id = client.post(
+            "/api/v1/content",
+            json={"title": "Q Clip 2", "video_path": str(v2), "first_chapter_url": "https://example.com/q2"},
+        ).json()["id"]
+        c3_id = client.post(
+            "/api/v1/content",
+            json={"title": "Q Clip 3", "video_path": str(v3), "first_chapter_url": "https://example.com/q3"},
+        ).json()["id"]
+
+        # 1. Pause mid-Phase 1 and Resume -> Phase 2 still comments BOTH items!
+        class PauseAfterFirstPublisher(FakeReelsPublisher):
+            def __init__(self, session_factory) -> None:
+                super().__init__()
+                self._sf = session_factory
+                self.pause_campaign_id: int | None = None
+                self._paused_once = False
+
+            async def publish_reel(self, page_access_token, fb_page_id, video_path, description):
+                res = await super().publish_reel(page_access_token, fb_page_id, video_path, description)
+                if self.pause_campaign_id and not self._paused_once:
+                    self._paused_once = True
+                    with self._sf() as db:
+                        ap_service.pause_campaign(db, self.pause_campaign_id)
+                return res
+
+        pause_pub = PauseAfterFirstPublisher(TestingSession)
+        app.dependency_overrides[get_reels_publisher] = lambda: pause_pub
+
+        # Create campaign scheduled far in future then start via resume after pause to get ID cleanly
+        with TestingSession() as db:
+            camp_pr = AutoPostCampaign(
+                name="Pause Resume Test",
+                mode="normal",
+                cooldown_hours=0,
+                comment_enabled=True,
+                comment_prefix="FULL STORY",
+                delay_min_seconds=0,
+                delay_max_seconds=0,
+                status="running",
+                total_items=2,
+            )
+            db.add(camp_pr)
+            db.flush()
+            db.add(
+                AutoPostItem(
+                    campaign_id=camp_pr.id,
+                    page_id=p1_id,
+                    content_item_id=c1_id,
+                    video_path=str(v1),
+                    caption_used="Cap 1",
+                    first_chapter_url="https://example.com/q1",
+                    comment_text="FULL STORY: https://example.com/q1",
+                    status="pending",
+                )
+            )
+            db.add(
+                AutoPostItem(
+                    campaign_id=camp_pr.id,
+                    page_id=p2_id,
+                    content_item_id=c2_id,
+                    video_path=str(v2),
+                    caption_used="Cap 2",
+                    first_chapter_url="https://example.com/q2",
+                    comment_text="FULL STORY: https://example.com/q2",
+                    status="pending",
+                )
+            )
+            db.commit()
+            camp_pr_id = camp_pr.id
+
+        # 2. While camp_pr is 'running', creating a NEW campaign must put it in 'queued' (#1), NOT run it!
+        queued_res = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "name": "Campaign #2 Queued",
+                "cooldown_hours": 0,
+                "pairs": [{"page_id": p1_id, "content_item_id": c3_id}],
+            },
+        )
+        assert queued_res.status_code == 201
+        queued_camp = queued_res.json()
+        assert queued_camp["status"] == "queued"
+        assert queued_camp["queue_position"] == 1
+        assert len(pause_pub.published_calls) == 0
+
+        # 3. Verify live progress & delay countdown serialization while camp_pr is 'running'
+        with TestingSession() as db:
+            first_item_id = (
+                db.execute(
+                    select(AutoPostItem.id)
+                    .where(AutoPostItem.campaign_id == camp_pr_id)
+                    .order_by(AutoPostItem.id.asc())
+                )
+                .scalars()
+                .first()
+            )
+        assert first_item_id is not None
+        now = datetime.now(timezone.utc)
+        rt = ap_service._get_runtime_state(camp_pr_id)
+        rt.activity = "delay_post"
+        rt.active_item_id = first_item_id
+        rt.message = "Chờ giãn cách"
+        rt.started_at = now
+        rt.wait_until = now + timedelta(seconds=45)
+        rt.wait_total_seconds = 60.0
+
+        detail_delay = client.get(f"/api/v1/autopost/campaigns/{camp_pr_id}").json()
+        assert detail_delay["runtime_activity"] == "delay_post"
+        assert detail_delay["delay_remaining_seconds"] is not None
+        assert 40 <= detail_delay["delay_remaining_seconds"] <= 46
+        assert detail_delay["items"][0]["active_phase"] == "waiting_post"
+
+        rt.activity = "publishing"
+        rt.estimated_total_seconds = 20.0
+        rt.reported_percent = 65
+        rt.reported_remaining_seconds = 7.0
+        rt.wait_until = None
+        detail_pub = client.get(f"/api/v1/autopost/campaigns/{camp_pr_id}").json()
+        assert detail_pub["active_progress_percent"] == 65
+        assert detail_pub["items"][0]["active_phase"] == "publishing"
+        assert detail_pub["items"][0]["progress_percent"] == 65
+
+        # 4. Run camp_pr -> pauses cleanly right after Item 1 publishes
+        pause_pub.pause_campaign_id = camp_pr_id
+        asyncio.run(
+            ap_service.run_campaign_by_id(
+                camp_pr_id,
+                publisher=pause_pub,
+                session_factory=TestingSession,
+                skip_delays=True,
+                auto_dispatch_next=False,
+            )
+        )
+        paused_detail = client.get(f"/api/v1/autopost/campaigns/{camp_pr_id}").json()
+        assert paused_detail["status"] == "paused"
+        assert paused_detail["items"][0]["status"] == "published"
+        assert paused_detail["items"][0]["comment_id"] is None
+        assert paused_detail["items"][1]["status"] == "pending"
+
+        # 5. Resume camp_pr -> publishes Item 2 AND posts Phase 2 comments for BOTH Item 1 and Item 2!
+        resumed = client.post(f"/api/v1/autopost/campaigns/{camp_pr_id}/resume?inline=true")
+        assert resumed.status_code == 200, resumed.text
+        done_camp = resumed.json()
+        assert done_camp["status"] == "completed"
+        assert done_camp["succeeded_items"] == 2
+        assert all(it["comment_id"] is not None for it in done_camp["items"])
+
+        # 6. Now camp_pr is finished -> queued Campaign #2 can start and complete!
+        started_q = client.post(f"/api/v1/autopost/campaigns/{queued_camp['id']}/start-now?inline=true")
+        assert started_q.status_code == 200, started_q.text
+        assert started_q.json()["status"] == "completed"
+    finally:
+        app.dependency_overrides.clear()

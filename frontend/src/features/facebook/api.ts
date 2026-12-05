@@ -1,4 +1,4 @@
-import { apiDelete, apiGet, apiPatch, apiPost } from "../../shared/api/client";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "../../shared/api/client";
 import type {
   BmConnection,
   BmPageItem,
@@ -6,6 +6,7 @@ import type {
   BmSystemUser,
   FbTokenItem,
   GroupSyncResponse,
+  PageMasterItem,
   PagesOverviewResponse,
   TokenBatchVerifyPayload,
   TokenBatchVerifyResponse,
@@ -14,6 +15,7 @@ import type {
   TokenGroupCreatePayload,
   TokenGroupUpdatePayload,
   TokenPageLink,
+  TokenPromotePrimaryResponse,
   TokenSyncResponse,
   TokenUnlockPayload,
   TokenUnlockResponse,
@@ -108,6 +110,19 @@ export function unlockToken(
   payload: TokenUnlockPayload,
 ): Promise<TokenUnlockResponse> {
   return apiPost<TokenUnlockResponse>(`/facebook/tokens/${tokenId}/unlock`, payload);
+}
+
+export function promoteTokenAsPrimary(tokenId: number): Promise<TokenPromotePrimaryResponse> {
+  return apiPost<TokenPromotePrimaryResponse>(`/facebook/tokens/${tokenId}/set-primary`);
+}
+
+export function updatePageTokenPriorities(
+  pageId: number,
+  tokenIdsInOrder: number[],
+): Promise<PageMasterItem> {
+  return apiPut<PageMasterItem>(`/facebook/pages/${pageId}/token-priorities`, {
+    token_ids_in_order: tokenIdsInOrder,
+  });
 }
 
 export function fetchTokenPages(tokenId: number): Promise<TokenPageLink[]> {
