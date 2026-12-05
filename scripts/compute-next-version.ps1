@@ -1,8 +1,6 @@
 param(
     [ValidateSet("patch", "minor", "major")]
     [string]$BumpType = "patch",
-    [ValidateSet("release", "dev")]
-    [string]$Channel = "release",
     [string]$ExplicitVersion = "",
     [switch]$Apply,
     [switch]$DryRun,
@@ -20,7 +18,7 @@ $BackendConfigPath = Join-Path $RepoRoot "backend\app\core\config.py"
 
 $FrontendPkg = Get-Content -Raw -Encoding UTF8 $FrontendPkgPath | ConvertFrom-Json
 $BaseVersion = [string]$FrontendPkg.version
-if ($BaseVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?$') {
+if ($BaseVersion -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
     throw "Phien ban goc trong frontend/package.json khong hop le: $BaseVersion"
 }
 
@@ -28,42 +26,11 @@ $Major = [int]$Matches[1]
 $Minor = [int]$Matches[2]
 $BasePatch = [int]$Matches[3]
 
-# Resolve explicit version (parameter or pushed git tag vX.Y.Z / vX.Y.Z-dev.N)
-$ResolvedExplicit = ""
-if ($ExplicitVersion -and $ExplicitVersion.Trim()) {
-    $ResolvedExplicit = $ExplicitVersion.Trim().TrimStart("v", "V")
-} elseif ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+(?:-dev\.\d+)?)$') {
-    $ResolvedExplicit = $Matches[1]
-}
-
-if ($ResolvedExplicit) {
-    if ($ResolvedExplicit -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?$') {
-        throw "Phien ban chi dinh khong hop le (phai co dang X.Y.Z hoac X.Y.Z-dev.N): $ResolvedExplicit"
-    }
-    $NextVersion = $ResolvedExplicit
-    $NextTag = "v$NextVersion"
-    if ($NextVersion -match '-dev\.') {
-        $Channel = "dev"
-    }
-} else {
-    $NextVersion = ""
-    $NextTag = ""
-}
-
-# Scan all existing semver tags (stable vX.Y.Z and dev vX.Y.Z-dev.N)
-$AllTags = @(& git tag -l "v*" 2>$null)
-$LastStableTag = ""
-$MaxMajor = $Major
-$MaxMinor = $Minor
-$MaxPatch = $BasePatch
-
+# Scan all existing semver tags vMAJOR.MINOR.PATCH
+$AllTags = @(& git tag -l "v*.*.*" 2>$null)
 $StableTags = @()
-$DevTags = @()
 foreach ($t in $AllTags) {
     $trimmed = "$t".Trim()
-    if ($NextTag -and $trimmed -eq $NextTag) {
-        continue
-    }
     if ($trimmed -match '^v(\d+)\.(\d+)\.(\d+)$') {
         $StableTags += [PSCustomObject]@{
             Tag = $trimmed
@@ -71,79 +38,85 @@ foreach ($t in $AllTags) {
             Minor = [int]$Matches[2]
             Patch = [int]$Matches[3]
         }
-    } elseif ($trimmed -match '^v(\d+)\.(\d+)\.(\d+)-dev\.(\d+)$') {
-        $DevTags += [PSCustomObject]@{
-            Tag = $trimmed
-            Major = [int]$Matches[1]
-            Minor = [int]$Matches[2]
-            Patch = [int]$Matches[3]
-            Dev = [int]$Matches[4]
-        }
     }
 }
 
+$NextVersion = ""
+$NextTag = ""
+
+# 1. Explicit version parameter (-ExplicitVersion X.Y.Z)
+if ($ExplicitVersion -and $ExplicitVersion.Trim()) {
+    $ResolvedExplicit = $ExplicitVersion.Trim().TrimStart("v", "V")
+    if ($ResolvedExplicit -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+        throw "Phien ban chi dinh khong hop le (phai co dang X.Y.Z): $ResolvedExplicit"
+    }
+    $NextVersion = $ResolvedExplicit
+    $NextTag = "v$NextVersion"
+}
+
+# 2. Branch name release/vX, release/vX.Y, or release/vX.Y.Z
+if (-not $NextVersion -and $env:GITHUB_REF_NAME -match '^release/v(\d+)(?:\.(\d+))?(?:\.(\d+))?$') {
+    $BMaj = [int]$Matches[1]
+    $BMin = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+    $BPat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+
+    $BranchTag = "v$BMaj.$BMin.$BPat"
+    $BranchTagExists = @($StableTags | Where-Object { $_.Tag -eq $BranchTag }).Count -gt 0
+    if (-not $BranchTagExists) {
+        $NextVersion = "$BMaj.$BMin.$BPat"
+    } else {
+        # Hotfix push to an already-released release/vX.Y branch -> bump patch for same Major.Minor
+        $SameLineTags = @($StableTags | Where-Object { $_.Major -eq $BMaj -and $_.Minor -eq $BMin })
+        $MaxSamePatch = $BPat
+        if ($SameLineTags.Count -gt 0) {
+            $MaxSamePatch = ($SameLineTags | Sort-Object Patch -Descending | Select-Object -First 1).Patch
+        }
+        $NextVersion = "$BMaj.$BMin.$($MaxSamePatch + 1)"
+    }
+    $NextTag = "v$NextVersion"
+}
+
+# 3. Fallback: increment max existing stable tag / package.json version by BumpType
+$MaxMajor = $Major
+$MaxMinor = $Minor
+$MaxPatch = $BasePatch
+
 if ($StableTags.Count -gt 0) {
-    $LatestStable = $StableTags | Sort-Object Major, Minor, Patch -Descending | Select-Object -First 1
-    $LastStableTag = $LatestStable.Tag
+    $Latest = $StableTags | Sort-Object Major, Minor, Patch -Descending | Select-Object -First 1
     if (
-        ($LatestStable.Major -gt $Major) -or
-        ($LatestStable.Major -eq $Major -and $LatestStable.Minor -gt $Minor) -or
-        ($LatestStable.Major -eq $Major -and $LatestStable.Minor -eq $Minor -and $LatestStable.Patch -ge $BasePatch)
+        ($Latest.Major -gt $Major) -or
+        ($Latest.Major -eq $Major -and $Latest.Minor -gt $Minor) -or
+        ($Latest.Major -eq $Major -and $Latest.Minor -eq $Minor -and $Latest.Patch -ge $BasePatch)
     ) {
-        $MaxMajor = $LatestStable.Major
-        $MaxMinor = $LatestStable.Minor
-        $MaxPatch = $LatestStable.Patch
+        $MaxMajor = $Latest.Major
+        $MaxMinor = $Latest.Minor
+        $MaxPatch = $Latest.Patch
     }
 }
 
 if (-not $NextVersion) {
     if ($BumpType -eq "major") {
-        $TargetMajor = $MaxMajor + 1
-        $TargetMinor = 0
-        $TargetPatch = 0
+        $NextMajor = $MaxMajor + 1
+        $NextMinor = 0
+        $NextPatch = 0
     } elseif ($BumpType -eq "minor") {
-        $TargetMajor = $MaxMajor
-        $TargetMinor = $MaxMinor + 1
-        $TargetPatch = 0
+        $NextMajor = $MaxMajor
+        $NextMinor = $MaxMinor + 1
+        $NextPatch = 0
     } else {
-        $TargetMajor = $MaxMajor
-        $TargetMinor = $MaxMinor
-        $TargetPatch = $MaxPatch + 1
+        $NextMajor = $MaxMajor
+        $NextMinor = $MaxMinor
+        $NextPatch = $MaxPatch + 1
     }
-
-    if ($Channel -eq "dev") {
-        $MatchingDevs = @($DevTags | Where-Object {
-            $_.Major -eq $TargetMajor -and $_.Minor -eq $TargetMinor -and $_.Patch -eq $TargetPatch
-        })
-        $MaxDevNum = 0
-        if ($MatchingDevs.Count -gt 0) {
-            $MaxDevNum = ($MatchingDevs | Sort-Object Dev -Descending | Select-Object -First 1).Dev
-        }
-        $NextDevNum = $MaxDevNum + 1
-        $NextVersion = "$TargetMajor.$TargetMinor.$TargetPatch-dev.$NextDevNum"
-    } else {
-        $NextVersion = "$TargetMajor.$TargetMinor.$TargetPatch"
-    }
+    $NextVersion = "$NextMajor.$NextMinor.$NextPatch"
     $NextTag = "v$NextVersion"
 }
 
-$LastTag = $LastStableTag
-if ($Channel -eq "dev") {
-    $SortedDevs = @($DevTags | Sort-Object Major, Minor, Patch, Dev -Descending)
-    if ($SortedDevs.Count -gt 0) {
-        $LatestDev = $SortedDevs[0]
-        if (
-            -not $StableTags.Count -or
-            ($LatestDev.Major -gt $MaxMajor) -or
-            ($LatestDev.Major -eq $MaxMajor -and $LatestDev.Minor -gt $MaxMinor) -or
-            ($LatestDev.Major -eq $MaxMajor -and $LatestDev.Minor -eq $MaxMinor -and $LatestDev.Patch -gt $MaxPatch)
-        ) {
-            $LastTag = $LatestDev.Tag
-        }
-    }
-}
+# Compute previous tag (excluding NextTag itself) for release notes
+$PrevTags = @($StableTags | Where-Object { $_.Tag -ne $NextTag } | Sort-Object Major, Minor, Patch -Descending)
+$LastTag = if ($PrevTags.Count -gt 0) { $PrevTags[0].Tag } else { "" }
 
-# Build release notes from commits since last relevant tag
+# Build release notes from commits since last tag
 if ($LastTag) {
     $CommitLines = @(& git log "$LastTag..HEAD" --pretty=format:"- %s (%h)" --no-merges 2>$null)
 } else {
@@ -153,9 +126,8 @@ if (-not $CommitLines -or $CommitLines.Count -eq 0) {
     $CommitLines = @("- Cap nhat bao tri va cai thien hieu nang.")
 }
 
-$HeadingTitle = if ($Channel -eq "dev") { "## AutoReel Studio Dev $NextTag" } else { "## AutoReel Studio $NextTag" }
 $ReleaseNotes = @(
-    $HeadingTitle
+    "## AutoReel Studio $NextTag"
     ""
     "### Thay doi trong phien ban nay"
 ) + $CommitLines
@@ -199,7 +171,6 @@ if ($env:GITHUB_OUTPUT) {
     Add-Content -Path $env:GITHUB_OUTPUT -Value "next_version=$NextVersion"
     Add-Content -Path $env:GITHUB_OUTPUT -Value "next_tag=$NextTag"
     Add-Content -Path $env:GITHUB_OUTPUT -Value "last_tag=$LastTag"
-    Add-Content -Path $env:GITHUB_OUTPUT -Value "channel=$Channel"
 }
 
-Write-Host "Computed $Channel version: $NextVersion (tag: $NextTag, previous tag: $(if ($LastTag) { $LastTag } else { 'none' }))"
+Write-Host "Computed release version: $NextVersion (tag: $NextTag, previous tag: $(if ($LastTag) { $LastTag } else { 'none' }))"

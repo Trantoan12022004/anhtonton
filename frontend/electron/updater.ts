@@ -185,9 +185,8 @@ export function initAutoUpdater(hooks: UpdaterHooks): void {
     return;
   }
 
-  const isDevChannel = /-dev\./i.test(app.getVersion());
-  autoUpdater.channel = isDevChannel ? "dev" : "latest";
-  autoUpdater.allowPrerelease = isDevChannel;
+  autoUpdater.channel = "latest";
+  autoUpdater.allowPrerelease = false;
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.allowDowngrade = false;
