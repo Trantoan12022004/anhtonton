@@ -107,6 +107,7 @@ class FbTokenPage(Base):
     encrypted_page_access_token: Mapped[str] = mapped_column(Text, nullable=False)
     tasks_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

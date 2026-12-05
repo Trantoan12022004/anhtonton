@@ -1,13 +1,33 @@
 export type AutoPostMode = "normal" | "repost" | "top_views";
 export type CampaignStatus =
   | "scheduled"
+  | "queued"
   | "running"
+  | "paused"
   | "completed"
   | "partial"
   | "failed"
   | "cancelled";
 export type AutoPostItemStatus = "pending" | "uploading" | "published" | "failed" | "skipped";
 export type AutoPostErrorType = "none" | "token_error" | "page_error" | "transient";
+export type RuntimeActivityType =
+  | "idle"
+  | "queued"
+  | "paused"
+  | "downloading"
+  | "publishing"
+  | "commenting"
+  | "delay_post"
+  | "delay_comment"
+  | "delay_hourly_quota";
+export type ItemActivePhase =
+  | "idle"
+  | "downloading"
+  | "publishing"
+  | "commenting"
+  | "waiting_post"
+  | "waiting_comment"
+  | "waiting_quota";
 
 export interface AutoPostSettings {
   default_cooldown_hours: number;
@@ -67,6 +87,11 @@ export interface AutoPostTargetPage {
   token_id_for_group: number | null;
   token_name_for_group: string | null;
   token_locked_for_group: boolean;
+  primary_token_id: number | null;
+  primary_token_name: string | null;
+  backup_token_names: string[];
+  active_token_count: number;
+  total_token_count: number;
   eligible_for_post: boolean;
   ineligible_reason: string | null;
   reels_count: number;
@@ -141,7 +166,7 @@ export interface AutoPostPairInput {
 }
 
 export interface AutoPostPreviewPayload {
-  token_group_id: number;
+  token_group_id?: number | null;
   page_ids?: number[];
   page_group_ids?: number[];
   content_item_ids?: number[];
@@ -156,6 +181,7 @@ export interface AutoPostPreviewRow {
   page_group_name: string | null;
   token_id: number | null;
   token_name: string | null;
+  backup_token_names: string[];
   content_item_id: number | null;
   content_title: string | null;
   source_id: number | null;
@@ -167,8 +193,8 @@ export interface AutoPostPreviewRow {
 }
 
 export interface AutoPostPreviewResponse {
-  token_group_id: number;
-  token_group_name: string;
+  token_group_id: number | null;
+  token_group_name: string | null;
   ready_count: number;
   blocked_count: number;
   unmatched_pages_count: number;
@@ -177,7 +203,7 @@ export interface AutoPostPreviewResponse {
 
 export interface AutoPostCampaignCreatePayload {
   name?: string | null;
-  token_group_id: number;
+  token_group_id?: number | null;
   pairs: AutoPostPairInput[];
   cooldown_hours?: number | null;
   comment_enabled?: boolean;
@@ -189,7 +215,7 @@ export interface AutoPostCampaignCreatePayload {
 
 export interface AutoPostSingleRepostPayload {
   page_id: number;
-  token_group_id: number;
+  token_group_id?: number | null;
   content_item_id?: number | null;
   reel_id?: number | null;
   caption_override?: string | null;
@@ -201,7 +227,7 @@ export interface AutoPostSingleRepostPayload {
 }
 
 export interface BulkTopViewRepostPayload {
-  token_group_id: number;
+  token_group_id?: number | null;
   period?: "7d" | "30d" | "all";
   page_ids?: number[];
   page_group_id?: number | null;
@@ -232,8 +258,8 @@ export interface BulkTopViewPreviewRow {
 }
 
 export interface BulkTopViewPreviewResponse {
-  token_group_id: number;
-  token_group_name: string;
+  token_group_id: number | null;
+  token_group_name: string | null;
   period: string;
   total_pages: number;
   eligible_count: number;
@@ -271,6 +297,14 @@ export interface AutoPostItem {
   error_message: string | null;
   published_at: string | null;
   created_at: string;
+  active_phase: ItemActivePhase;
+  progress_percent: number | null;
+  estimated_total_seconds: number | null;
+  estimated_remaining_seconds: number | null;
+  delay_remaining_seconds: number | null;
+  delay_total_seconds: number | null;
+  stage_label: string | null;
+  failover_note: string | null;
 }
 
 export interface AutoPostCampaign {
@@ -286,6 +320,7 @@ export interface AutoPostCampaign {
   delay_max_seconds: number;
   scheduled_at: string | null;
   status: CampaignStatus;
+  queue_position: number | null;
   total_items: number;
   succeeded_items: number;
   failed_items: number;
@@ -294,5 +329,13 @@ export interface AutoPostCampaign {
   finished_at: string | null;
   created_at: string;
   updated_at: string;
+  runtime_activity: RuntimeActivityType;
+  runtime_message: string | null;
+  active_item_id: number | null;
+  active_progress_percent: number | null;
+  active_estimated_remaining_seconds: number | null;
+  delay_remaining_seconds: number | null;
+  delay_total_seconds: number | null;
+  server_time: string | null;
   items: AutoPostItem[];
 }

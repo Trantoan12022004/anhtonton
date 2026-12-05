@@ -140,6 +140,39 @@ def get_campaign_detail(
     return service.get_campaign(db, campaign_id)
 
 
+@router.post("/campaigns/{campaign_id}/pause", response_model=AutoPostCampaignOut)
+def post_pause_campaign(
+    campaign_id: int, db: Session = Depends(get_db)
+) -> AutoPostCampaignOut:
+    return service.pause_campaign(db, campaign_id)
+
+
+@router.post("/campaigns/{campaign_id}/resume", response_model=AutoPostCampaignOut)
+async def post_resume_campaign(
+    campaign_id: int,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+) -> AutoPostCampaignOut:
+    return await service.resume_campaign(
+        db, campaign_id, inline=inline, publisher=publisher, downloader=downloader
+    )
+
+
+@router.post("/campaigns/{campaign_id}/start-now", response_model=AutoPostCampaignOut)
+async def post_start_queued_campaign_now(
+    campaign_id: int,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+) -> AutoPostCampaignOut:
+    return await service.start_queued_campaign_now(
+        db, campaign_id, inline=inline, publisher=publisher, downloader=downloader
+    )
+
+
 @router.post("/campaigns/{campaign_id}/cancel", response_model=AutoPostCampaignOut)
 def post_cancel_campaign(
     campaign_id: int, db: Session = Depends(get_db)

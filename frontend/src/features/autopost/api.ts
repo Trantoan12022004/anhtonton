@@ -96,6 +96,18 @@ export function fetchAutoPostCampaignDetail(campaignId: number): Promise<AutoPos
   return apiGet<AutoPostCampaign>(`/autopost/campaigns/${campaignId}`);
 }
 
+export function pauseAutoPostCampaign(campaignId: number): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/pause`);
+}
+
+export function resumeAutoPostCampaign(campaignId: number): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/resume`);
+}
+
+export function startQueuedCampaignNow(campaignId: number): Promise<AutoPostCampaign> {
+  return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/start-now`);
+}
+
 export function cancelAutoPostCampaign(campaignId: number): Promise<AutoPostCampaign> {
   return apiPost<AutoPostCampaign>(`/autopost/campaigns/${campaignId}/cancel`);
 }

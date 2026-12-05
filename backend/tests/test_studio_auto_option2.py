@@ -82,6 +82,11 @@ class FakeStoryFetcher(StoryHttpFetcher):
             raise RuntimeError(f"404 Not Found: {url}")
         return self.pages[url]
 
+    async def fetch_html_with_final_url(
+        self, url: str, *, retries: int = 3, delay_seconds: float = 0.0
+    ) -> tuple[str, str]:
+        return await self.fetch_html(url, retries=retries, delay_seconds=delay_seconds), url
+
     async def download_image(self, url: str, dest_dir: Path, stem: str) -> Path | None:
         return None
 

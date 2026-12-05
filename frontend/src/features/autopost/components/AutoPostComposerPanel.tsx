@@ -9,7 +9,6 @@ import {
   Clock,
   Eye,
   Film,
-  KeyRound,
   Layers,
   Loader2,
   MessageSquareText,
@@ -27,7 +26,6 @@ import {
   fetchAutoPostTargets,
   previewAutoPostCampaign,
 } from "../api";
-import { describeShiftTimePeriod, pickTokenGroupForTime } from "../shiftUtils";
 import type { AutoPostPreviewResponse } from "../types";
 
 interface AutoPostComposerPanelProps {
@@ -42,8 +40,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     queryFn: fetchAutoPostSettings,
   });
 
-  const [tokenGroupId, setTokenGroupId] = useState<number | null>(null);
-  const [isManualShift, setIsManualShift] = useState(false);
   const [selectedPageIds, setSelectedPageIds] = useState<number[]>([]);
   const [selectedContentIds, setSelectedContentIds] = useState<number[]>([]);
   const [pageSearch, setPageSearch] = useState("");
@@ -68,8 +64,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   }, [settingsQuery.data]);
 
   const targetsQuery = useQuery({
-    queryKey: ["autopost-targets", tokenGroupId],
-    queryFn: () => fetchAutoPostTargets(tokenGroupId),
+    queryKey: ["autopost-targets", null],
+    queryFn: () => fetchAutoPostTargets(null),
   });
 
   const contentQuery = useQuery({
@@ -85,17 +81,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
 
   const pages = targetsQuery.data?.pages ?? [];
   const pageGroups = targetsQuery.data?.page_groups ?? [];
-  const tokenGroups = targetsQuery.data?.token_groups ?? [];
   const unassignedItems = contentQuery.data?.items ?? [];
-
-  useEffect(() => {
-    if (isManualShift || tokenGroups.length === 0) return;
-    const matched = pickTokenGroupForTime(tokenGroups, scheduledLocal);
-    if (matched && matched.id !== tokenGroupId) {
-      setTokenGroupId(matched.id);
-      setPreviewData(null);
-    }
-  }, [isManualShift, tokenGroups, scheduledLocal, tokenGroupId]);
 
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
@@ -105,7 +91,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       return (
         p.name.toLowerCase().includes(q) ||
         p.fb_page_id.toLowerCase().includes(q) ||
-        (p.page_group_name || "").toLowerCase().includes(q)
+        (p.page_group_name || "").toLowerCase().includes(q) ||
+        (p.primary_token_name || "").toLowerCase().includes(q)
       );
     });
   }, [pages, pageSearch, onlyEligiblePages]);
@@ -135,10 +122,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
 
   const previewMutation = useMutation({
     mutationFn: () => {
-      if (!tokenGroupId) throw new Error("Hãy chọn Nhóm Token trước.");
       if (selectedPageIds.length === 0) throw new Error("Hãy chọn ít nhất 1 Fanpage đích.");
       return previewAutoPostCampaign({
-        token_group_id: tokenGroupId,
         page_ids: selectedPageIds,
         content_item_ids: selectedContentIds.length > 0 ? selectedContentIds : undefined,
         comment_enabled: commentEnabled,
@@ -156,7 +141,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
 
   const launchMutation = useMutation({
     mutationFn: () => {
-      if (!tokenGroupId) throw new Error("Chưa chọn Nhóm Token.");
       const readyRows = (previewData?.rows ?? []).filter(
         (r) => r.ready && r.content_item_id !== null,
       );
@@ -166,7 +150,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
       return createAutoPostCampaign({
         name: campaignName.trim() || null,
-        token_group_id: tokenGroupId,
         pairs: readyRows.map((r) => ({
           page_id: r.page_id,
           content_item_id: r.content_item_id!,
@@ -183,7 +166,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       setSelectedContentIds([]);
       setCampaignName("");
       setScheduledLocal("");
-      setIsManualShift(false);
       void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
       void queryClient.invalidateQueries({ queryKey: ["autopost-unassigned-content"] });
       void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
@@ -249,86 +231,25 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         </div>
       )}
 
-      {/* Step 1: Select Token Group */}
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
-            <KeyRound className="h-4 w-4 text-indigo-400" />
-            Bước 1. Chọn Nhóm Token đăng bài
-            {tokenGroups.length > 0 && (
-              <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-normal normal-case text-indigo-200">
-                {isManualShift
-                  ? "Đã chọn thủ công"
-                  : `Tự chọn theo giờ: ${describeShiftTimePeriod(scheduledLocal)}`}
-              </span>
-            )}
-            {isManualShift && (
-              <button
-                type="button"
-                onClick={() => setIsManualShift(false)}
-                className="text-[11px] font-normal normal-case text-sky-400 hover:underline"
-              >
-                Theo giờ lại
-              </button>
-            )}
-          </div>
-          <span className="text-[11px] text-zinc-500">
-            Lỗi Token sẽ tự khóa Token đó ở tab Token; lỗi Page sẽ khóa riêng Page đó.
-          </span>
-        </div>
-
-        {tokenGroups.length === 0 ? (
-          <div className="mt-3 rounded-xl border border-dashed border-zinc-800 p-4 text-xs text-zinc-400">
-            Chưa có Nhóm Token nào. Hãy vào tab <strong className="text-zinc-200">Token</strong> để thêm System User Token.
-          </div>
-        ) : (
-          <div className="mt-3 flex flex-wrap gap-2">
-            {tokenGroups.map((tg) => {
-              const active = tg.id === tokenGroupId;
-              return (
-                <button
-                  key={tg.id}
-                  type="button"
-                  onClick={() => {
-                    setIsManualShift(true);
-                    setTokenGroupId(tg.id);
-                    setPreviewData(null);
-                  }}
-                  className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs transition ${
-                    active
-                      ? "border-indigo-500 bg-indigo-500/15 text-white ring-1 ring-indigo-500/40"
-                      : "border-zinc-800 bg-zinc-950/60 text-zinc-300 hover:border-zinc-700"
-                  }`}
-                >
-                  <span
-                    className="h-2.5 w-2.5 rounded-full"
-                    style={{ backgroundColor: tg.color || "#6366f1" }}
-                  />
-                  <span className="font-medium">{tg.name}</span>
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
-                    {tg.active_token_count}/{tg.token_count} Token
-                  </span>
-                  {tg.locked_token_count > 0 && (
-                    <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300">
-                      {tg.locked_token_count} khóa
-                    </span>
-                  )}
-                  <span className="text-[10px] text-zinc-500">{tg.unique_page_count} Page</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+      {/* Auto Failover & Sequential Queue Info */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/20 bg-indigo-500/5 px-4 py-2.5 text-xs text-zinc-300">
+        <span className="inline-flex items-center gap-2">
+          <ShieldCheck className="h-4 w-4 text-emerald-400" />
+          Tự động dùng <strong className="text-emerald-300">Token Chính (#1)</strong> của từng Page; nếu lỗi/khóa sẽ tự chuyển sang <strong className="text-sky-300">Token Dự phòng (#2, #3)</strong>.
+        </span>
+        <span className="text-[11px] text-zinc-400">
+          Nếu đang có chiến dịch chạy, chiến dịch mới sẽ tự động xếp vào hàng chờ.
+        </span>
       </div>
 
-      {/* Step 2 & Step 3 side-by-side */}
+      {/* Step 1 & Step 2 side-by-side */}
       <div className="grid gap-5 lg:grid-cols-2">
-        {/* Step 2: Select Target Pages / Page Groups */}
+        {/* Step 1: Select Target Pages / Page Groups */}
         <div className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
               <Layers className="h-4 w-4 text-sky-400" />
-              Bước 2. Chọn Fanpage / Nhóm Page ({selectedPageIds.length} đã chọn)
+              Bước 1. Chọn Fanpage ({selectedPageIds.length} đã chọn)
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -382,7 +303,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                 type="text"
                 value={pageSearch}
                 onChange={(e) => setPageSearch(e.target.value)}
-                placeholder="Tìm tên Page, ID, nhóm..."
+                placeholder="Tìm tên Page, ID, Token..."
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-100 outline-none focus:border-indigo-500"
               />
             </div>
@@ -440,7 +361,12 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                         <div className="mt-0.5 text-[11px] text-zinc-500">
                           {p.eligible_for_post ? (
                             <span className="text-emerald-400">
-                              Sẵn sàng · Token: {p.token_name_for_group}
+                              Chính: {p.primary_token_name || p.token_name_for_group}
+                              {p.backup_token_names.length > 0 && (
+                                <span className="ml-1.5 text-sky-400">
+                                  (+{p.backup_token_names.length} dự phòng)
+                                </span>
+                              )}
                             </span>
                           ) : (
                             <span className="text-amber-400">
@@ -487,12 +413,12 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
           </div>
         </div>
 
-        {/* Step 3: Select Unassigned Content Items (1 Video = 1 Page) */}
+        {/* Step 2: Select Unassigned Content Items (1 Video = 1 Page) */}
         <div className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
               <Clapperboard className="h-4 w-4 text-emerald-400" />
-              Bước 3. Chọn Content chưa gán Page ({selectedContentIds.length}/{unassignedItems.length})
+              Bước 2. Chọn Content chưa gán Page ({selectedContentIds.length}/{unassignedItems.length})
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -591,11 +517,11 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         </div>
       </div>
 
-      {/* Step 4: Comment, Cooldown, Schedule & Preview */}
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-4">
+      {/* Step 3: Comment, Cooldown, Schedule & Preview */}
+      <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
           <MessageSquareText className="h-4 w-4 text-amber-400" />
-          Bước 4. Cấu hình Comment Chương 1, Nghỉ 5h &amp; Xem trước ghép cặp 1-1
+          Bước 3. Cấu hình Comment Chương 1, Nghỉ 5h &amp; Xem trước ghép cặp 1-1
         </div>
 
         <div className="grid gap-3 md:grid-cols-4">
@@ -605,7 +531,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
               type="text"
               value={campaignName}
               onChange={(e) => setCampaignName(e.target.value)}
-              placeholder="VD: Đợt tối 19h Ca A"
+              placeholder="VD: Đợt tối 19h"
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
             />
           </div>
@@ -683,7 +609,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
             <button
               type="button"
               onClick={() => previewMutation.mutate()}
-              disabled={previewMutation.isPending || !tokenGroupId || selectedPageIds.length === 0}
+              disabled={previewMutation.isPending || selectedPageIds.length === 0}
               className="inline-flex items-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-40"
             >
               {previewMutation.isPending ? (
@@ -720,7 +646,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/70 px-4 py-2.5 text-xs">
               <div className="flex items-center gap-2 font-medium text-zinc-200">
                 <CheckSquare className="h-4 w-4 text-emerald-400" />
-                Bảng ghép cặp 1 Video = 1 Page ({previewData.token_group_name})
+                Bảng ghép cặp 1 Video = 1 Page (Tự động Chính → Dự phòng)
               </div>
               <div className="flex items-center gap-3 text-[11px]">
                 <span className="text-emerald-400">Sẵn sàng: {previewData.ready_count}</span>
@@ -739,7 +665,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                 <thead className="border-b border-zinc-800/80 text-[11px] text-zinc-400">
                   <tr>
                     <th className="px-3 py-2">Fanpage</th>
-                    <th className="px-3 py-2">Token</th>
+                    <th className="px-3 py-2">Token (Chính / Dự phòng)</th>
                     <th className="px-3 py-2">Video Content (1-1)</th>
                     <th className="px-3 py-2">First Comment</th>
                     <th className="px-3 py-2">Trạng thái</th>
@@ -749,7 +675,14 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                   {previewData.rows.map((r, i) => (
                     <tr key={`${r.page_id}-${i}`} className="hover:bg-zinc-900/40">
                       <td className="px-3 py-2 font-medium text-zinc-100">{r.page_name}</td>
-                      <td className="px-3 py-2 text-zinc-400">{r.token_name || "—"}</td>
+                      <td className="px-3 py-2">
+                        <div className="text-zinc-200">{r.token_name || "—"}</div>
+                        {r.backup_token_names && r.backup_token_names.length > 0 && (
+                          <div className="text-[10px] text-sky-400">
+                            Dự phòng: {r.backup_token_names.join(" → ")}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-3 py-2">
                         {r.content_title ? (
                           <div>

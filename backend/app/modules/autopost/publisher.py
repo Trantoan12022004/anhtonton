@@ -1,7 +1,8 @@
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal
 import httpx
 
 from app.core.config import get_settings
@@ -125,6 +126,8 @@ class MetaReelsPublisher:
         fb_page_id: str,
         video_path: Path,
         description: str,
+        *,
+        on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> PublishedReelResult:
         if not video_path.is_file():
             raise MetaGraphError(f"Không tìm thấy file video trên ổ đĩa: {video_path}")
@@ -133,11 +136,19 @@ class MetaReelsPublisher:
         if file_size <= 0:
             raise MetaGraphError(f"File video rỗng (0 bytes): {video_path}")
 
+        def _emit(stage: str, pct: int, eta: float | None, label: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(stage, max(0, min(100, int(pct))), eta, label)
+                except Exception:
+                    pass
+
         ensure_token_ready(page_access_token)
         client = self._get_client()
         auth_headers = {"Authorization": f"Bearer {page_access_token}"}
 
         # Phase 1: Start Reels upload session
+        _emit("start", 8, None, "Khởi tạo phiên tải Reels...")
         try:
             r_start = await client.post(
                 f"{self.base_url}/{fb_page_id}/video_reels",
@@ -161,8 +172,33 @@ class MetaReelsPublisher:
         if not video_id:
             raise MetaGraphError("Meta không trả về video_id khi khởi tạo upload Reels.")
 
-        # Phase 2: Upload binary to rupload.facebook.com
+        # Phase 2: Stream binary chunks to rupload.facebook.com with explicit Content-Length
         video_bytes = await asyncio.to_thread(video_path.read_bytes)
+        total_mb = file_size / (1024 * 1024)
+        upload_t0 = time.monotonic()
+        _emit("uploading_binary", 12, None, f"Đang tải video (0.0/{total_mb:.1f} MB)")
+
+        async def _stream_video_chunks():
+            chunk_size = 256 * 1024
+            sent = 0
+            view = memoryview(video_bytes)
+            while sent < file_size:
+                end = min(sent + chunk_size, file_size)
+                chunk = bytes(view[sent:end])
+                sent = end
+                elapsed = max(0.05, time.monotonic() - upload_t0)
+                bps = sent / elapsed
+                rem_upload_s = max(0.0, (file_size - sent) / bps) if bps > 0 else None
+                eta_total = (rem_upload_s + 5.0) if rem_upload_s is not None else None
+                pct = 12 + int((sent / file_size) * 73)
+                _emit(
+                    "uploading_binary",
+                    min(85, pct),
+                    eta_total,
+                    f"Đang tải video ({sent / (1024 * 1024):.1f}/{total_mb:.1f} MB)",
+                )
+                yield chunk
+
         try:
             r_upload = await client.post(
                 upload_url,
@@ -170,9 +206,10 @@ class MetaReelsPublisher:
                     "Authorization": f"OAuth {page_access_token}",
                     "offset": "0",
                     "file_size": str(file_size),
+                    "Content-Length": str(file_size),
                     "Content-Type": "application/octet-stream",
                 },
-                content=video_bytes,
+                content=_stream_video_chunks(),
             )
         except httpx.TimeoutException as exc:
             raise MetaGraphError("Timeout khi tải file video lên máy chủ rupload của Meta.") from exc
@@ -189,6 +226,7 @@ class MetaReelsPublisher:
             raise MetaGraphError(f"Upload binary Reels thất bại: {upload_data}")
 
         # Phase 3: Finish & Publish Reel
+        _emit("publishing", 88, 5.0, "Đang xuất bản Reels lên Fanpage...")
         try:
             r_finish = await client.post(
                 f"{self.base_url}/{fb_page_id}/video_reels",
@@ -218,6 +256,7 @@ class MetaReelsPublisher:
         if raw_post_id:
             full_post_id = raw_post_id if "_" in raw_post_id else f"{fb_page_id}_{raw_post_id}"
 
+        _emit("done", 100, 0.0, "Đã đăng thành công")
         return PublishedReelResult(
             fb_reel_id=final_video_id,
             permalink_url=f"https://www.facebook.com/reel/{final_video_id}",
@@ -232,8 +271,16 @@ class MetaReelsPublisher:
         *,
         fb_page_id: str | None = None,
         fb_post_id: str | None = None,
+        on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> str:
         """Post the first comment with at most 2 attempts (only retrying transient/processing errors)."""
+        def _emit(stage: str, pct: int, eta: float | None, label: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(stage, max(0, min(100, int(pct))), eta, label)
+                except Exception:
+                    pass
+
         ensure_token_ready(page_access_token)
         client = self._get_client()
         auth_headers = {"Authorization": f"Bearer {page_access_token}"}
@@ -258,7 +305,14 @@ class MetaReelsPublisher:
         max_attempts = 2
         for attempt in range(max_attempts):
             if attempt > 0:
+                _emit("commenting_retry", 55, 7.0, "Đang chờ 5s thử gửi bình luận lại...")
                 await asyncio.sleep(5.0)
+            _emit(
+                "commenting",
+                25 if attempt == 0 else 75,
+                3.0 if attempt == 0 else 2.0,
+                "Đang gửi bình luận Chương 1..." if attempt == 0 else "Đang thử lại bình luận (lần 2)...",
+            )
             for idx, target_id in enumerate(targets):
                 ensure_token_ready(page_access_token)
                 try:
@@ -270,6 +324,7 @@ class MetaReelsPublisher:
                     inspect_response_usage(page_access_token, resp.headers)
                     data = self._parse(resp)
                     cid = str(data.get("id") or "")
+                    _emit("done", 100, 0.0, "Đã bình luận")
                     return cid or "ok"
                 except MetaGraphError as exc:
                     record_meta_error(page_access_token, exc)

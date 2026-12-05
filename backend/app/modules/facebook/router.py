@@ -16,7 +16,9 @@ from app.modules.facebook.schemas import (
     BmSyncResponse,
     BmSystemUserOut,
     GroupSyncResponse,
+    PageMasterOut,
     PagesOverviewResponse,
+    PageTokenPriorityUpdateRequest,
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
     TokenCreate,
@@ -27,6 +29,7 @@ from app.modules.facebook.schemas import (
     TokenOut,
     TokenPageLinkOut,
     TokenPageToggleRequest,
+    TokenPromotePrimaryResponse,
     TokenSyncResponse,
     TokenUnlockRequest,
     TokenUnlockResponse,
@@ -162,6 +165,14 @@ async def post_unlock_token(
     return await service.unlock_token(db, token_id, payload, graph_client)
 
 
+@router.post("/tokens/{token_id}/set-primary", response_model=TokenPromotePrimaryResponse)
+def post_promote_token_primary(
+    token_id: int,
+    db: Session = Depends(get_db),
+) -> TokenPromotePrimaryResponse:
+    return service.promote_token_as_primary(db, token_id)
+
+
 # --- Pages ---
 
 
@@ -199,6 +210,15 @@ def get_pages_overview(
         coverage=coverage,
         search=search,
     )
+
+
+@router.put("/pages/{page_id}/token-priorities", response_model=PageMasterOut)
+def put_page_token_priorities(
+    page_id: int,
+    payload: PageTokenPriorityUpdateRequest,
+    db: Session = Depends(get_db),
+) -> PageMasterOut:
+    return service.update_page_token_priorities(db, page_id, payload)
 
 
 # --- Business Manager Read-Only Directory & Local Exclusion ---

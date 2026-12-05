@@ -215,12 +215,25 @@ class TokenPageLinkOut(BaseModel):
     fan_count: int = 0
     tasks: list[str] = Field(default_factory=list)
     is_enabled: bool = True
+    priority: int = 1
+    role_label: str = "Chính"
     duplicate_in_group: bool = False
     last_synced_at: datetime | None = None
 
 
 class TokenPageToggleRequest(BaseModel):
     is_enabled: bool
+
+
+class PageTokenPriorityUpdateRequest(BaseModel):
+    token_ids_in_order: list[int] = Field(..., min_length=1)
+
+
+class TokenPromotePrimaryResponse(BaseModel):
+    token_id: int
+    token_name: str
+    updated_pages_count: int
+    message: str
 
 
 class PageTokenAssignmentOut(BaseModel):
@@ -231,6 +244,8 @@ class PageTokenAssignmentOut(BaseModel):
     group_color: str | None = None
     app_label: str | None = None
     is_enabled: bool
+    priority: int = 1
+    role_label: str = "Chính"
     is_locked: bool
     locked_at: datetime | None = None
     post_check_status: str
