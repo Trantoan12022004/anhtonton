@@ -1,6 +1,6 @@
 appId: com.anhtonton.studio
-productName: Anhtonton Studio
-copyright: Copyright © 2026 Anhtonton Studio
+productName: AutoReel Studio
+copyright: Copyright © 2026 AutoReel Studio
 directories:
   output: ../release
   buildResources: ../build-assets
@@ -32,7 +32,7 @@ win:
     - target: nsis
       arch:
         - x64
-  artifactName: Anhtonton-Studio-Setup-${version}.exe
+  artifactName: AutoReel-Studio-Setup-${version}.exe
   verifyUpdateCodeSignature: false
 
 nsis:
@@ -42,6 +42,6 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: Anhtonton Studio
+  shortcutName: AutoReel Studio
   deleteAppDataOnUninstall: false
   runAfterFinish: true

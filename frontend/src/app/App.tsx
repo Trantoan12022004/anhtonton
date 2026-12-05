@@ -1,82 +1,75 @@
 import { useState } from "react";
 import {
-  Activity,
   BarChart3,
   CalendarClock,
   Clapperboard,
   Film,
+  Flag,
   KeyRound,
   Layers,
+  Settings,
 } from "lucide-react";
+import { APP_BRAND_NAME, APP_SUBTITLE } from "../shared/brand";
 import { SystemOverview } from "../features/system";
 import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
+import { IssuesCenterModule } from "../features/issues";
 import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
-import { SyncSidebarCard } from "../features/sync/components/SyncSidebarCard";
 import { useAppUpdater } from "../features/updater/useAppUpdater";
 import { UpdateNotificationBanner } from "../features/updater/components/UpdateNotificationBanner";
 import { UpdateSidebarFooter } from "../features/updater/components/UpdateSidebarFooter";
 
-type NavItemId = "system" | "facebook" | "analytics" | "content" | "autopost" | "media";
+type NavItemId = "analytics" | "facebook" | "content" | "autopost" | "media" | "issues" | "system";
 
 interface NavItem {
   id: NavItemId;
   label: string;
-  branch: string;
   icon: React.ReactNode;
-  ready: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
   {
-    id: "system",
-    label: "System & Health",
-    branch: "feat/project-init",
-    icon: <Activity className="h-4 w-4" />,
-    ready: true,
+    id: "analytics",
+    label: "Fanpage Analytics",
+    icon: <BarChart3 className="h-4 w-4" />,
   },
   {
     id: "facebook",
     label: "Token",
-    branch: "feat/fb-pages-auth",
     icon: <KeyRound className="h-4 w-4" />,
-    ready: true,
-  },
-  {
-    id: "analytics",
-    label: "Fanpage Analytics",
-    branch: "feat/fanpage-analytics",
-    icon: <BarChart3 className="h-4 w-4" />,
-    ready: true,
   },
   {
     id: "content",
     label: "Content",
-    branch: "feat/content-warehouse",
     icon: <Clapperboard className="h-4 w-4" />,
-    ready: true,
   },
   {
     id: "autopost",
     label: "Auto Post",
-    branch: "feat/auto-post",
     icon: <CalendarClock className="h-4 w-4" />,
-    ready: true,
   },
   {
     id: "media",
     label: "Media Studio",
-    branch: "feat/media-studio",
     icon: <Film className="h-4 w-4" />,
-    ready: true,
+  },
+  {
+    id: "issues",
+    label: "Báo lỗi",
+    icon: <Flag className="h-4 w-4" />,
+  },
+  {
+    id: "system",
+    label: "Cài đặt",
+    icon: <Settings className="h-4 w-4" />,
   },
 ];
 
 export function App() {
   const updater = useAppUpdater();
-  const [activeNav, setActiveNav] = useState<NavItemId>("system");
+  const [activeNav, setActiveNav] = useState<NavItemId>("analytics");
   const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
   const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
   const [globalRepostModal, setGlobalRepostModal] = useState<{
@@ -97,8 +90,8 @@ export function App() {
             <Layers className="h-4 w-4" />
           </div>
           <div>
-            <div className="text-sm font-semibold text-white">Anhtonton Studio</div>
-            <div className="text-[11px] text-zinc-500">Windows Desktop · Local</div>
+            <div className="text-sm font-semibold text-white">{APP_BRAND_NAME}</div>
+            <div className="text-[11px] text-zinc-500">{APP_SUBTITLE}</div>
           </div>
         </div>
 
@@ -126,18 +119,12 @@ export function App() {
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
-                {!item.ready && (
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                    Soon
-                  </span>
-                )}
               </button>
             );
           })}
         </nav>
 
         <div className="space-y-2.5">
-          <SyncSidebarCard />
           <UpdateSidebarFooter
             status={updater.status}
             onCheck={updater.checkForUpdates}
@@ -149,7 +136,7 @@ export function App() {
 
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
         {activeNav === "system" ? (
-          <SystemOverview />
+          <SystemOverview updater={updater} />
         ) : activeNav === "facebook" ? (
           <FacebookPagesModule />
         ) : activeNav === "analytics" ? (
@@ -171,8 +158,14 @@ export function App() {
             initialTab={autopostInitialTab}
             initialHighlightCampaignId={autopostHighlightId}
           />
+        ) : activeNav === "issues" ? (
+          <IssuesCenterModule />
         ) : (
-          <MediaStudioModule onOpenContentTab={() => setActiveNav("content")} />
+          <MediaStudioModule
+            onOpenContentTab={() => setActiveNav("content")}
+            onOpenSettingsTab={() => setActiveNav("system")}
+            onOpenIssuesTab={() => setActiveNav("issues")}
+          />
         )}
       </main>
 

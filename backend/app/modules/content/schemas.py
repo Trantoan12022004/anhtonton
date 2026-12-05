@@ -12,6 +12,7 @@ class ContentItemCreate(BaseModel):
     owner_page_id: int | None = None
     title: str = Field(default="", max_length=255)
     video_path: str = Field(..., min_length=1)
+    original_video_path: str | None = None
     caption: str = Field(default="")
     first_chapter_url: str = Field(default="")
     source_reels_url: str | None = None
@@ -28,6 +29,7 @@ class ContentItemCreate(BaseModel):
 class ContentItemUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     video_path: str | None = Field(default=None, min_length=1)
+    original_video_path: str | None = None
     caption: str | None = None
     first_chapter_url: str | None = None
     source_reels_url: str | None = None
@@ -55,6 +57,7 @@ class ContentItemOut(BaseModel):
     owner_page_name: str | None = None
     title: str
     video_path: str
+    original_video_path: str | None = None
     caption: str
     first_chapter_url: str
     source_reels_url: str | None = None
@@ -86,6 +89,16 @@ class ContentItemOut(BaseModel):
     video_modified_at: datetime | None = None
     thumbnail_url: str | None = None
     stream_url: str | None = None
+
+    # Original (source/sample) video metadata for "Xem video gốc"
+    original_video_exists: bool = False
+    original_video_filename: str = ""
+    original_video_size_bytes: int = 0
+    original_video_duration_seconds: float | None = None
+    original_video_width: int | None = None
+    original_video_height: int | None = None
+    original_thumbnail_url: str | None = None
+    original_stream_url: str | None = None
 
 
 class ContentListSummary(BaseModel):

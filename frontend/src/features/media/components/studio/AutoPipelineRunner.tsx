@@ -17,6 +17,7 @@ import {
   PauseCircle,
   Play,
   RefreshCw,
+  Settings,
   Sparkles,
   Trash2,
   Wand2,
@@ -24,17 +25,22 @@ import {
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
-import { fetchStoryConfig, fetchStorySiteIssues } from "../story/api";
+import {
+  createStorySiteIssue,
+  fetchStoryConfig,
+  fetchStorySiteIssues,
+} from "../story/api";
+import { formatCmsTargetBadge, isStoryCmsConfigured } from "../story/types";
 import {
   ReportSiteIssueModal,
   type ReportSiteIssueDefaults,
 } from "../story/ReportSiteIssueModal";
-import { UnfixedSiteIssuesPill } from "../story/SiteIssuesPanel";
 import {
   deleteAutoPipelineJob,
   fetchAutoPipelineJobDetail,
   fetchAutoPipelineJobs,
   fetchStudioPresets,
+  fetchStudioSettings,
   resumeAutoPipelineItem,
   startAutoPipelineJob,
 } from "./api";
@@ -44,6 +50,7 @@ interface AutoPipelineRunnerProps {
   onOpenContentTab?: () => void;
   onOpenPresetEditor?: () => void;
   onOpenSiteIssues?: () => void;
+  onOpenSettingsTab?: () => void;
 }
 
 async function openInApp(url: string, title: string): Promise<void> {
@@ -69,6 +76,7 @@ export function AutoPipelineRunner({
   onOpenContentTab,
   onOpenPresetEditor,
   onOpenSiteIssues,
+  onOpenSettingsTab,
 }: AutoPipelineRunnerProps) {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
@@ -112,6 +120,23 @@ export function AutoPipelineRunner({
   });
   const unfixedSiteIssuesCount = siteIssuesSummaryQuery.data?.stats.unfixed ?? 0;
 
+  const quickReportMutation = useMutation({
+    mutationFn: createStorySiteIssue,
+    onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã gửi báo cáo lỗi lên Google Sheets cho site '${created.domain}'.`,
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({
+        tone: "error",
+        text: err.message || "Không gửi được báo cáo lỗi lên Google Sheets.",
+      });
+    },
+  });
+
   useEffect(() => {
     if (storyConfigQuery.data && !translateTouched) {
       setTranslateToEn(storyConfigQuery.data.auto_translate_en);
@@ -122,6 +147,12 @@ export function AutoPipelineRunner({
     queryKey: ["studio-presets"],
     queryFn: fetchStudioPresets,
   });
+
+  const studioSettingsQuery = useQuery({
+    queryKey: ["studio-settings"],
+    queryFn: fetchStudioSettings,
+  });
+  const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
 
   const jobsQuery = useQuery({
     queryKey: ["studio-auto-jobs"],
@@ -362,6 +393,15 @@ export function AutoPipelineRunner({
   };
 
   const isType2 = pipelineMode === "caption_only_wait_video";
+  const hasHeavyAiSelected = useMemo(() => {
+    if (isType2) return false;
+    const selectedSet = new Set(selectedPresetIds);
+    return presets.some(
+      (p) =>
+        selectedSet.has(p.id) &&
+        (p.enhance_mode === "ai_realesrgan" || p.subtitle_enabled),
+    );
+  }, [isType2, presets, selectedPresetIds]);
   const totalExpectedOutputs = isType2
     ? parsedReelsUrls.length
     : parsedReelsUrls.length * selectedPresetIds.length;
@@ -385,8 +425,33 @@ export function AutoPipelineRunner({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[11px] font-medium ${
+              isStoryCmsConfigured(storyConfigQuery.data)
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            CMS đích: {formatCmsTargetBadge(storyConfigQuery.data)}
+          </span>
           {onOpenSiteIssues && (
-            <UnfixedSiteIssuesPill count={unfixedSiteIssuesCount} onClick={onOpenSiteIssues} />
+            <button
+              type="button"
+              onClick={onOpenSiteIssues}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                unfixedSiteIssuesCount > 0
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Flag className="h-3.5 w-3.5 text-rose-400" />
+              Tab Báo lỗi
+              {unfixedSiteIssuesCount > 0 && (
+                <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {unfixedSiteIssuesCount}
+                </span>
+              )}
+            </button>
           )}
           {onOpenContentTab && (
             <button
@@ -662,22 +727,46 @@ export function AutoPipelineRunner({
           </div>
           <p className="text-xs text-zinc-400">
             Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1.
+            {hasHeavyAiSelected && (
+              <span className="ml-1.5 text-amber-300">
+                (Model AI Upscale / phụ đề tự xếp hàng 1 luồng để chạy mượt; các bước khác vẫn chạy {configuredConcurrency} luồng)
+              </span>
+            )}
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={totalExpectedOutputs === 0 || startMutation.isPending}
-          onClick={() => startMutation.mutate()}
-          className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {startMutation.isPending ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <Wand2 className="h-4 w-4" />
-          )}
-          Bắt đầu Tự động hóa
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200">
+            <Settings className="h-3.5 w-3.5 text-amber-400" />
+            <span>
+              Theo Cài đặt:{" "}
+              <strong className="text-white">{configuredConcurrency} luồng song song</strong>
+            </span>
+            {onOpenSettingsTab && (
+              <button
+                type="button"
+                onClick={onOpenSettingsTab}
+                className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+              >
+                Đổi
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={totalExpectedOutputs === 0 || startMutation.isPending}
+            onClick={() => startMutation.mutate()}
+            className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {startMutation.isPending ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Wand2 className="h-4 w-4" />
+            )}
+            Bắt đầu Tự động hóa
+          </button>
+        </div>
       </div>
 
       {/* Live Progress & History */}
@@ -786,6 +875,7 @@ export function AutoPipelineRunner({
                   <div className="mt-1 text-[11px] text-zinc-400">
                     Xong: <strong className="text-emerald-300">{activeJob.completed_items}</strong> /{" "}
                     {activeJob.total_items}
+                    {" "}· {activeJob.max_concurrency ?? 2} luồng song song
                     {activeJob.waiting_items > 0 && (
                       <>
                         {" "}· Chờ nhập tay:{" "}
@@ -916,23 +1006,67 @@ export function AutoPipelineRunner({
                           />
                         </div>
                         <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
-                        {item.error_message && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
-                            <span>
-                              <strong>Lỗi:</strong> {item.error_message}
-                            </span>
-                            {needsChapterInput && onOpenSiteIssues && (
-                              <button
-                                type="button"
-                                onClick={onOpenSiteIssues}
-                                className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/25"
-                              >
-                                <Wrench className="h-2.5 w-2.5" />
-                                Đã lưu Site lỗi →
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        {item.error_message && (() => {
+                          const isCmsErr =
+                            (item.total_chapters !== null &&
+                              item.total_chapters > 0 &&
+                              !item.first_chapter_url) ||
+                            /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                              item.error_message,
+                            );
+                          const cmsTargetDomain =
+                            storyConfigQuery.data?.website_domain ||
+                            storyConfigQuery.data?.api_base_url
+                              ?.replace(/^https?:\/\//i, "")
+                              .split("/")[0] ||
+                            null;
+                          const reportTargetUrl = item.story_url || item.reels_url;
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                              <span>
+                                <strong>Lỗi:</strong> {item.error_message}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {reportTargetUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={quickReportMutation.isPending}
+                                    onClick={() =>
+                                      quickReportMutation.mutate({
+                                        url: reportTargetUrl,
+                                        issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                                        cms_target_domain: isCmsErr ? cmsTargetDomain : null,
+                                        source_mode: "auto",
+                                        auto_item_id: item.id,
+                                        story_id: item.scraped_story_id,
+                                        story_title: item.story_title || item.reels_title,
+                                        scraped_chapters: item.total_chapters,
+                                        error_message: item.error_message,
+                                      })
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                                  >
+                                    <Wrench className="h-2.5 w-2.5" />
+                                    {quickReportMutation.isPending
+                                      ? "Đang gửi..."
+                                      : isCmsErr
+                                        ? "Báo cáo lỗi CMS"
+                                        : "Báo cáo lỗi cào"}
+                                  </button>
+                                )}
+                                {onOpenSiteIssues && (
+                                  <button
+                                    type="button"
+                                    onClick={onOpenSiteIssues}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-800"
+                                  >
+                                    Tab Báo lỗi →
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* 3-Column Pipeline Stages */}
@@ -1111,6 +1245,8 @@ export function AutoPipelineRunner({
                                         setReportDefaults({
                                           url: item.story_url ?? "",
                                           issue_type: "missing_chapters",
+                                          cms_target_domain:
+                                            storyConfigQuery.data?.website_domain ?? null,
                                           source_mode: "auto",
                                           story_id: item.scraped_story_id,
                                           auto_item_id: item.id,
@@ -1269,7 +1405,7 @@ export function AutoPipelineRunner({
           onReported={(created) => {
             setBanner({
               tone: "ok",
-              text: `Đã lưu báo cáo cào thiếu chương cho site '${created.domain}' vào mục Site lỗi cần update code.`,
+              text: `Đã gửi báo cáo cho site '${created.domain}' lên Google Sheets (tab Báo lỗi).`,
             });
           }}
         />

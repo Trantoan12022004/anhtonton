@@ -1,4 +1,5 @@
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, Field
 
 
 class DatabaseStatus(BaseModel):
@@ -34,3 +35,47 @@ class HealthResponse(BaseModel):
     database: DatabaseStatus
     ffmpeg: FfmpegStatus
     modules: list[ModuleSummary]
+
+
+class HardwareProfileOut(BaseModel):
+    cpu_cores: int
+    ram_total_gb: float
+    gpu_name: str | None = None
+    gpu_vram_gb: float | None = None
+    nvenc_available: bool = False
+    recommended_concurrent_jobs: int
+    max_allowed_concurrent_jobs: int
+    recommendation_reason: str
+
+
+class StorageUsageOut(BaseModel):
+    media_dir: str
+    logs_dir: str
+    disk_total_gb: float
+    disk_free_gb: float
+    disk_used_percent: float
+    media_size_bytes: int
+    cache_size_bytes: int
+
+
+class SystemSettingsOut(BaseModel):
+    app_name: str
+    app_version: str
+    engine_ready: bool
+    max_concurrent_video_jobs: int
+    use_nvenc: bool
+    whisper_model_default: str
+    hardware: HardwareProfileOut
+    storage: StorageUsageOut
+
+
+class SystemSettingsUpdate(BaseModel):
+    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=4)
+    use_nvenc: bool | None = None
+    whisper_model_default: Literal["base.en", "small.en"] | None = None
+
+
+class ClearCacheResponse(BaseModel):
+    freed_bytes: int
+    removed_files: int
+    message: str

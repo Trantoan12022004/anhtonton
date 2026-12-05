@@ -1,4 +1,4 @@
-"""Standalone entrypoint for the PyInstaller-packaged Anhtonton Studio backend."""
+"""Standalone entrypoint for the PyInstaller-packaged AutoReel Studio backend."""
 
 import logging
 from logging.handlers import RotatingFileHandler
@@ -84,7 +84,7 @@ def _run_alembic_upgrade() -> None:
 def main() -> None:
     _patch_windows_no_window_subprocess()
     log_file = _configure_logging()
-    logging.info("Starting Anhtonton Studio Backend (log: %s)", log_file)
+    logging.info("Starting AutoReel Studio Backend (log: %s)", log_file)
 
     try:
         _run_alembic_upgrade()

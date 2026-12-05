@@ -45,6 +45,7 @@ export interface DesktopApi {
   openInAppBrowser: (url: string, options?: InAppBrowserOptions) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   revealInExplorer: (localPath: string) => Promise<boolean>;
+  openLocalFolder: (localPath: string) => Promise<boolean>;
   getUpdateStatus: () => Promise<UpdaterStatus>;
   checkForUpdates: () => Promise<UpdaterStatus>;
   downloadUpdate: (autoInstallAfterDownload?: boolean) => Promise<boolean>;

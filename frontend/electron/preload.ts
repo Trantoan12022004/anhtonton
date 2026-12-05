@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld("desktopApi", {
     ipcRenderer.invoke("browser:open-in-app", url),
   revealInExplorer: (localPath: string): Promise<boolean> =>
     ipcRenderer.invoke("fs:reveal-in-explorer", localPath),
+  openLocalFolder: (localPath: string): Promise<boolean> =>
+    ipcRenderer.invoke("fs:open-local-folder", localPath),
 
   // Auto-updater IPC
   getUpdateStatus: (): Promise<UpdaterStatus> => ipcRenderer.invoke("updater:get-status"),

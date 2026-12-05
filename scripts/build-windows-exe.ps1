@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
-Write-Host "=== Anhtonton Studio Windows .exe Build Pipeline ===" -ForegroundColor Cyan
+Write-Host "=== AutoReel Studio Windows .exe Build Pipeline ===" -ForegroundColor Cyan
 
 # 1. Verify bundled FFmpeg binaries
 $FfmpegExe = Join-Path $RepoRoot "build-assets\bin\ffmpeg.exe"
@@ -58,7 +58,7 @@ try {
     Pop-Location
 }
 
-$Installer = Get-ChildItem -Path (Join-Path $RepoRoot "release") -Filter "Anhtonton-Studio-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$Installer = Get-ChildItem -Path (Join-Path $RepoRoot "release") -Filter "AutoReel-Studio-Setup-*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($Installer) {
     $SizeMB = [math]::Round($Installer.Length / 1MB, 1)
     Write-Host "=== BUILD HOAN TAT ===" -ForegroundColor Green

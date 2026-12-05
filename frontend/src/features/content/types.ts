@@ -11,6 +11,7 @@ export interface ContentItem {
   owner_page_name: string | null;
   title: string;
   video_path: string;
+  original_video_path: string | null;
   caption: string;
   first_chapter_url: string;
   source_reels_url: string | null;
@@ -41,7 +42,32 @@ export interface ContentItem {
   video_modified_at: string | null;
   thumbnail_url: string | null;
   stream_url: string | null;
+
+  original_video_exists: boolean;
+  original_video_filename: string;
+  original_video_size_bytes: number;
+  original_video_duration_seconds: number | null;
+  original_video_width: number | null;
+  original_video_height: number | null;
+  original_thumbnail_url: string | null;
+  original_stream_url: string | null;
 }
+
+export type UnifiedContentStatusFilter = ContentStatus | "waiting_video" | "all";
+
+export type UnifiedContentEntry =
+  | {
+      kind: "item";
+      key: string;
+      createdAt: string;
+      item: ContentItem;
+    }
+  | {
+      kind: "waiting_source";
+      key: string;
+      createdAt: string;
+      source: ContentSource;
+    };
 
 export interface ContentListSummary {
   total: number;
@@ -80,6 +106,7 @@ export interface ContentCreatePayload {
   owner_page_id?: number | null;
   title?: string;
   video_path: string;
+  original_video_path?: string | null;
   caption?: string;
   first_chapter_url?: string;
   source_reels_url?: string | null;
@@ -96,6 +123,7 @@ export interface ContentCreatePayload {
 export interface ContentUpdatePayload {
   title?: string;
   video_path?: string;
+  original_video_path?: string | null;
   caption?: string;
   first_chapter_url?: string;
   source_reels_url?: string | null;
@@ -233,5 +261,30 @@ export function contentSourceSampleToVideoFile(source: ContentSource): VideoFile
     modified_at: source.updated_at,
     thumbnail_url: source.sample_thumbnail_url,
     stream_url: source.sample_stream_url,
+  };
+}
+
+export function contentItemOriginalToVideoFile(item: ContentItem): VideoFileItem | null {
+  if (!item.original_video_exists || !item.original_stream_url || !item.original_thumbnail_url) {
+    return null;
+  }
+  return {
+    name: `[Video gốc] ${item.original_video_filename || item.title}`,
+    stem: item.original_video_filename || item.title,
+    extension: "mp4",
+    path: item.original_video_path || "",
+    size_bytes: item.original_video_size_bytes,
+    duration_seconds: item.original_video_duration_seconds,
+    width: item.original_video_width,
+    height: item.original_video_height,
+    aspect_ratio:
+      item.original_video_width && item.original_video_height
+        ? `${item.original_video_width}x${item.original_video_height}`
+        : null,
+    fps: null,
+    codec: null,
+    modified_at: item.updated_at,
+    thumbnail_url: item.original_thumbnail_url,
+    stream_url: item.original_stream_url,
   };
 }

@@ -473,7 +473,7 @@ export function MediaApiDocsView() {
   const openSwaggerInApp = () => {
     if (window.desktopApi?.openInAppBrowser) {
       void window.desktopApi.openInAppBrowser(swaggerUrl, {
-        title: "Anhtonton Studio — OpenAPI Swagger Docs",
+        title: "AutoReel Studio — OpenAPI Swagger Docs",
         width: 1180,
         height: 820,
       });

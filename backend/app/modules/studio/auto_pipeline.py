@@ -19,12 +19,14 @@ from app.modules.media.downloader import (
     VideoDownloader,
     get_video_downloader,
 )
+from app.modules.media.video_utils import generate_dated_random_video_stem
 from app.modules.stories import service as stories_service
 from app.modules.stories.models import ScrapedStory
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.schemas import StoryScrapeAndPublishRequest, StoryScrapeRequest
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.studio import service as studio_service
+from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import slugify_filter
 from app.modules.studio.models import StudioAutoItem, StudioAutoJob, StudioPreset
 from app.modules.studio.render_engine import render_video_with_preset
@@ -295,6 +297,7 @@ def _serialize_auto_job(db: Session, job: StudioAutoJob) -> AutoPipelineJobOut:
         completed_items=job.completed_items,
         waiting_items=job.waiting_items,
         failed_items=job.failed_items,
+        max_concurrency=max(1, min(int(getattr(job, "max_concurrency", 2) or 2), 4)),
         overall_progress_percent=overall,
         output_dir=job.output_dir,
         started_at=job.started_at,
@@ -391,9 +394,14 @@ async def _run_item_from_stage(
     cms_client: CmsApiClient,
     session_factory: sessionmaker,
     translate_to_en_override: bool | None = None,
+    render_semaphore: asyncio.Semaphore | None = None,
+    reserved_paths: set[str] | None = None,
+    reserved_lock: asyncio.Lock | None = None,
 ) -> None:
     """Execute one Reels item through: download -> extract_link -> scrape -> render_presets -> save_content."""
     cfg = get_settings()
+    local_reserved = reserved_paths if reserved_paths is not None else set()
+    local_reserved_lock = reserved_lock if reserved_lock is not None else asyncio.Lock()
 
     try:
         # Load job & item snapshot
@@ -407,6 +415,7 @@ async def _run_item_from_stage(
             job_id = job.id
             batch_slug = job.batch_slug
             out_dir = Path(job.output_dir)
+            job_max_conc = max(1, min(int(getattr(job, "max_concurrency", 2) or 2), 4))
             pause_before_scrape = bool(job.pause_before_scrape)
             effective_translate_to_en = (
                 translate_to_en_override
@@ -416,6 +425,12 @@ async def _run_item_from_stage(
             preset_ids = [int(x) for x in json.loads(job.preset_ids_json or "[]") if str(x).isdigit()]
             reels_url = item.reels_url
             idx_num = item.index_number
+
+        effective_render_sem = (
+            render_semaphore
+            if render_semaphore is not None
+            else asyncio.Semaphore(job_max_conc)
+        )
 
         downloads_dir = (out_dir / "source_reels").resolve()
         downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -440,10 +455,14 @@ async def _run_item_from_stage(
                 _live_auto_progress[item_id] = (mapped, f"Đang tải video Reels ({int(pct)}%)...")
 
             try:
+                async with local_reserved_lock:
+                    dl_stem = generate_dated_random_video_stem(
+                        downloads_dir, ext=".mp4", reserved=local_reserved
+                    )
                 dl_res = await downloader.download_highest_quality(
                     url=reels_url,
                     output_dir=downloads_dir,
-                    stem_name=f"reel_{idx_num:02d}",
+                    stem_name=dl_stem,
                     on_progress=_on_dl_progress,
                 )
             except (VideoDownloadError, Exception) as exc:
@@ -521,6 +540,7 @@ async def _run_item_from_stage(
 
             _live_auto_progress[item_id] = (40.0, "Đang cào truyện & đăng lên CMS...")
 
+            story_id: int | None = None
             try:
                 with session_factory() as db_cms:
                     stories_service.require_cms_token_configured(db_cms)
@@ -569,16 +589,43 @@ async def _run_item_from_stage(
                     it.updated_at = _utcnow()
                     db.commit()
             except Exception as exc:
-                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                detail_str = str(exc.detail if isinstance(exc, HTTPException) else exc).strip()
                 with session_factory() as db:
                     it = db.get(StudioAutoItem, item_id)
+                    scraped_story = (
+                        db.get(ScrapedStory, story_id) if story_id is not None else None
+                    )
                     if it is not None:
                         it.status = "waiting_chapter_url"
                         it.progress_percent = 45.0
-                        it.progress_message = (
-                            "Cào truyện gặp lỗi — sửa link truyện để cào lại hoặc nhập tay Link Chương 1."
-                        )
-                        it.error_message = str(detail)
+                        if (
+                            scraped_story is not None
+                            and (scraped_story.total_chapters or 0) > 0
+                        ):
+                            it.scraped_story_id = scraped_story.id
+                            it.story_title = scraped_story.title
+                            it.total_chapters = scraped_story.total_chapters
+                            it.cover_image_url = scraped_story.cover_image_url
+                            it.progress_message = (
+                                f"Đã cào được {scraped_story.total_chapters} chương nhưng đăng lên CMS gặp lỗi"
+                                " — kiểm tra cấu hình CMS hoặc nhập tay Link Chương 1."
+                            )
+                            if "lỗi đăng cms" not in detail_str.lower():
+                                detail_str = f"[Lỗi đăng CMS] {detail_str}"
+                        elif story_id is None and any(
+                            kw in detail_str.lower()
+                            for kw in ("cms", "token", "ttc", "cài đặt cms")
+                        ):
+                            it.progress_message = (
+                                "Cấu hình CMS chưa sẵn sàng — kiểm tra Cài đặt CMS hoặc nhập tay Link Chương 1."
+                            )
+                            if "lỗi đăng cms" not in detail_str.lower():
+                                detail_str = f"[Lỗi đăng CMS] {detail_str}"
+                        else:
+                            it.progress_message = (
+                                "Cào truyện gặp lỗi — sửa link truyện để cào lại hoặc nhập tay Link Chương 1."
+                            )
+                        it.error_message = detail_str
                         it.updated_at = _utcnow()
                         db.commit()
                     _refresh_job_status(db, job_id)
@@ -648,100 +695,121 @@ async def _run_item_from_stage(
                 db.commit()
                 _refresh_job_status(db, job_id)
 
-            rendered_outputs: list[dict] = []
             subtitle_cache: dict[str, list[WordTiming]] = {}
+            subtitle_locks: dict[str, asyncio.Lock] = {}
             total_presets = max(1, len(preset_ids))
-            ok_count = 0
+            preset_progress: dict[int, float] = {idx: 0.0 for idx in range(len(preset_ids))}
 
-            for p_idx, pid in enumerate(preset_ids):
-                try:
-                    with session_factory() as db_p:
-                        preset = studio_service.get_preset_or_404(db_p, pid)
-                        preset_name = preset.name
-                        spec = studio_service.build_render_spec_from_preset(
-                            db_p,
-                            preset,
-                            story_cover_path=story_cover_local,
-                        )
+            def _update_item_render_progress(msg: str) -> None:
+                avg_sub_pct = sum(preset_progress.values()) / total_presets
+                overall_pct = 58.0 + (avg_sub_pct / 100.0) * 40.0
+                _live_auto_progress[item_id] = (overall_pct, msg)
 
-                    base_pct = 58.0 + (p_idx / total_presets) * 40.0
-                    span_pct = 40.0 / total_presets
-
-                    precomputed_words: list[WordTiming] | None = None
-                    if spec.subtitle_enabled:
-                        if spec.subtitle_model not in subtitle_cache:
-                            _live_auto_progress[item_id] = (
-                                base_pct + 2.0,
-                                f"Đang tạo phụ đề EN ({spec.subtitle_model})...",
+            async def _render_one_preset(p_idx: int, pid: int) -> dict:
+                async with effective_render_sem:
+                    preset_name = f"Preset #{pid}"
+                    try:
+                        with session_factory() as db_p:
+                            preset = studio_service.get_preset_or_404(db_p, pid)
+                            preset_name = preset.name
+                            spec = studio_service.build_render_spec_from_preset(
+                                db_p,
+                                preset,
+                                story_cover_path=story_cover_local,
                             )
-                            subtitle_cache[spec.subtitle_model] = await asyncio.to_thread(
-                                transcribe_video_to_words,
-                                src_video,
-                                model_size=spec.subtitle_model,
-                                speed=1.0,
+
+                        precomputed_words: list[WordTiming] | None = None
+                        if spec.subtitle_enabled:
+                            sub_lock = subtitle_locks.setdefault(spec.subtitle_model, asyncio.Lock())
+                            async with sub_lock:
+                                if spec.subtitle_model not in subtitle_cache:
+                                    def _run_whisper_queued(
+                                        vp=src_video,
+                                        msize=spec.subtitle_model,
+                                        pn=preset_name,
+                                    ) -> list[WordTiming]:
+                                        with acquire_heavy_ai_slot(
+                                            on_wait=lambda: _update_item_render_progress(
+                                                f"Preset '{pn}' ({p_idx + 1}/{total_presets}): Đang chờ lượt tạo phụ đề AI (Whisper)..."
+                                            )
+                                        ):
+                                            preset_progress[p_idx] = 5.0
+                                            _update_item_render_progress(
+                                                f"Preset '{pn}' ({p_idx + 1}/{total_presets}): Đang tạo phụ đề EN ({msize})..."
+                                            )
+                                            return transcribe_video_to_words(
+                                                vp,
+                                                model_size=msize,
+                                                speed=1.0,
+                                            )
+
+                                    subtitle_cache[spec.subtitle_model] = await asyncio.to_thread(
+                                        _run_whisper_queued
+                                    )
+                            spd = max(0.25, float(spec.speed or 1.0))
+                            precomputed_words = [
+                                WordTiming(word=w.word, start=w.start / spd, end=w.end / spd)
+                                for w in subtitle_cache[spec.subtitle_model]
+                            ]
+
+                        async with local_reserved_lock:
+                            out_stem = generate_dated_random_video_stem(
+                                out_dir, ext=".mp4", reserved=local_reserved
                             )
-                        spd = max(0.25, float(spec.speed or 1.0))
-                        precomputed_words = [
-                            WordTiming(word=w.word, start=w.start / spd, end=w.end / spd)
-                            for w in subtitle_cache[spec.subtitle_model]
-                        ]
+                            out_file = (out_dir / f"{out_stem}.mp4").resolve()
 
-                    preset_slug = slugify_filter(preset_name, 28) or f"preset-{pid}"
-                    out_file = (
-                        out_dir / f"reel_{idx_num:02d}__{preset_slug}.mp4"
-                    ).resolve()
-                    suffix = 2
-                    while out_file.exists():
-                        out_file = (
-                            out_dir / f"reel_{idx_num:02d}__{preset_slug}_{suffix}.mp4"
-                        ).resolve()
-                        suffix += 1
+                        def _on_render_progress(
+                            pct: float,
+                            msg: str,
+                            idx_key=p_idx,
+                            pn=preset_name,
+                        ) -> None:
+                            preset_progress[idx_key] = pct
+                            _update_item_render_progress(
+                                f"Preset '{pn}' ({idx_key + 1}/{total_presets}): {msg}"
+                            )
 
-                    def _on_render_progress(pct: float, msg: str, bp=base_pct, sp=span_pct, pn=preset_name) -> None:
-                        mapped = bp + (pct / 100.0) * sp
-                        _live_auto_progress[item_id] = (
-                            mapped,
-                            f"Preset '{pn}' ({p_idx + 1}/{total_presets}): {msg}",
+                        render_res = await asyncio.to_thread(
+                            render_video_with_preset,
+                            ffmpeg_path=cfg.ffmpeg_path,
+                            ffprobe_path=cfg.ffprobe_path,
+                            input_video=src_video,
+                            output_video=out_file,
+                            spec=spec,
+                            precomputed_words=precomputed_words,
+                            on_progress=_on_render_progress,
                         )
 
-                    render_res = await asyncio.to_thread(
-                        render_video_with_preset,
-                        ffmpeg_path=cfg.ffmpeg_path,
-                        ffprobe_path=cfg.ffprobe_path,
-                        input_video=src_video,
-                        output_video=out_file,
-                        spec=spec,
-                        precomputed_words=precomputed_words,
-                        on_progress=_on_render_progress,
-                    )
+                        # Save independent Content row linked to parent ContentSource in Tab Content
+                        with session_factory() as db_save:
+                            c_row = content_service.create_content_record(
+                                db_save,
+                                ContentItemCreate(
+                                    source_id=content_source_id,
+                                    title=out_stem,
+                                    video_path=str(render_res.output_path.resolve()),
+                                    original_video_path=str(src_video.resolve()),
+                                    caption=final_cap,
+                                    first_chapter_url=first_ch_url,
+                                    source_reels_url=reels_url,
+                                    source_story_url=source_story_url,
+                                    total_chapters=total_chapters,
+                                    cover_image_url=cover_image_url,
+                                    preset_id=pid,
+                                    preset_name=preset_name,
+                                    batch_id=batch_slug,
+                                    origin_mode="option2_auto",
+                                    status="ready",
+                                ),
+                                commit=True,
+                            )
+                            content_id = c_row.id
 
-                    # Save independent Content row linked to parent ContentSource in Tab Content
-                    with session_factory() as db_save:
-                        c_row = content_service.create_content_record(
-                            db_save,
-                            ContentItemCreate(
-                                source_id=content_source_id,
-                                title=f"{story_title} · {preset_name}"[:255],
-                                video_path=str(render_res.output_path.resolve()),
-                                caption=final_cap,
-                                first_chapter_url=first_ch_url,
-                                source_reels_url=reels_url,
-                                source_story_url=source_story_url,
-                                total_chapters=total_chapters,
-                                cover_image_url=cover_image_url,
-                                preset_id=pid,
-                                preset_name=preset_name,
-                                batch_id=batch_slug,
-                                origin_mode="option2_auto",
-                                status="ready",
-                            ),
-                            commit=True,
+                        preset_progress[p_idx] = 100.0
+                        _update_item_render_progress(
+                            f"Hoàn tất Preset '{preset_name}' ({p_idx + 1}/{total_presets})"
                         )
-                        content_id = c_row.id
-
-                    ok_count += 1
-                    rendered_outputs.append(
-                        {
+                        return {
                             "preset_id": pid,
                             "preset_name": preset_name,
                             "status": "completed",
@@ -750,20 +818,25 @@ async def _run_item_from_stage(
                             "encoder_used": render_res.encoder_used,
                             "error_message": None,
                         }
-                    )
-                except Exception as exc:
-                    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                    rendered_outputs.append(
-                        {
+                    except Exception as exc:
+                        preset_progress[p_idx] = 100.0
+                        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                        return {
                             "preset_id": pid,
-                            "preset_name": f"Preset #{pid}",
+                            "preset_name": preset_name,
                             "status": "failed",
                             "output_video_path": None,
                             "content_item_id": None,
                             "encoder_used": None,
                             "error_message": str(detail),
                         }
-                    )
+
+            rendered_outputs = list(
+                await asyncio.gather(
+                    *(_render_one_preset(p_idx, pid) for p_idx, pid in enumerate(preset_ids))
+                )
+            )
+            ok_count = sum(1 for o in rendered_outputs if o.get("status") == "completed")
 
             with session_factory() as db:
                 it = db.get(StudioAutoItem, item_id)
@@ -825,6 +898,7 @@ async def _run_auto_job(
         job.started_at = _utcnow()
         job.updated_at = _utcnow()
         db.commit()
+        max_conc = max(1, min(int(getattr(job, "max_concurrency", 2) or 2), 4))
         item_ids = (
             db.execute(
                 select(StudioAutoItem.id)
@@ -835,16 +909,28 @@ async def _run_auto_job(
             .all()
         )
 
-    # Process Reels items sequentially to avoid saturating GPU VRAM & CMS rate limits
-    for iid in item_ids:
-        await _run_item_from_stage(
-            iid,
-            start_stage="download",
-            downloader=downloader,
-            fetcher=fetcher,
-            cms_client=cms_client,
-            session_factory=session_factory,
-        )
+    # Run Reels items and preset renders concurrently using configured Settings concurrency;
+    # heavy AI models (Real-ESRGAN & Whisper) still serialize internally to 1 slot.
+    item_semaphore = asyncio.Semaphore(max_conc)
+    render_semaphore = asyncio.Semaphore(max_conc)
+    reserved_paths: set[str] = set()
+    reserved_lock = asyncio.Lock()
+
+    async def _run_bounded(iid: int) -> None:
+        async with item_semaphore:
+            await _run_item_from_stage(
+                iid,
+                start_stage="download",
+                downloader=downloader,
+                fetcher=fetcher,
+                cms_client=cms_client,
+                session_factory=session_factory,
+                render_semaphore=render_semaphore,
+                reserved_paths=reserved_paths,
+                reserved_lock=reserved_lock,
+            )
+
+    await asyncio.gather(*(_run_bounded(iid) for iid in item_ids))
 
     with session_factory() as db:
         _refresh_job_status(db, job_id)
@@ -892,6 +978,9 @@ async def start_auto_pipeline_job(
         for pid in unique_preset_ids:
             studio_service.get_preset_or_404(db, pid)
 
+    studio_cfg = studio_service.ensure_studio_settings(db)
+    effective_concurrency = max(1, min(int(studio_cfg.max_concurrent_video_jobs or 2), 4))
+
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_slug = f"auto-{stamp}-{uuid.uuid4().hex[:4]}"
     out_dir = (get_settings().resolved_studio_outputs_dir / batch_slug).resolve()
@@ -907,6 +996,7 @@ async def start_auto_pipeline_job(
         completed_items=0,
         waiting_items=0,
         failed_items=0,
+        max_concurrency=effective_concurrency,
         output_dir=str(out_dir),
     )
     db.add(job)

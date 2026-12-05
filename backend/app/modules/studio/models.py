@@ -17,6 +17,7 @@ class StudioSettings(Base):
     realesrgan_bin_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     whisper_model_default: Mapped[str] = mapped_column(String(32), default="small.en", nullable=False)
     use_nvenc: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    max_concurrent_video_jobs: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
@@ -172,6 +173,7 @@ class StudioAutoJob(Base):
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     waiting_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     output_dir: Mapped[str] = mapped_column(Text, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

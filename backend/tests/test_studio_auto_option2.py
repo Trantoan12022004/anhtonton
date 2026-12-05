@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import subprocess
 import sys
 from fastapi.testclient import TestClient
@@ -298,6 +299,10 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
         for ci in content_res["items"]:
             assert ci["origin_mode"] == "option2_auto"
             assert ci["video_exists"] is True
+            assert re.fullmatch(r"\d{8}_\d{6}\.mp4", ci["video_filename"])
+            assert re.fullmatch(r"\d{8}_\d{6}", ci["title"])
+            assert ci["original_video_exists"] is True
+            assert ci["original_stream_url"] is not None
             assert ci["first_chapter_url"] in {
                 "https://cms.example.com/the-hidden-heir-ch-1",
                 "https://manual.example.com/story-2/chapter-1",
@@ -336,6 +341,250 @@ def test_option2_auto_pipeline_full_flow_pause_resume_and_download_failure(
         assert t2_src["sample_video_exists"] is True
         assert t2_src["first_chapter_url"].startswith("https://cms.example.com/the-hidden-heir")
         assert t2_src["video_count"] == 0
+
+    engine.dispose()
+    get_settings.cache_clear()
+
+
+def test_option2_respects_settings_concurrency_and_serializes_heavy_ai(tmp_path, monkeypatch):
+    import threading
+    import time
+    from app.modules.studio import auto_pipeline
+    from app.modules.studio.ai_queue import acquire_heavy_ai_slot
+    from app.modules.studio.render_engine import RenderVideoResult
+    from app.modules.studio.subtitle_engine import WordTiming
+
+    db_file = tmp_path / "auto_opt2_conc.db"
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    r1 = "https://www.facebook.com/reel/800001"
+    r2 = "https://www.facebook.com/reel/800002"
+    r3 = "https://www.facebook.com/reel/800003"
+    s1 = "https://rawstory.example.com/parallel-1"
+    s2 = "https://rawstory.example.com/parallel-2"
+    s3 = "https://rawstory.example.com/parallel-3"
+    html_tpl = """
+    <html><head><title>Parallel Story</title></head><body>
+    <h1>Parallel Story</h1><p>Read chapter 1: Hello world!</p>
+    </body></html>
+    """
+
+    fake_dl = FakeDownloader(
+        {
+            r1: ("Reel 1", f"Story 1\n{s1}"),
+            r2: ("Reel 2", f"Story 2\n{s2}"),
+            r3: ("Reel 3", f"Story 3\n{s3}"),
+        }
+    )
+    fake_fetcher = FakeStoryFetcher({s1: html_tpl, s2: html_tpl, s3: html_tpl})
+    fake_cms = FakeCmsClient()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_video_downloader] = lambda: fake_dl
+    app.dependency_overrides[get_story_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_cms_client] = lambda: fake_cms
+
+    metrics_lock = threading.Lock()
+    active_render = 0
+    peak_render = 0
+    active_ai = 0
+    peak_ai = 0
+
+    def fake_transcribe(_video_path, model_size="small.en", speed=1.0):
+        nonlocal active_ai, peak_ai
+        with metrics_lock:
+            active_ai += 1
+            peak_ai = max(peak_ai, active_ai)
+        time.sleep(0.06)
+        with metrics_lock:
+            active_ai -= 1
+        return [WordTiming(word="story", start=0.0, end=0.5)]
+
+    def fake_render(*, input_video, output_video, spec, **kwargs):
+        nonlocal active_render, peak_render, active_ai, peak_ai
+        if spec.enhance_mode == "ai_realesrgan":
+            with acquire_heavy_ai_slot():
+                with metrics_lock:
+                    active_ai += 1
+                    peak_ai = max(peak_ai, active_ai)
+                time.sleep(0.06)
+                with metrics_lock:
+                    active_ai -= 1
+
+        with metrics_lock:
+            active_render += 1
+            peak_render = max(peak_render, active_render)
+        time.sleep(0.12)
+        with metrics_lock:
+            active_render -= 1
+
+        output_video.parent.mkdir(parents=True, exist_ok=True)
+        output_video.write_bytes(input_video.read_bytes())
+        return RenderVideoResult(
+            output_path=output_video,
+            subtitle_segments_count=1 if spec.subtitle_enabled else 0,
+            encoder_used="libx264",
+        )
+
+    monkeypatch.setattr(auto_pipeline, "transcribe_video_to_words", fake_transcribe)
+    monkeypatch.setattr(auto_pipeline, "render_video_with_preset", fake_render)
+
+    with TestClient(app) as client:
+        client.patch(
+            "/api/v1/stories/config",
+            json={
+                "api_base_url": "https://cms.example.com/api",
+                "api_token": "test-secret-token",
+                "auto_download_images": False,
+                "auto_translate_en": False,
+            },
+        )
+        upd = client.patch(
+            "/api/v1/studio/settings",
+            json={"use_nvenc": False, "max_concurrent_video_jobs": 3},
+        )
+        assert upd.status_code == 200
+        assert upd.json()["max_concurrent_video_jobs"] == 3
+
+        p1 = client.post(
+            "/api/v1/studio/presets",
+            json={"name": "AI + Sub Preset", "subtitle_enabled": True, "enhance_mode": "ai_realesrgan"},
+        )
+        p2 = client.post(
+            "/api/v1/studio/presets",
+            json={"name": "Color Only Preset", "zoom_percent": 110.0},
+        )
+        assert p1.status_code == 201 and p2.status_code == 201
+        pid1, pid2 = p1.json()["id"], p2.json()["id"]
+
+        resp = client.post(
+            "/api/v1/studio/jobs/auto-pipeline?inline=true",
+            json={
+                "reels_urls": [r1, r2, r3],
+                "preset_ids": [pid1, pid2],
+                "pause_before_scrape": False,
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        job = resp.json()
+        assert job["status"] == "completed"
+        assert job["max_concurrency"] == 3
+        assert job["completed_items"] == 3
+        assert peak_render >= 2
+        assert peak_ai == 1
+
+        content_res = client.get(f"/api/v1/content?batch_id={job['batch_slug']}").json()
+        assert len(content_res["items"]) == 6
+        filenames = [it["video_filename"] for it in content_res["items"]]
+        assert len(set(filenames)) == 6
+        assert all(re.fullmatch(r"\d{8}_\d{6}\.mp4", fn) for fn in filenames)
+
+    engine.dispose()
+    get_settings.cache_clear()
+
+
+def test_auto_pipeline_preserves_scraped_info_when_cms_publish_fails(tmp_path: Path, monkeypatch):
+    from app.modules.studio import auto_pipeline
+
+    db_file = tmp_path / "auto_opt2_cms_err.db"
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    reel_url = "https://www.facebook.com/reel/900001"
+    story_url = "https://fable-src.example.com/blog/the-cup"
+    html_2ch = """
+    <html><head><title>She Ripped the Coffee</title></head><body>
+    <article>
+      <h1>She Ripped the Coffee</h1>
+      <p>Chapter 1</p>
+      <p>On a rainy Tuesday morning she walked into the restaurant and took the cup away cleanly.</p>
+      <p>Chapter 2</p>
+      <p>Everyone stared in silence as the truth behind the betrayal came out into the open.</p>
+    </article>
+    </body></html>
+    """
+
+    class BrokenPublishCmsClient(FakeCmsClient):
+        async def create_series(self, api_base_url: str, api_token: str, payload: dict) -> dict:
+            raise RuntimeError("Attempted to send a sync request with an AsyncClient instance.")
+
+    fake_dl = FakeDownloader({reel_url: ("Coffee Reel", f"Read here\n{story_url}")})
+    fake_fetcher = FakeStoryFetcher({story_url: html_2ch})
+    fake_cms = BrokenPublishCmsClient()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_video_downloader] = lambda: fake_dl
+    app.dependency_overrides[get_story_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_cms_client] = lambda: fake_cms
+    monkeypatch.setattr(auto_pipeline, "transcribe_video_to_words", lambda *a, **kw: [])
+
+    with TestClient(app) as client:
+        client.patch(
+            "/api/v1/stories/config",
+            json={
+                "api_base_url": "https://cms.example.com/api",
+                "api_token": "test-secret-token",
+                "auto_download_images": False,
+                "auto_translate_en": False,
+            },
+        )
+        p_res = client.post("/api/v1/studio/presets", json={"name": "Simple Preset"})
+        assert p_res.status_code == 201
+        pid = p_res.json()["id"]
+
+        resp = client.post(
+            "/api/v1/studio/jobs/auto-pipeline?inline=true",
+            json={
+                "reels_urls": [reel_url],
+                "preset_ids": [pid],
+                "pause_before_scrape": False,
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        job = resp.json()
+        item = job["items"][0]
+        assert item["status"] == "waiting_chapter_url"
+        assert item["scraped_story_id"] is not None
+        assert item["total_chapters"] >= 1
+        assert item["story_title"] == "She Ripped the Coffee"
+        assert (item["error_message"] or "").startswith("[Lỗi đăng CMS]")
+        assert "nhưng đăng lên CMS gặp lỗi" in (item["progress_message"] or "")
+        assert "Cào truyện gặp lỗi" not in (item["progress_message"] or "")
 
     engine.dispose()
     get_settings.cache_clear()

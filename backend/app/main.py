@@ -16,7 +16,7 @@ from app.modules.content import models as _content_models  # noqa: F401
 from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
-from app.modules.health.router import router as health_router
+from app.modules.health.router import router as health_router, system_router
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
 from app.modules.stories import models as _stories_models  # noqa: F401
@@ -24,8 +24,6 @@ from app.modules.stories.router import router as stories_router
 from app.modules.studio import models as _studio_models  # noqa: F401
 from app.modules.studio.router import router as studio_router
 from app.modules.sync import models as _sync_models  # noqa: F401
-from app.modules.sync import service as sync_service
-from app.modules.sync.router import router as sync_router
 
 
 @asynccontextmanager
@@ -34,7 +32,6 @@ async def lifespan(_app: FastAPI):
     _ = settings.resolved_media_dir
     init_db()
     with SessionLocal() as db:
-        sync_service.bootstrap_sync_on_startup(db)
         analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
         autopost_service.recover_orphaned_campaigns(db)
     analytics_scheduler.start()
@@ -44,13 +41,6 @@ async def lifespan(_app: FastAPI):
     finally:
         autopost_scheduler.shutdown()
         analytics_scheduler.shutdown()
-        try:
-            with SessionLocal() as db:
-                row = sync_service.ensure_sync_state(db)
-                if row.sync_dir and row.auto_sync_enabled:
-                    sync_service.save_workspace_to_drive(db)
-        except Exception:
-            pass
 
 
 def create_app() -> FastAPI:
@@ -75,6 +65,7 @@ def create_app() -> FastAPI:
     )
 
     application.include_router(health_router, prefix="/api/v1")
+    application.include_router(system_router, prefix="/api/v1")
     application.include_router(facebook_router, prefix="/api/v1")
     application.include_router(analytics_router, prefix="/api/v1")
     application.include_router(autopost_router, prefix="/api/v1")
@@ -82,7 +73,6 @@ def create_app() -> FastAPI:
     application.include_router(media_router, prefix="/api/v1")
     application.include_router(stories_router, prefix="/api/v1")
     application.include_router(studio_router, prefix="/api/v1")
-    application.include_router(sync_router, prefix="/api/v1")
     return application
 
 

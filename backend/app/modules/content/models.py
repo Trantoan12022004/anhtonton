@@ -61,6 +61,7 @@ class ContentItem(Base):
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     video_path: Mapped[str] = mapped_column(Text, nullable=False)
+    original_video_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     caption: Mapped[str] = mapped_column(Text, nullable=False, default="")
     first_chapter_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
 

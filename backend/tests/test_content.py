@@ -258,10 +258,34 @@ def test_content_source_with_sample_video_and_multi_video_attach(tmp_path, monke
         assert att_data["source"]["video_count"] == 2
         assert all(i["source_id"] == src["id"] for i in att_data["created_items"])
         assert all(i["owner_page_id"] is None for i in att_data["created_items"])
+        assert all(i["original_video_exists"] is True for i in att_data["created_items"])
+        assert all(i["original_stream_url"] is not None for i in att_data["created_items"])
+        orig_range = client.get(
+            att_data["created_items"][0]["original_stream_url"],
+            headers={"Range": "bytes=0-255"},
+        )
+        assert orig_range.status_code == 206
         assert all(
             i["first_chapter_url"] == "https://story.example.com/billionaire/ch-1"
             for i in att_data["created_items"]
         )
+
+        # Manual "used" mode on a 0-video ContentSource persists
+        src2_resp = client.post(
+            "/api/v1/content/sources",
+            json={
+                "title": "Zero Video Used Test",
+                "caption": "Caption only",
+                "first_chapter_url": "https://story.example.com/used/ch-1",
+                "origin_mode": "type2_caption_only",
+                "status": "waiting_video",
+            },
+        )
+        assert src2_resp.status_code == 201
+        src2_id = src2_resp.json()["id"]
+        mark_used = client.patch(f"/api/v1/content/sources/{src2_id}", json={"status": "used"})
+        assert mark_used.status_code == 200
+        assert mark_used.json()["status"] == "used"
 
         # 3. Updating source caption syncs to attached children
         upd = client.patch(

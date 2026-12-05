@@ -3,13 +3,31 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+CmsProviderType = Literal["feji", "ttc_cms", "ttc_studio"]
+CmsPublishStatusType = Literal["published", "draft"]
+CmsStudioChapterMode = Literal["per_chapter_linked", "single_post"]
+
+
+class CmsTargetSiteOut(BaseModel):
+    id: str
+    name: str
+    domain: str | None = None
+
+
 class StoryConfigOut(BaseModel):
+    cms_provider: CmsProviderType = "feji"
     api_base_url: str
     website_domain: str | None = None
     has_api_token: bool
     masked_api_token: str | None = None
     has_upload_token: bool
     masked_upload_token: str | None = None
+    cms_login_email: str | None = None
+    has_cms_password: bool = False
+    masked_cms_password: str | None = None
+    cms_target_site_id: str | None = None
+    cms_publish_status: CmsPublishStatusType = "published"
+    cms_studio_chapter_mode: CmsStudioChapterMode = "per_chapter_linked"
     default_author: str | None = None
     default_category_id: int | None = None
     default_tag_ids: list[int] = Field(default_factory=list)
@@ -20,12 +38,19 @@ class StoryConfigOut(BaseModel):
 
 
 class StoryConfigUpdate(BaseModel):
+    cms_provider: CmsProviderType | None = None
     api_base_url: str | None = None
     website_domain: str | None = None
     api_token: str | None = None
     clear_api_token: bool = False
     upload_token: str | None = None
     clear_upload_token: bool = False
+    cms_login_email: str | None = None
+    cms_password: str | None = None
+    clear_cms_password: bool = False
+    cms_target_site_id: str | None = None
+    cms_publish_status: CmsPublishStatusType | None = None
+    cms_studio_chapter_mode: CmsStudioChapterMode | None = None
     default_author: str | None = None
     default_category_id: int | None = None
     clear_default_category: bool = False
@@ -54,10 +79,13 @@ class CmsSeriesOut(BaseModel):
 
 
 class CmsMetadataOut(BaseModel):
+    cms_provider: CmsProviderType = "feji"
     api_base_url: str
     categories: list[CmsCategoryOut] = Field(default_factory=list)
     tags: list[CmsTagOut] = Field(default_factory=list)
     series: list[CmsSeriesOut] = Field(default_factory=list)
+    sites: list[CmsTargetSiteOut] = Field(default_factory=list)
+    selected_site_id: str | None = None
 
 
 class SiteProfileOut(BaseModel):
@@ -135,6 +163,9 @@ class StoryPublishRequest(BaseModel):
     author: str | None = None
     apply_image_to_all: bool = True
     upload_images_to_cdn: bool = True
+    target_site_id: str | None = None
+    publish_status: CmsPublishStatusType | None = None
+    studio_chapter_mode: CmsStudioChapterMode | None = None
 
 
 class StoryPublishResultOut(BaseModel):
@@ -190,9 +221,14 @@ class StoryScrapeAndPublishOut(BaseModel):
     error_message: str | None = None
 
 
+StorySiteIssueType = Literal["scrape_error", "cms_publish_error", "missing_chapters"]
+StorySiteIssueStatus = Literal["unfixed", "in_progress", "fixed"]
+
+
 class StorySiteIssueCreate(BaseModel):
     url: str | None = Field(default=None, min_length=8)
-    issue_type: Literal["scrape_error", "missing_chapters"] = "missing_chapters"
+    issue_type: StorySiteIssueType = "missing_chapters"
+    cms_target_domain: str | None = None
     source_mode: Literal["manual", "auto"] = "manual"
     story_id: int | None = None
     auto_item_id: int | None = None
@@ -213,8 +249,9 @@ class StorySiteIssueUpdate(BaseModel):
 
 
 class StorySiteIssueOut(BaseModel):
-    id: int
+    id: str | int
     domain: str
+    cms_target_domain: str | None = None
     sample_url: str
     issue_type: str
     source_mode: str
@@ -226,24 +263,45 @@ class StorySiteIssueOut(BaseModel):
     expected_chapters: int | None = None
     error_message: str | None = None
     user_note: str | None = None
-    occurrence_count: int
-    is_fixed: bool
-    fixed_at: datetime | None = None
+    occurrence_count: int = 1
+    status: StorySiteIssueStatus = "unfixed"
+    status_label: str = "Chưa cập nhật"
+    is_fixed: bool = False
+    fixed_at: datetime | str | None = None
     fix_note: str | None = None
-    first_seen_at: datetime
-    last_seen_at: datetime
-    created_at: datetime
-    updated_at: datetime
+    first_seen_at: datetime | str | None = None
+    last_seen_at: datetime | str | None = None
+    created_at: datetime | str | None = None
+    updated_at: datetime | str | None = None
 
 
 class StorySiteIssueStatsOut(BaseModel):
     total: int = 0
     unfixed: int = 0
+    in_progress: int = 0
     fixed: int = 0
     scrape_error_unfixed: int = 0
+    cms_publish_error_unfixed: int = 0
     missing_chapters_unfixed: int = 0
 
 
 class StorySiteIssueListOut(BaseModel):
+    configured: bool = False
+    sheet_url: str | None = None
+    sync_error: str | None = None
     items: list[StorySiteIssueOut] = Field(default_factory=list)
     stats: StorySiteIssueStatsOut = Field(default_factory=StorySiteIssueStatsOut)
+
+
+class IssueSheetConfigOut(BaseModel):
+    sheet_url: str | None = None
+    has_secret: bool = False
+    masked_secret: str | None = None
+    configured: bool = False
+    using_env_default: bool = False
+
+
+class IssueSheetConfigUpdate(BaseModel):
+    sheet_url: str | None = None
+    secret: str | None = None
+    clear_secret: bool = False

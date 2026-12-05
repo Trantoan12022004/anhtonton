@@ -23,11 +23,11 @@ import {
 import {
   cancelStoryScrape,
   connectCmsMetadata,
+  createStorySiteIssue,
   deleteStory,
   fetchStories,
   fetchStoryConfig,
   fetchStoryDetail,
-  fetchStorySiteIssues,
   publishStory,
   startStoryScrape,
   unpublishStory,
@@ -39,16 +39,18 @@ import {
   ReportSiteIssueModal,
   type ReportSiteIssueDefaults,
 } from "./ReportSiteIssueModal";
-import { SiteIssuesPanel } from "./SiteIssuesPanel";
-import type { CmsMetadata } from "./types";
+import {
+  formatCmsTargetBadge,
+  isStoryCmsConfigured,
+  type CmsMetadata,
+} from "./types";
 
 interface StoryScraperViewProps {
-  initialTab?: "scraper" | "site_issues";
+  onOpenIssuesTab?: () => void;
 }
 
-export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewProps = {}) {
+export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}) {
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<"scraper" | "site_issues">(initialTab);
   const [reportDefaults, setReportDefaults] = useState<ReportSiteIssueDefaults | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [translateToEn, setTranslateToEn] = useState<boolean>(true);
@@ -75,15 +77,22 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
     queryFn: fetchStoryConfig,
   });
 
-  const siteIssuesSummaryQuery = useQuery({
-    queryKey: ["story-site-issues", "summary"],
-    queryFn: () => fetchStorySiteIssues({ status: "unfixed" }),
-    refetchInterval: 15000,
+  const quickReportMutation = useMutation({
+    mutationFn: createStorySiteIssue,
+    onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã gửi báo cáo lỗi lên Google Sheets cho site '${created.domain}'.`,
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({
+        tone: "error",
+        text: err.message || "Không gửi được báo cáo lỗi lên Google Sheets.",
+      });
+    },
   });
-
-  useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
 
   const storiesQuery = useQuery({
     queryKey: ["stories-list"],
@@ -152,9 +161,13 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
     mutationFn: connectCmsMetadata,
     onSuccess: (meta) => {
       setCmsMeta(meta);
+      void queryClient.invalidateQueries({ queryKey: ["story-config"] });
       setBanner({
         tone: "ok",
-        text: `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
+        text:
+          meta.cms_provider === "ttc_studio"
+            ? `Kết nối TTC Studio thành công: ${meta.sites.length} website con, ${meta.categories.length} danh mục.`
+            : `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
       });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
@@ -263,7 +276,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
 
   const cfg = configQuery.data;
   const activeChapter = detail?.chapters[activeChapterIdx] ?? detail?.chapters[0] ?? null;
-  const unfixedIssuesCount = siteIssuesSummaryQuery.data?.stats.unfixed ?? 0;
 
   return (
     <div className="space-y-5">
@@ -280,6 +292,25 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+              isStoryCmsConfigured(cfg)
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            {formatCmsTargetBadge(cfg)}
+          </span>
+          {onOpenIssuesTab && (
+            <button
+              type="button"
+              onClick={onOpenIssuesTab}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+            >
+              <Flag className="h-3.5 w-3.5 text-rose-400" />
+              Mở tab Báo lỗi
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -292,46 +323,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
             Cài đặt CMS
           </button>
         </div>
-      </div>
-
-      {/* Sub-tabs: Cào Truyện vs Site lỗi cần update code */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800 pb-3">
-        <button
-          type="button"
-          onClick={() => setActiveTab("scraper")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
-            activeTab === "scraper"
-              ? "bg-violet-600 text-white"
-              : "border border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:bg-zinc-800"
-          }`}
-        >
-          <BookOpen className="h-3.5 w-3.5" />
-          Cào &amp; Đăng Truyện
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab("site_issues")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
-            activeTab === "site_issues"
-              ? "bg-rose-600 text-white"
-              : "border border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:bg-zinc-800"
-          }`}
-        >
-          <Wrench className="h-3.5 w-3.5" />
-          Site lỗi cần update code
-          <span
-            className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-              activeTab === "site_issues"
-                ? "bg-white/20 text-white"
-                : unfixedIssuesCount > 0
-                  ? "bg-rose-500 text-white"
-                  : "bg-zinc-800 text-zinc-400"
-            }`}
-          >
-            {unfixedIssuesCount}
-          </span>
-        </button>
       </div>
 
       {banner && (
@@ -350,21 +341,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
           </button>
         </div>
       )}
-
-      {activeTab === "site_issues" ? (
-        <SiteIssuesPanel
-          onRetryUrl={(url) => {
-            setUrlInput(url);
-            setActiveTab("scraper");
-            setBanner({
-              tone: "ok",
-              text: "Đã điền link mẫu vào ô Cào Truyện — bấm 'Cào toàn bộ truyện' để test lại sau khi update code.",
-            });
-          }}
-          onNotice={(tone, text) => setBanner({ tone, text })}
-        />
-      ) : (
-        <>
 
       {/* Single-input Scrape Form */}
       <form
@@ -569,29 +545,90 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
               )}
 
               {/* Error / Uncertain Alert */}
-              {detail.error_message && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-medium text-rose-300">
-                      <AlertTriangle className="h-4 w-4" />
-                      {detail.status === "uncertain"
-                        ? "Trạng thái ghi CMS chưa xác định (đã khóa chống đăng trùng)"
-                        : "Chi tiết lỗi"}
+              {detail.error_message && (() => {
+                const isCmsErr =
+                  detail.status === "uncertain" ||
+                  detail.status === "verifying" ||
+                  (detail.status === "ready" && detail.total_chapters > 0) ||
+                  /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                    detail.error_message,
+                  );
+                const cmsTargetDomain =
+                  cfg?.website_domain ||
+                  cfg?.api_base_url?.replace(/^https?:\/\//i, "").split("/")[0] ||
+                  null;
+                return (
+                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-medium text-rose-300">
+                        <AlertTriangle className="h-4 w-4" />
+                        {detail.status === "uncertain"
+                          ? "Trạng thái ghi CMS chưa xác định (đã khóa chống đăng trùng)"
+                          : isCmsErr
+                            ? "Lỗi đăng lên CMS"
+                            : "Lỗi không cào được từ link truyện gốc"}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={quickReportMutation.isPending}
+                          onClick={() =>
+                            quickReportMutation.mutate({
+                              url: detail.source_url,
+                              issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                              cms_target_domain: isCmsErr ? cmsTargetDomain : null,
+                              source_mode: "manual",
+                              story_id: detail.id,
+                              story_title: detail.title,
+                              parser_used: detail.parser_used,
+                              scraped_chapters: detail.total_chapters,
+                              error_message: detail.error_message,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                        >
+                          <Wrench className="h-3 w-3" />
+                          {quickReportMutation.isPending
+                            ? "Đang gửi..."
+                            : isCmsErr
+                              ? "Báo cáo lỗi CMS"
+                              : "Báo cáo lỗi cào"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReportDefaults({
+                              url: detail.source_url,
+                              issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                              cms_target_domain: cmsTargetDomain,
+                              source_mode: "manual",
+                              story_id: detail.id,
+                              story_title: detail.title,
+                              parser_used: detail.parser_used,
+                              scraped_chapters: detail.total_chapters,
+                              error_message: detail.error_message,
+                              lockUrl: true,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Tùy chọn khác
+                        </button>
+                        {onOpenIssuesTab && (
+                          <button
+                            type="button"
+                            onClick={onOpenIssuesTab}
+                            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800"
+                          >
+                            Tab Báo lỗi →
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    {detail.status === "failed" && (
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab("site_issues")}
-                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-                      >
-                        <Wrench className="h-3 w-3" />
-                        Đã lưu vào Site lỗi cần update →
-                      </button>
-                    )}
+                    <p className="mt-1">{detail.error_message}</p>
                   </div>
-                  <p className="mt-1">{detail.error_message}</p>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Story Metadata Header */}
               <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
@@ -635,6 +672,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                         setReportDefaults({
                           url: detail.source_url,
                           issue_type: "missing_chapters",
+                          cms_target_domain: cfg?.website_domain ?? null,
                           source_mode: "manual",
                           story_id: detail.id,
                           story_title: detail.title,
@@ -680,10 +718,16 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h4 className="text-sm font-semibold text-white">
-                          Đăng truyện lên Blog CMS (Tự tạo Series mới)
+                          Đăng truyện lên CMS ({formatCmsTargetBadge(cfg)})
                         </h4>
                         <p className="text-[11px] text-zinc-400">
-                          Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố <code>(2)</code>, <code>-2</code>...
+                          {cfg?.cms_provider === "ttc_cms"
+                            ? "Gộp toàn bộ chương vào 1 bài viết chuẩn TTC CMS (tự chia trang khi đọc); hỗ trợ hậu tố chống trùng slug."
+                            : cfg?.cms_provider === "ttc_studio"
+                              ? cfg.cms_studio_chapter_mode === "single_post"
+                                ? "Đăng gộp 1 bài viết lên Website con TTC Studio."
+                                : "Mặc định đăng 1 bài / 1 chương lên Website con TTC Studio và tự nối Chapter Links."
+                              : "Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố (2), -2..."}
                         </p>
                       </div>
 
@@ -747,56 +791,62 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                           </select>
                         </div>
 
-                        <div>
-                          <label className="block text-[11px] font-medium text-zinc-300">
-                            Tags ({selectedTagIds.length} đã chọn)
-                          </label>
-                          <div className="mt-1 flex max-h-20 flex-wrap gap-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1.5">
-                            {cmsMeta.tags.map((t) => {
-                              const picked = selectedTagIds.includes(t.id);
-                              return (
-                                <button
-                                  key={t.id}
-                                  type="button"
-                                  onClick={() => toggleTag(t.id)}
-                                  className={`rounded px-2 py-0.5 text-[10px] transition ${
-                                    picked
-                                      ? "bg-indigo-600 text-white"
-                                      : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
-                                  }`}
-                                >
-                                  {t.name}
-                                </button>
-                              );
-                            })}
+                        {cfg?.cms_provider === "feji" && (
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-300">
+                              Tags ({selectedTagIds.length} đã chọn)
+                            </label>
+                            <div className="mt-1 flex max-h-20 flex-wrap gap-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1.5">
+                              {cmsMeta.tags.map((t) => {
+                                const picked = selectedTagIds.includes(t.id);
+                                return (
+                                  <button
+                                    key={t.id}
+                                    type="button"
+                                    onClick={() => toggleTag(t.id)}
+                                    className={`rounded px-2 py-0.5 text-[10px] transition ${
+                                      picked
+                                        ? "bg-indigo-600 text-white"
+                                        : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                                    }`}
+                                  >
+                                    {t.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     )}
 
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={applyImageToAll}
-                            onChange={(e) => setApplyImageToAll(e.target.checked)}
-                          />
-                          <span>Gắn ảnh bìa cho mọi chương</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={uploadImagesToCdn}
-                            disabled={!cfg?.has_upload_token}
-                            onChange={(e) => setUploadImagesToCdn(e.target.checked)}
-                          />
-                          <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
-                          <span className={!cfg?.has_upload_token ? "text-zinc-500" : ""}>
-                            Upload ảnh lên CDN blog{" "}
-                            {!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}
-                          </span>
-                        </label>
+                        {cfg?.cms_provider === "feji" && (
+                          <>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={applyImageToAll}
+                                onChange={(e) => setApplyImageToAll(e.target.checked)}
+                              />
+                              <span>Gắn ảnh bìa cho mọi chương</span>
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={uploadImagesToCdn}
+                                disabled={!cfg?.has_upload_token}
+                                onChange={(e) => setUploadImagesToCdn(e.target.checked)}
+                              />
+                              <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
+                              <span className={!cfg?.has_upload_token ? "text-zinc-500" : ""}>
+                                Upload ảnh lên CDN blog{" "}
+                                {!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}
+                              </span>
+                            </label>
+                          </>
+                        )}
                       </div>
 
                       <button
@@ -804,7 +854,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
                         disabled={
                           publishMutation.isPending ||
                           detail.status === "uncertain" ||
-                          !cfg?.has_api_token
+                          !isStoryCmsConfigured(cfg)
                         }
                         onClick={() => publishMutation.mutate({ storyId: detail.id })}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
@@ -890,8 +940,6 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
           )}
         </div>
       </div>
-        </>
-      )}
 
       {/* Report Missing Chapters / Site Issue Modal */}
       {reportDefaults && (
@@ -901,7 +949,7 @@ export function StoryScraperView({ initialTab = "scraper" }: StoryScraperViewPro
           onReported={(created) => {
             setBanner({
               tone: "ok",
-              text: `Đã lưu báo cáo cho site '${created.domain}' vào mục Site lỗi cần update code.`,
+              text: `Đã gửi báo cáo cho site '${created.domain}' lên Google Sheets (tab Báo lỗi).`,
             });
           }}
         />

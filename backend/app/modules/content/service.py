@@ -81,10 +81,43 @@ def _load_page_name_map(db: Session, page_ids: set[int]) -> dict[int, str]:
     return {int(r.id): str(r.name) for r in rows}
 
 
+def _load_source_sample_map(db: Session, source_ids: set[int]) -> dict[int, str | None]:
+    if not source_ids:
+        return {}
+    rows = db.execute(
+        select(ContentSource.id, ContentSource.sample_video_path).where(
+            ContentSource.id.in_(source_ids)
+        )
+    ).all()
+    return {int(r.id): r.sample_video_path for r in rows}
+
+
 def _serialize_item(
-    row: ContentItem, *, page_name_map: dict[int, str] | None = None
+    row: ContentItem,
+    *,
+    page_name_map: dict[int, str] | None = None,
+    source_sample_map: dict[int, str | None] | None = None,
 ) -> ContentItemOut:
     info = _probe_video_file(row.video_path)
+    resolved_original_path = row.original_video_path or (
+        source_sample_map.get(row.source_id)
+        if (source_sample_map is not None and row.source_id is not None)
+        else None
+    )
+    orig_info = (
+        _probe_video_file(resolved_original_path)
+        if resolved_original_path
+        else {
+            "exists": False,
+            "filename": "",
+            "size_bytes": 0,
+            "duration_seconds": None,
+            "width": None,
+            "height": None,
+            "thumbnail_url": None,
+            "stream_url": None,
+        }
+    )
     owner_name = (
         page_name_map.get(row.owner_page_id)
         if (page_name_map is not None and row.owner_page_id is not None)
@@ -97,6 +130,7 @@ def _serialize_item(
         owner_page_name=owner_name,
         title=row.title or info["stem"] or info["filename"],
         video_path=row.video_path,
+        original_video_path=resolved_original_path,
         caption=row.caption or "",
         first_chapter_url=row.first_chapter_url or "",
         source_reels_url=row.source_reels_url,
@@ -126,6 +160,14 @@ def _serialize_item(
         video_modified_at=info["modified_at"],
         thumbnail_url=info["thumbnail_url"],
         stream_url=info["stream_url"],
+        original_video_exists=orig_info["exists"],
+        original_video_filename=orig_info["filename"],
+        original_video_size_bytes=orig_info["size_bytes"],
+        original_video_duration_seconds=orig_info["duration_seconds"],
+        original_video_width=orig_info["width"],
+        original_video_height=orig_info["height"],
+        original_thumbnail_url=orig_info["thumbnail_url"],
+        original_stream_url=orig_info["stream_url"],
     )
 
 
@@ -163,7 +205,8 @@ def sync_source_status(db: Session, source_id: int | None) -> None:
         .all()
     )
     if not child_statuses:
-        src.status = "waiting_video"
+        if src.status != "used":
+            src.status = "waiting_video"
     elif any(st == "ready" for st in child_statuses):
         src.status = "ready"
     elif all(st == "used" for st in child_statuses):
@@ -199,7 +242,11 @@ def _serialize_source(
         page_name_map = _load_page_name_map(db, pids)
 
     sample = _probe_video_file(src.sample_video_path)
-    serialized_items = [_serialize_item(r, page_name_map=page_name_map) for r in items_rows]
+    source_sample_map = {src.id: src.sample_video_path}
+    serialized_items = [
+        _serialize_item(r, page_name_map=page_name_map, source_sample_map=source_sample_map)
+        for r in items_rows
+    ]
     ready_v = sum(1 for r in items_rows if r.status == "ready")
     used_v = sum(1 for r in items_rows if r.status == "used")
 
@@ -431,6 +478,7 @@ def attach_videos_to_source(
             source_id=src.id,
             title=item_title[:255],
             video_path=vp,
+            original_video_path=src.sample_video_path,
             caption=src.caption or "",
             first_chapter_url=src.first_chapter_url or "",
             source_reels_url=src.source_reels_url,
@@ -452,7 +500,8 @@ def attach_videos_to_source(
     db.refresh(src)
 
     serialized_source = _serialize_source(db, src)
-    created_out = [_serialize_item(r) for r in created_rows]
+    source_sample_map = {src.id: src.sample_video_path}
+    created_out = [_serialize_item(r, source_sample_map=source_sample_map) for r in created_rows]
     msg = (
         f"Đã gắn {len(created_out)} video vào nguồn '{src.title}'."
         if created_out
@@ -514,6 +563,7 @@ def create_content_record(
 ) -> ContentItem:
     """Reusable helper for Option 1 Batch, Option 2 Auto Pipeline, Source attach, and Manual creation."""
     normalized_video_path = _normalize_video_path(payload.video_path)
+    normalized_original_path = _normalize_optional_video_path(payload.original_video_path)
     title = payload.title.strip() or Path(normalized_video_path).stem
 
     row = ContentItem(
@@ -521,6 +571,7 @@ def create_content_record(
         owner_page_id=payload.owner_page_id,
         title=title[:255],
         video_path=normalized_video_path,
+        original_video_path=normalized_original_path,
         caption=payload.caption.strip() if payload.caption else "",
         first_chapter_url=payload.first_chapter_url.strip() if payload.first_chapter_url else "",
         source_reels_url=payload.source_reels_url.strip() if payload.source_reels_url else None,
@@ -546,7 +597,8 @@ def create_content_record(
 def create_content_item(db: Session, payload: ContentItemCreate) -> ContentItemOut:
     row = create_content_record(db, payload, commit=True)
     page_name_map = _load_page_name_map(db, {row.owner_page_id} if row.owner_page_id else set())
-    return _serialize_item(row, page_name_map=page_name_map)
+    source_sample_map = _load_source_sample_map(db, {row.source_id} if row.source_id else set())
+    return _serialize_item(row, page_name_map=page_name_map, source_sample_map=source_sample_map)
 
 
 def list_content_items(
@@ -628,6 +680,8 @@ def list_content_items(
     rows = db.execute(stmt).scalars().all()
     page_ids = {r.owner_page_id for r in rows if r.owner_page_id is not None}
     page_name_map = _load_page_name_map(db, page_ids)
+    source_ids = {r.source_id for r in rows if r.source_id is not None}
+    source_sample_map = _load_source_sample_map(db, source_ids)
 
     return ContentListResponse(
         summary=ContentListSummary(
@@ -643,7 +697,10 @@ def list_content_items(
         ),
         presets=presets,
         batches=batches,
-        items=[_serialize_item(r, page_name_map=page_name_map) for r in rows],
+        items=[
+            _serialize_item(r, page_name_map=page_name_map, source_sample_map=source_sample_map)
+            for r in rows
+        ],
     )
 
 
@@ -655,7 +712,8 @@ def get_content_item(db: Session, item_id: int) -> ContentItemOut:
             detail="Không tìm thấy mục Content.",
         )
     page_name_map = _load_page_name_map(db, {row.owner_page_id} if row.owner_page_id else set())
-    return _serialize_item(row, page_name_map=page_name_map)
+    source_sample_map = _load_source_sample_map(db, {row.source_id} if row.source_id else set())
+    return _serialize_item(row, page_name_map=page_name_map, source_sample_map=source_sample_map)
 
 
 def update_content_item(
@@ -672,6 +730,8 @@ def update_content_item(
         row.title = payload.title.strip()[:255]
     if payload.video_path is not None:
         row.video_path = _normalize_video_path(payload.video_path)
+    if payload.original_video_path is not None:
+        row.original_video_path = _normalize_optional_video_path(payload.original_video_path)
     if payload.caption is not None:
         row.caption = payload.caption
     if payload.first_chapter_url is not None:
@@ -695,14 +755,22 @@ def update_content_item(
     db.commit()
     db.refresh(row)
     page_name_map = _load_page_name_map(db, {row.owner_page_id} if row.owner_page_id else set())
-    return _serialize_item(row, page_name_map=page_name_map)
+    source_sample_map = _load_source_sample_map(db, {row.source_id} if row.source_id else set())
+    return _serialize_item(row, page_name_map=page_name_map, source_sample_map=source_sample_map)
 
 
 def _try_delete_unreferenced_video(
     db: Session, video_path: str, failed_files: list[str]
 ) -> bool:
     remaining_item = db.execute(
-        select(ContentItem.id).where(ContentItem.video_path == video_path).limit(1)
+        select(ContentItem.id)
+        .where(
+            or_(
+                ContentItem.video_path == video_path,
+                ContentItem.original_video_path == video_path,
+            )
+        )
+        .limit(1)
     ).scalar_one_or_none()
     if remaining_item is not None:
         return False

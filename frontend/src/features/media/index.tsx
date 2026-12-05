@@ -44,9 +44,15 @@ type StudioSection =
 
 interface MediaStudioModuleProps {
   onOpenContentTab?: () => void;
+  onOpenSettingsTab?: () => void;
+  onOpenIssuesTab?: () => void;
 }
 
-export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps = {}) {
+export function MediaStudioModule({
+  onOpenContentTab,
+  onOpenSettingsTab,
+  onOpenIssuesTab,
+}: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
   const [section, setSection] = useState<StudioSection>({ kind: "auto_option2" });
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -432,12 +438,14 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
             <AutoPipelineRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
-              onOpenSiteIssues={() => setSection({ kind: "story_scraper", tab: "site_issues" })}
+              onOpenSiteIssues={onOpenIssuesTab}
+              onOpenSettingsTab={onOpenSettingsTab}
             />
           ) : section?.kind === "batch_option1" ? (
             <BatchPresetRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
+              onOpenSettingsTab={onOpenSettingsTab}
             />
           ) : section?.kind === "studio_editor" ? (
             <VideoStudioEditorView />
@@ -446,7 +454,7 @@ export function MediaStudioModule({ onOpenContentTab }: MediaStudioModuleProps =
           ) : section?.kind === "api_docs" ? (
             <MediaApiDocsView />
           ) : section?.kind === "story_scraper" ? (
-            <StoryScraperView initialTab={section.tab ?? "scraper"} />
+            <StoryScraperView onOpenIssuesTab={onOpenIssuesTab} />
           ) : section?.kind === "reels_downloader" ? (
             <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
           ) : section?.kind === "dir_path" ? (

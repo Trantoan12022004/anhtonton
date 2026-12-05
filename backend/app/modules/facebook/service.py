@@ -787,7 +787,7 @@ async def verify_token(
         checked_at = _utcnow()
         published_flag = payload.post_mode == "public"
         test_message = (
-            f"[Anhtonton Studio] Kiểm tra khả năng đăng bài tự động "
+            f"[AutoReel Studio] Kiểm tra khả năng đăng bài tự động "
             f"({checked_at.strftime('%Y-%m-%d %H:%M:%S UTC')})"
         )
         try:

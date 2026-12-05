@@ -48,6 +48,17 @@ class StoryCmsConfig(Base):
     agy_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     auto_download_images: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     auto_translate_en: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    issue_sheet_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    issue_sheet_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cms_provider: Mapped[str] = mapped_column(String(32), default="feji", nullable=False)
+    cms_login_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    encrypted_cms_password: Mapped[str | None] = mapped_column(Text, nullable=True)
+    masked_cms_password: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cms_target_site_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cms_publish_status: Mapped[str] = mapped_column(String(32), default="published", nullable=False)
+    cms_studio_chapter_mode: Mapped[str] = mapped_column(
+        String(32), default="per_chapter_linked", nullable=False
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )

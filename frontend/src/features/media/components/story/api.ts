@@ -13,6 +13,8 @@ import type {
   StorySiteIssue,
   StorySiteIssueCreatePayload,
   StorySiteIssueList,
+  StorySiteIssueStatus,
+  StorySiteIssueType,
   StorySiteIssueUpdatePayload,
   StorySummary,
   StoryUnpublishResult,
@@ -86,8 +88,8 @@ export function fetchStoryCompactResult(storyId: number): Promise<StoryScrapeAnd
 }
 
 export function fetchStorySiteIssues(params?: {
-  status?: "all" | "unfixed" | "fixed";
-  issue_type?: "scrape_error" | "missing_chapters" | "";
+  status?: "all" | StorySiteIssueStatus;
+  issue_type?: StorySiteIssueType | "";
   source_mode?: "manual" | "auto" | "";
   q?: string;
 }): Promise<StorySiteIssueList> {
