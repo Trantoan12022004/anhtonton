@@ -1,10 +1,57 @@
+export type CmsProvider = "feji" | "ttc_cms" | "ttc_studio";
+export type CmsPublishStatus = "published" | "draft";
+export type CmsStudioChapterMode = "per_chapter_linked" | "single_post";
+
+export interface CmsTargetSite {
+  id: string;
+  name: string;
+  domain: string | null;
+}
+
+export const CMS_PROVIDER_OPTIONS: Array<{
+  id: CmsProvider;
+  label: string;
+  shortTag: string;
+  siteNote: string;
+  defaultUrl: string;
+}> = [
+  {
+    id: "feji",
+    label: "API Feji CMS",
+    shortTag: "API Feji",
+    siteNote: "Site chạy API Token (*.feji.io — VD: vmteasyaz.feji.io)",
+    defaultUrl: "https://vmteasyaz.feji.io/api",
+  },
+  {
+    id: "ttc_cms",
+    label: "Site con TTC CMS (/admin)",
+    shortTag: "TTC /admin",
+    siteNote: "Site đăng nhập trang quản trị /admin/posts (VD: vmstoryav.teasy.live)",
+    defaultUrl: "https://vmstoryav.teasy.live",
+  },
+  {
+    id: "ttc_studio",
+    label: "Cổng TTC Studio (/partner/yield)",
+    shortTag: "TTC Studio",
+    siteNote: "Cổng quản lý nhiều site con (VD: cms.ttcnetwork.site → *.zaply.live)",
+    defaultUrl: "https://cms.ttcnetwork.site",
+  },
+];
+
 export interface StoryConfig {
+  cms_provider: CmsProvider;
   api_base_url: string;
   website_domain: string | null;
   has_api_token: boolean;
   masked_api_token: string | null;
   has_upload_token: boolean;
   masked_upload_token: string | null;
+  cms_login_email: string | null;
+  has_cms_password: boolean;
+  masked_cms_password: string | null;
+  cms_target_site_id: string | null;
+  cms_publish_status: CmsPublishStatus;
+  cms_studio_chapter_mode: CmsStudioChapterMode;
   default_author: string | null;
   default_category_id: number | null;
   default_tag_ids: number[];
@@ -14,13 +61,48 @@ export interface StoryConfig {
   updated_at: string;
 }
 
+export function isStoryCmsConfigured(config?: StoryConfig | null): boolean {
+  if (!config) return false;
+  if (config.cms_provider === "ttc_cms") {
+    return Boolean(config.api_base_url && config.cms_login_email && config.has_cms_password);
+  }
+  if (config.cms_provider === "ttc_studio") {
+    return Boolean(
+      config.api_base_url &&
+        config.cms_login_email &&
+        config.has_cms_password &&
+        config.cms_target_site_id,
+    );
+  }
+  return Boolean(config.has_api_token);
+}
+
+export function formatCmsTargetBadge(config?: StoryConfig | null): string {
+  if (!config) return "Chưa cấu hình CMS";
+  const opt = CMS_PROVIDER_OPTIONS.find((o) => o.id === config.cms_provider) ?? CMS_PROVIDER_OPTIONS[0];
+  const host = (config.website_domain || "").trim();
+  if (config.cms_provider === "ttc_studio") {
+    if (host) return `${opt.shortTag} · ${host}`;
+    if (config.cms_target_site_id) return `${opt.shortTag} · Site #${config.cms_target_site_id}`;
+    return `${opt.shortTag} · Chưa chọn site đích`;
+  }
+  return host ? `${opt.shortTag} · ${host}` : opt.label;
+}
+
 export interface StoryConfigUpdatePayload {
+  cms_provider?: CmsProvider;
   api_base_url?: string;
   website_domain?: string | null;
   api_token?: string;
   clear_api_token?: boolean;
   upload_token?: string;
   clear_upload_token?: boolean;
+  cms_login_email?: string | null;
+  cms_password?: string;
+  clear_cms_password?: boolean;
+  cms_target_site_id?: string | null;
+  cms_publish_status?: CmsPublishStatus;
+  cms_studio_chapter_mode?: CmsStudioChapterMode;
   default_author?: string | null;
   default_category_id?: number | null;
   clear_default_category?: boolean;
@@ -49,10 +131,13 @@ export interface CmsSeries {
 }
 
 export interface CmsMetadata {
+  cms_provider: CmsProvider;
   api_base_url: string;
   categories: CmsCategory[];
   tags: CmsTag[];
   series: CmsSeries[];
+  sites: CmsTargetSite[];
+  selected_site_id: string | null;
 }
 
 export interface SiteProfile {

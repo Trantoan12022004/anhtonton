@@ -39,7 +39,11 @@ import {
   ReportSiteIssueModal,
   type ReportSiteIssueDefaults,
 } from "./ReportSiteIssueModal";
-import type { CmsMetadata } from "./types";
+import {
+  formatCmsTargetBadge,
+  isStoryCmsConfigured,
+  type CmsMetadata,
+} from "./types";
 
 interface StoryScraperViewProps {
   onOpenIssuesTab?: () => void;
@@ -157,9 +161,13 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
     mutationFn: connectCmsMetadata,
     onSuccess: (meta) => {
       setCmsMeta(meta);
+      void queryClient.invalidateQueries({ queryKey: ["story-config"] });
       setBanner({
         tone: "ok",
-        text: `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
+        text:
+          meta.cms_provider === "ttc_studio"
+            ? `Kết nối TTC Studio thành công: ${meta.sites.length} website con, ${meta.categories.length} danh mục.`
+            : `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
       });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
@@ -284,6 +292,15 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+              isStoryCmsConfigured(cfg)
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            {formatCmsTargetBadge(cfg)}
+          </span>
           {onOpenIssuesTab && (
             <button
               type="button"
@@ -695,10 +712,16 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h4 className="text-sm font-semibold text-white">
-                          Đăng truyện lên Blog CMS (Tự tạo Series mới)
+                          Đăng truyện lên CMS ({formatCmsTargetBadge(cfg)})
                         </h4>
                         <p className="text-[11px] text-zinc-400">
-                          Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố <code>(2)</code>, <code>-2</code>...
+                          {cfg?.cms_provider === "ttc_cms"
+                            ? "Gộp toàn bộ chương vào 1 bài viết chuẩn TTC CMS (tự chia trang khi đọc); hỗ trợ hậu tố chống trùng slug."
+                            : cfg?.cms_provider === "ttc_studio"
+                              ? cfg.cms_studio_chapter_mode === "single_post"
+                                ? "Đăng gộp 1 bài viết lên Website con TTC Studio."
+                                : "Mặc định đăng 1 bài / 1 chương lên Website con TTC Studio và tự nối Chapter Links."
+                              : "Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố (2), -2..."}
                         </p>
                       </div>
 
@@ -762,56 +785,62 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                           </select>
                         </div>
 
-                        <div>
-                          <label className="block text-[11px] font-medium text-zinc-300">
-                            Tags ({selectedTagIds.length} đã chọn)
-                          </label>
-                          <div className="mt-1 flex max-h-20 flex-wrap gap-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1.5">
-                            {cmsMeta.tags.map((t) => {
-                              const picked = selectedTagIds.includes(t.id);
-                              return (
-                                <button
-                                  key={t.id}
-                                  type="button"
-                                  onClick={() => toggleTag(t.id)}
-                                  className={`rounded px-2 py-0.5 text-[10px] transition ${
-                                    picked
-                                      ? "bg-indigo-600 text-white"
-                                      : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
-                                  }`}
-                                >
-                                  {t.name}
-                                </button>
-                              );
-                            })}
+                        {cfg?.cms_provider === "feji" && (
+                          <div>
+                            <label className="block text-[11px] font-medium text-zinc-300">
+                              Tags ({selectedTagIds.length} đã chọn)
+                            </label>
+                            <div className="mt-1 flex max-h-20 flex-wrap gap-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1.5">
+                              {cmsMeta.tags.map((t) => {
+                                const picked = selectedTagIds.includes(t.id);
+                                return (
+                                  <button
+                                    key={t.id}
+                                    type="button"
+                                    onClick={() => toggleTag(t.id)}
+                                    className={`rounded px-2 py-0.5 text-[10px] transition ${
+                                      picked
+                                        ? "bg-indigo-600 text-white"
+                                        : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
+                                    }`}
+                                  >
+                                    {t.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     )}
 
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={applyImageToAll}
-                            onChange={(e) => setApplyImageToAll(e.target.checked)}
-                          />
-                          <span>Gắn ảnh bìa cho mọi chương</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={uploadImagesToCdn}
-                            disabled={!cfg?.has_upload_token}
-                            onChange={(e) => setUploadImagesToCdn(e.target.checked)}
-                          />
-                          <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
-                          <span className={!cfg?.has_upload_token ? "text-zinc-500" : ""}>
-                            Upload ảnh lên CDN blog{" "}
-                            {!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}
-                          </span>
-                        </label>
+                        {cfg?.cms_provider === "feji" && (
+                          <>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={applyImageToAll}
+                                onChange={(e) => setApplyImageToAll(e.target.checked)}
+                              />
+                              <span>Gắn ảnh bìa cho mọi chương</span>
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={uploadImagesToCdn}
+                                disabled={!cfg?.has_upload_token}
+                                onChange={(e) => setUploadImagesToCdn(e.target.checked)}
+                              />
+                              <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
+                              <span className={!cfg?.has_upload_token ? "text-zinc-500" : ""}>
+                                Upload ảnh lên CDN blog{" "}
+                                {!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}
+                              </span>
+                            </label>
+                          </>
+                        )}
                       </div>
 
                       <button
@@ -819,7 +848,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                         disabled={
                           publishMutation.isPending ||
                           detail.status === "uncertain" ||
-                          !cfg?.has_api_token
+                          !isStoryCmsConfigured(cfg)
                         }
                         onClick={() => publishMutation.mutate({ storyId: detail.id })}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"

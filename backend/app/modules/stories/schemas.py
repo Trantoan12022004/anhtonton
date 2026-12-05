@@ -3,13 +3,31 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+CmsProviderType = Literal["feji", "ttc_cms", "ttc_studio"]
+CmsPublishStatusType = Literal["published", "draft"]
+CmsStudioChapterMode = Literal["per_chapter_linked", "single_post"]
+
+
+class CmsTargetSiteOut(BaseModel):
+    id: str
+    name: str
+    domain: str | None = None
+
+
 class StoryConfigOut(BaseModel):
+    cms_provider: CmsProviderType = "feji"
     api_base_url: str
     website_domain: str | None = None
     has_api_token: bool
     masked_api_token: str | None = None
     has_upload_token: bool
     masked_upload_token: str | None = None
+    cms_login_email: str | None = None
+    has_cms_password: bool = False
+    masked_cms_password: str | None = None
+    cms_target_site_id: str | None = None
+    cms_publish_status: CmsPublishStatusType = "published"
+    cms_studio_chapter_mode: CmsStudioChapterMode = "per_chapter_linked"
     default_author: str | None = None
     default_category_id: int | None = None
     default_tag_ids: list[int] = Field(default_factory=list)
@@ -20,12 +38,19 @@ class StoryConfigOut(BaseModel):
 
 
 class StoryConfigUpdate(BaseModel):
+    cms_provider: CmsProviderType | None = None
     api_base_url: str | None = None
     website_domain: str | None = None
     api_token: str | None = None
     clear_api_token: bool = False
     upload_token: str | None = None
     clear_upload_token: bool = False
+    cms_login_email: str | None = None
+    cms_password: str | None = None
+    clear_cms_password: bool = False
+    cms_target_site_id: str | None = None
+    cms_publish_status: CmsPublishStatusType | None = None
+    cms_studio_chapter_mode: CmsStudioChapterMode | None = None
     default_author: str | None = None
     default_category_id: int | None = None
     clear_default_category: bool = False
@@ -54,10 +79,13 @@ class CmsSeriesOut(BaseModel):
 
 
 class CmsMetadataOut(BaseModel):
+    cms_provider: CmsProviderType = "feji"
     api_base_url: str
     categories: list[CmsCategoryOut] = Field(default_factory=list)
     tags: list[CmsTagOut] = Field(default_factory=list)
     series: list[CmsSeriesOut] = Field(default_factory=list)
+    sites: list[CmsTargetSiteOut] = Field(default_factory=list)
+    selected_site_id: str | None = None
 
 
 class SiteProfileOut(BaseModel):
@@ -135,6 +163,9 @@ class StoryPublishRequest(BaseModel):
     author: str | None = None
     apply_image_to_all: bool = True
     upload_images_to_cdn: bool = True
+    target_site_id: str | None = None
+    publish_status: CmsPublishStatusType | None = None
+    studio_chapter_mode: CmsStudioChapterMode | None = None
 
 
 class StoryPublishResultOut(BaseModel):

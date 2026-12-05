@@ -30,6 +30,7 @@ import {
   fetchStoryConfig,
   fetchStorySiteIssues,
 } from "../story/api";
+import { formatCmsTargetBadge, isStoryCmsConfigured } from "../story/types";
 import {
   ReportSiteIssueModal,
   type ReportSiteIssueDefaults,
@@ -424,6 +425,15 @@ export function AutoPipelineRunner({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[11px] font-medium ${
+              isStoryCmsConfigured(storyConfigQuery.data)
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            CMS đích: {formatCmsTargetBadge(storyConfigQuery.data)}
+          </span>
           {onOpenSiteIssues && (
             <button
               type="button"

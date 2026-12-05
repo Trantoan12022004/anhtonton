@@ -28,6 +28,13 @@ from app.modules.stories.cms_client import (
 )
 from app.modules.stories.parsers import slugify
 from app.modules.stories.sheets_issues_client import IssueSheetClient, IssueSheetError
+from app.modules.stories.ttc_cms_client import (
+    TtcCmsClient,
+    build_ttc_cms_body,
+    get_ttc_cms_client,
+    normalize_site_origin,
+)
+from app.modules.stories.ttc_studio_client import TtcStudioClient, get_ttc_studio_client
 from app.modules.stories.models import (
     ScrapedStory,
     StoryChapter,
@@ -41,6 +48,7 @@ from app.modules.stories.schemas import (
     CmsMetadataOut,
     CmsSeriesOut,
     CmsTagOut,
+    CmsTargetSiteOut,
     IssueSheetConfigOut,
     IssueSheetConfigUpdate,
     SiteProfileOut,
@@ -98,13 +106,27 @@ def _loads_json(raw: str | None, fallback: Any) -> Any:
 
 def get_config_out(db: Session) -> StoryConfigOut:
     cfg = ensure_story_config(db)
+    provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    pub_status = cfg.cms_publish_status if cfg.cms_publish_status in ("published", "draft") else "published"
+    ch_mode = (
+        cfg.cms_studio_chapter_mode
+        if cfg.cms_studio_chapter_mode in ("per_chapter_linked", "single_post")
+        else "per_chapter_linked"
+    )
     return StoryConfigOut(
+        cms_provider=provider,  # type: ignore[arg-type]
         api_base_url=cfg.api_base_url,
         website_domain=cfg.website_domain,
         has_api_token=bool(cfg.encrypted_api_token),
         masked_api_token=cfg.masked_api_token,
         has_upload_token=bool(cfg.encrypted_upload_token),
         masked_upload_token=cfg.masked_upload_token,
+        cms_login_email=cfg.cms_login_email,
+        has_cms_password=bool(cfg.encrypted_cms_password),
+        masked_cms_password=cfg.masked_cms_password,
+        cms_target_site_id=cfg.cms_target_site_id,
+        cms_publish_status=pub_status,  # type: ignore[arg-type]
+        cms_studio_chapter_mode=ch_mode,  # type: ignore[arg-type]
         default_author=cfg.default_author,
         default_category_id=cfg.default_category_id,
         default_tag_ids=[int(x) for x in _loads_json(cfg.default_tag_ids_json, []) if str(x).isdigit()],
@@ -117,14 +139,32 @@ def get_config_out(db: Session) -> StoryConfigOut:
 
 def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
     cfg = ensure_story_config(db)
+    if payload.cms_provider is not None:
+        cfg.cms_provider = payload.cms_provider
+
+    active_provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
     if payload.api_base_url is not None:
         try:
-            normalized = normalize_api_base_url(payload.api_base_url)
+            normalized = (
+                normalize_site_origin(payload.api_base_url)
+                if active_provider in ("ttc_cms", "ttc_studio")
+                else normalize_api_base_url(payload.api_base_url)
+            )
         except CmsApiError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
         cfg.api_base_url = normalized
-        if payload.website_domain is None:
+        if payload.website_domain is None and active_provider != "ttc_studio":
             cfg.website_domain = urlparse(normalized).netloc
+    elif payload.cms_provider is not None and cfg.api_base_url:
+        try:
+            cfg.api_base_url = (
+                normalize_site_origin(cfg.api_base_url)
+                if active_provider in ("ttc_cms", "ttc_studio")
+                else normalize_api_base_url(cfg.api_base_url)
+            )
+        except CmsApiError:
+            pass
+
     if payload.website_domain is not None:
         cfg.website_domain = payload.website_domain.strip() or None
 
@@ -143,6 +183,23 @@ def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
         cleaned_u = clean_bearer_token(payload.upload_token)
         cfg.encrypted_upload_token = encrypt_secret(cleaned_u)
         cfg.masked_upload_token = mask_secret(cleaned_u)
+
+    if payload.cms_login_email is not None:
+        cfg.cms_login_email = payload.cms_login_email.strip() or None
+    if payload.clear_cms_password:
+        cfg.encrypted_cms_password = None
+        cfg.masked_cms_password = None
+    elif payload.cms_password is not None and payload.cms_password.strip():
+        raw_pw = payload.cms_password.strip()
+        cfg.encrypted_cms_password = encrypt_secret(raw_pw)
+        cfg.masked_cms_password = mask_secret(raw_pw)
+
+    if payload.cms_target_site_id is not None:
+        cfg.cms_target_site_id = payload.cms_target_site_id.strip() or None
+    if payload.cms_publish_status is not None:
+        cfg.cms_publish_status = payload.cms_publish_status
+    if payload.cms_studio_chapter_mode is not None:
+        cfg.cms_studio_chapter_mode = payload.cms_studio_chapter_mode
 
     if payload.default_author is not None:
         cfg.default_author = payload.default_author.strip() or None
@@ -174,8 +231,85 @@ def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
     return get_config_out(db)
 
 
-async def connect_cms_metadata(db: Session, cms_client: CmsApiClient) -> CmsMetadataOut:
+async def connect_cms_metadata(
+    db: Session,
+    cms_client: CmsApiClient,
+    ttc_cms_client: TtcCmsClient | None = None,
+    ttc_studio_client: TtcStudioClient | None = None,
+) -> CmsMetadataOut:
     cfg = ensure_story_config(db)
+    provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+
+    if provider == "ttc_cms":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa nhập Email hoặc Mật khẩu đăng nhập TTC CMS Site con.",
+            )
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client = ttc_cms_client or get_ttc_cms_client()
+        try:
+            meta = await client.fetch_metadata(cfg.api_base_url, cfg.cms_login_email, password)
+        except CmsApiError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+        return CmsMetadataOut(
+            cms_provider="ttc_cms",
+            api_base_url=cfg.api_base_url,
+            categories=[
+                CmsCategoryOut(id=int(c["id"]), name=str(c.get("name") or f"Cat {c['id']}"))
+                for c in meta.get("categories") or []
+                if c.get("id") is not None
+            ],
+        )
+
+    if provider == "ttc_studio":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa nhập Email hoặc Mật khẩu đăng nhập TTC Studio.",
+            )
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_st = ttc_studio_client or get_ttc_studio_client()
+        try:
+            meta = await client_st.fetch_metadata(
+                cfg.api_base_url,
+                cfg.cms_login_email,
+                password,
+                target_site_id=cfg.cms_target_site_id,
+            )
+        except CmsApiError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+
+        sites_out = [
+            CmsTargetSiteOut(
+                id=str(s["id"]),
+                name=str(s.get("name") or s["id"]),
+                domain=s.get("domain"),
+            )
+            for s in meta.get("sites") or []
+            if s.get("id")
+        ]
+        selected_site_id = meta.get("selected_site_id") or cfg.cms_target_site_id
+        if selected_site_id:
+            if not cfg.cms_target_site_id:
+                cfg.cms_target_site_id = str(selected_site_id)
+            matched = next((s for s in sites_out if s.id == str(selected_site_id)), None)
+            if matched and matched.domain:
+                cfg.website_domain = matched.domain
+            db.commit()
+
+        return CmsMetadataOut(
+            cms_provider="ttc_studio",
+            api_base_url=cfg.api_base_url,
+            categories=[
+                CmsCategoryOut(id=int(c["id"]), name=str(c.get("name") or f"Cat {c['id']}"))
+                for c in meta.get("categories") or []
+                if c.get("id") is not None
+            ],
+            sites=sites_out,
+            selected_site_id=str(selected_site_id) if selected_site_id else None,
+        )
+
     if not cfg.encrypted_api_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -188,6 +322,7 @@ async def connect_cms_metadata(db: Session, cms_client: CmsApiClient) -> CmsMeta
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
 
     return CmsMetadataOut(
+        cms_provider="feji",
         api_base_url=cfg.api_base_url,
         categories=[
             CmsCategoryOut(id=int(c["id"]), name=str(c.get("name") or f"Cat {c['id']}"))
@@ -1036,14 +1171,268 @@ async def _verify_publication_posts(
     return len(errors) == 0, errors
 
 
+async def _publish_via_ttc_cms(
+    db: Session,
+    story: ScrapedStory,
+    cfg: StoryCmsConfig,
+    payload: StoryPublishRequest,
+    chapters_dicts: list[dict[str, Any]],
+    ttc_cms_client: TtcCmsClient,
+) -> StoryPublishResultOut:
+    if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chưa cấu hình Email / Mật khẩu cho TTC CMS Site con.",
+        )
+    password = decrypt_secret(cfg.encrypted_cms_password)
+    desired_title = (payload.title or story.title).strip() or story.title
+    category_id = payload.category_id if payload.category_id is not None else cfg.default_category_id
+    pub_status = payload.publish_status or cfg.cms_publish_status or "published"
+
+    story.status = "publishing"
+    story.error_message = None
+    story.progress_message = "Đang gộp chương & đăng bài lên TTC CMS..."
+    db.commit()
+
+    try:
+        body_html, body_text, excerpt = build_ttc_cms_body(chapters_dicts, desired_title)
+        created = await ttc_cms_client.create_story_post(
+            cfg.api_base_url,
+            cfg.cms_login_email,
+            password,
+            title=desired_title,
+            category_id=category_id,
+            status_value=pub_status,
+            excerpt=excerpt,
+            body_html=body_html,
+            body_text=body_text,
+            cover_local_path=story.cover_local_path,
+            cover_image_url=story.cover_image_url,
+        )
+    except CmsApiError as exc:
+        story.status = "uncertain" if exc.uncertain else "ready"
+        story.error_message = exc.message
+        story.progress_message = "Đăng bài lên TTC CMS gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+
+    first_url = created.get("link")
+    post_slug = str(created.get("slug") or "")
+    pub_record: dict[str, Any] = {
+        "provider": "ttc_cms",
+        "api_base_url": cfg.api_base_url,
+        "publish_status": pub_status,
+        "series_id": created.get("postId"),
+        "series_name": desired_title,
+        "series_slug": post_slug,
+        "first_chapter_url": first_url,
+        "cover_image_url": story.cover_image_url,
+        "uploaded_images_count": 0,
+        "posts": [created],
+        "verified": False,
+        "verify_errors": [],
+    }
+    story.cms_series_id = int(created["postId"]) if created.get("postId") else None
+    story.cms_series_name = desired_title
+    story.cms_series_slug = post_slug
+    story.first_chapter_url = first_url
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    story.status = "verifying"
+    story.progress_message = "Đang xác minh bài viết vừa tạo trên TTC CMS..."
+    db.commit()
+
+    ok, v_errors = await ttc_cms_client.verify_post(
+        cfg.api_base_url,
+        cfg.cms_login_email,
+        password,
+        int(created["postId"]),
+        str(first_url or ""),
+        expect_published=(pub_status != "draft"),
+    )
+    pub_record["verified"] = ok
+    pub_record["verify_errors"] = v_errors
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    if ok:
+        story.status = "published"
+        story.progress_message = f"Đã đăng & xác minh bài viết gộp {len(chapters_dicts)} chương trên TTC CMS."
+        story.error_message = None
+    else:
+        story.status = "verifying"
+        story.error_message = " | ".join(v_errors[:4])
+        story.progress_message = "Đã đăng lên TTC CMS nhưng xác minh có cảnh báo."
+    db.commit()
+
+    if story.output_dir and Path(story.output_dir).is_dir():
+        (Path(story.output_dir) / "api-publication.json").write_text(
+            json.dumps(pub_record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    detail = get_story_detail(db, story.id)
+    return StoryPublishResultOut(
+        story=detail,
+        series_id=story.cms_series_id,
+        series_name=desired_title,
+        series_slug=post_slug,
+        first_chapter_url=first_url,
+        published_post_count=1,
+        uploaded_images_count=0,
+        verified=ok,
+        message=(
+            f"Đăng truyện lên TTC CMS thành công ({len(chapters_dicts)} chương gộp)."
+            if ok
+            else f"Đã tạo bài trên TTC CMS nhưng xác minh có cảnh báo: {story.error_message}"
+        ),
+    )
+
+
+async def _publish_via_ttc_studio(
+    db: Session,
+    story: ScrapedStory,
+    cfg: StoryCmsConfig,
+    payload: StoryPublishRequest,
+    chapters_dicts: list[dict[str, Any]],
+    ttc_studio_client: TtcStudioClient,
+) -> StoryPublishResultOut:
+    if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chưa cấu hình Email / Mật khẩu cho TTC Studio.",
+        )
+    domain_id = (payload.target_site_id or cfg.cms_target_site_id or "").strip()
+    if not domain_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chưa chọn Website đích trên TTC Studio. Hãy mở Cài đặt CMS → Kết nối và chọn site.",
+        )
+
+    password = decrypt_secret(cfg.encrypted_cms_password)
+    desired_title = (payload.title or story.title).strip() or story.title
+    category_id = payload.category_id if payload.category_id is not None else cfg.default_category_id
+    author = (payload.author if payload.author is not None else cfg.default_author) or ""
+    pub_status = payload.publish_status or cfg.cms_publish_status or "published"
+    chapter_mode = payload.studio_chapter_mode or cfg.cms_studio_chapter_mode or "per_chapter_linked"
+
+    story.status = "publishing"
+    story.error_message = None
+    story.progress_message = f"Đang đăng {len(chapters_dicts)} bài lên TTC Studio..."
+    db.commit()
+
+    try:
+        res = await ttc_studio_client.publish_story(
+            cfg.api_base_url,
+            cfg.cms_login_email,
+            password,
+            domain_id=domain_id,
+            story_title=desired_title,
+            chapters=chapters_dicts,
+            category_id=category_id,
+            author_name=author,
+            status_value=pub_status,
+            chapter_mode=chapter_mode,
+            cover_local_path=story.cover_local_path,
+            cover_image_url=story.cover_image_url,
+        )
+    except CmsApiError as exc:
+        story.status = "uncertain" if exc.uncertain else "ready"
+        story.error_message = exc.message
+        story.progress_message = "Đăng bài lên TTC Studio gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+
+    created_posts = res.get("posts") or []
+    first_url = res.get("first_chapter_url")
+    first_id = int(created_posts[0]["postId"]) if created_posts and created_posts[0].get("postId") else None
+    first_slug = str(created_posts[0].get("slug") or "") if created_posts else ""
+    if res.get("target_host") and not cfg.website_domain:
+        cfg.website_domain = str(res["target_host"])
+
+    pub_record: dict[str, Any] = {
+        "provider": "ttc_studio",
+        "api_base_url": cfg.api_base_url,
+        "target_site_id": domain_id,
+        "target_host": res.get("target_host") or cfg.website_domain,
+        "publish_status": pub_status,
+        "chapter_mode": chapter_mode,
+        "linked_chapters": bool(res.get("linked_chapters")),
+        "link_warning": res.get("link_warning"),
+        "series_id": first_id,
+        "series_name": desired_title,
+        "series_slug": first_slug,
+        "first_chapter_url": first_url,
+        "cover_image_url": story.cover_image_url,
+        "uploaded_images_count": 0,
+        "posts": created_posts,
+        "verified": False,
+        "verify_errors": [],
+    }
+    story.cms_series_id = first_id
+    story.cms_series_name = desired_title
+    story.cms_series_slug = first_slug
+    story.first_chapter_url = first_url
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    story.status = "verifying"
+    story.progress_message = "Đang xác minh bài viết vừa tạo trên TTC Studio..."
+    db.commit()
+
+    ok, v_errors = await ttc_studio_client.verify_articles(
+        cfg.api_base_url,
+        cfg.cms_login_email,
+        password,
+        domain_id=domain_id,
+        posts=created_posts,
+        expect_published=(pub_status != "draft"),
+    )
+    if res.get("link_warning"):
+        v_errors.append(str(res["link_warning"]))
+    pub_record["verified"] = ok
+    pub_record["verify_errors"] = v_errors
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    if ok:
+        story.status = "published"
+        story.progress_message = f"Đã đăng & xác minh {len(created_posts)} bài lên TTC Studio."
+        story.error_message = None
+    else:
+        story.status = "verifying"
+        story.error_message = " | ".join(v_errors[:4])
+        story.progress_message = "Đã đăng lên TTC Studio nhưng xác minh có cảnh báo."
+    db.commit()
+
+    if story.output_dir and Path(story.output_dir).is_dir():
+        (Path(story.output_dir) / "api-publication.json").write_text(
+            json.dumps(pub_record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    detail = get_story_detail(db, story.id)
+    return StoryPublishResultOut(
+        story=detail,
+        series_id=first_id,
+        series_name=desired_title,
+        series_slug=first_slug,
+        first_chapter_url=first_url,
+        published_post_count=len(created_posts),
+        uploaded_images_count=0,
+        verified=ok,
+        message=(
+            f"Đăng {len(created_posts)} bài lên TTC Studio ({res.get('target_host') or domain_id}) thành công."
+            if ok
+            else f"Đã tạo {len(created_posts)} bài trên TTC Studio nhưng xác minh có cảnh báo: {story.error_message}"
+        ),
+    )
+
+
 async def publish_story(
     db: Session,
     story_id: int,
     payload: StoryPublishRequest,
     cms_client: CmsApiClient,
+    ttc_cms_client: TtcCmsClient | None = None,
+    ttc_studio_client: TtcStudioClient | None = None,
 ) -> StoryPublishResultOut:
     cfg = ensure_story_config(db)
-    if not cfg.encrypted_api_token:
+    provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    if provider == "feji" and not cfg.encrypted_api_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Chưa cấu hình CMS API Token. Hãy mở Cài đặt CMS để nhập Token trước.",
@@ -1071,7 +1460,26 @@ async def publish_story(
     # If POST already succeeded previously and only verify failed -> verify without re-posting
     existing_pub = _loads_json(story.publication_json, None)
     if isinstance(existing_pub, dict) and existing_pub.get("posts") and not existing_pub.get("verified"):
-        return await verify_story_publication(db, story_id, cms_client)
+        return await verify_story_publication(
+            db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+        )
+
+    if provider in ("ttc_cms", "ttc_studio"):
+        ttc_chapters = [
+            {
+                "chapter_number": ch.chapter_number,
+                "title": ch.title,
+                "elements": _loads_json(ch.content_elements_json, []),
+            }
+            for ch in story.chapters
+        ]
+        if provider == "ttc_cms":
+            return await _publish_via_ttc_cms(
+                db, story, cfg, payload, ttc_chapters, ttc_cms_client or get_ttc_cms_client()
+            )
+        return await _publish_via_ttc_studio(
+            db, story, cfg, payload, ttc_chapters, ttc_studio_client or get_ttc_studio_client()
+        )
 
     api_token = decrypt_secret(cfg.encrypted_api_token)
     upload_token = decrypt_secret(cfg.encrypted_upload_token) if cfg.encrypted_upload_token else None
@@ -1243,6 +1651,7 @@ async def publish_story(
 
     # Save receipt immediately BEFORE verify so retry never double-posts
     pub_record: dict[str, Any] = {
+        "provider": "feji",
         "api_base_url": cfg.api_base_url,
         "series_id": series_id,
         "series_name": series_name,
@@ -1305,13 +1714,13 @@ async def publish_story(
 
 
 async def verify_story_publication(
-    db: Session, story_id: int, cms_client: CmsApiClient
+    db: Session,
+    story_id: int,
+    cms_client: CmsApiClient,
+    ttc_cms_client: TtcCmsClient | None = None,
+    ttc_studio_client: TtcStudioClient | None = None,
 ) -> StoryPublishResultOut:
     cfg = ensure_story_config(db)
-    if not cfg.encrypted_api_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình CMS API Token."
-        )
     story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
     if story is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy truyện.")
@@ -1322,10 +1731,46 @@ async def verify_story_publication(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Truyện này chưa có biên nhận đăng bài để xác minh."
         )
 
-    api_token = decrypt_secret(cfg.encrypted_api_token)
-    ok, v_errors = await _verify_publication_posts(
-        cms_client, cfg.api_base_url, api_token, pub["posts"], pub.get("series_id")
-    )
+    provider = str(pub.get("provider") or cfg.cms_provider or "feji")
+    target_url = str(pub.get("api_base_url") or cfg.api_base_url)
+
+    if provider == "ttc_cms":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC CMS.")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_ttc = ttc_cms_client or get_ttc_cms_client()
+        post_id = int(pub["posts"][0].get("postId") or 0)
+        ok, v_errors = await client_ttc.verify_post(
+            target_url,
+            cfg.cms_login_email,
+            password,
+            post_id,
+            str(pub.get("first_chapter_url") or ""),
+            expect_published=(pub.get("publish_status") != "draft"),
+        )
+    elif provider == "ttc_studio":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC Studio.")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_st = ttc_studio_client or get_ttc_studio_client()
+        ok, v_errors = await client_st.verify_articles(
+            target_url,
+            cfg.cms_login_email,
+            password,
+            domain_id=str(pub.get("target_site_id") or cfg.cms_target_site_id or ""),
+            posts=pub["posts"],
+            expect_published=(pub.get("publish_status") != "draft"),
+        )
+    else:
+        if not cfg.encrypted_api_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình CMS API Token."
+            )
+        api_token = decrypt_secret(cfg.encrypted_api_token)
+        ok, v_errors = await _verify_publication_posts(
+            cms_client, cfg.api_base_url, api_token, pub["posts"], pub.get("series_id")
+        )
+
     pub["verified"] = ok
     pub["verify_errors"] = v_errors
     story.publication_json = json.dumps(pub, ensure_ascii=False)
@@ -1352,13 +1797,13 @@ async def verify_story_publication(
 
 
 async def unpublish_story(
-    db: Session, story_id: int, cms_client: CmsApiClient
+    db: Session,
+    story_id: int,
+    cms_client: CmsApiClient,
+    ttc_cms_client: TtcCmsClient | None = None,
+    ttc_studio_client: TtcStudioClient | None = None,
 ) -> StoryUnpublishOut:
     cfg = ensure_story_config(db)
-    if not cfg.encrypted_api_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình CMS API Token."
-        )
     story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
     if story is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy truyện.")
@@ -1370,16 +1815,48 @@ async def unpublish_story(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Truyện chưa có bài đăng nào trên CMS."
         )
 
-    api_token = decrypt_secret(cfg.encrypted_api_token)
+    provider = str((pub.get("provider") if isinstance(pub, dict) else None) or cfg.cms_provider or "feji")
+    target_url = str((pub.get("api_base_url") if isinstance(pub, dict) else None) or cfg.api_base_url)
     deleted = 0
-    for p in posts:
-        pid = p.get("postId") or p.get("id")
-        if pid is not None:
-            try:
-                await cms_client.delete_post(cfg.api_base_url, api_token, int(pid))
-                deleted += 1
-            except CmsApiError:
-                pass
+
+    if provider == "ttc_cms":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC CMS.")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_ttc = ttc_cms_client or get_ttc_cms_client()
+        for p in posts:
+            pid = p.get("postId") or p.get("id")
+            if pid is not None:
+                try:
+                    await client_ttc.delete_post(target_url, cfg.cms_login_email, password, int(pid))
+                    deleted += 1
+                except CmsApiError:
+                    pass
+    elif provider == "ttc_studio":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC Studio.")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_st = ttc_studio_client or get_ttc_studio_client()
+        domain_id = str(pub.get("target_site_id") or cfg.cms_target_site_id or "")
+        article_ids = [int(p["postId"]) for p in posts if p.get("postId") is not None]
+        if domain_id and article_ids:
+            deleted = await client_st.delete_articles(
+                target_url, cfg.cms_login_email, password, domain_id=domain_id, article_ids=article_ids
+            )
+    else:
+        if not cfg.encrypted_api_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình CMS API Token."
+            )
+        api_token = decrypt_secret(cfg.encrypted_api_token)
+        for p in posts:
+            pid = p.get("postId") or p.get("id")
+            if pid is not None:
+                try:
+                    await cms_client.delete_post(cfg.api_base_url, api_token, int(pid))
+                    deleted += 1
+                except CmsApiError:
+                    pass
 
     story.status = "ready"
     story.cms_series_id = None
@@ -1431,6 +1908,21 @@ def get_story_compact_result(db: Session, story_id: int) -> StoryScrapeAndPublis
 
 def require_cms_token_configured(db: Session) -> None:
     cfg = ensure_story_config(db)
+    provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    if provider == "ttc_cms":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa cấu hình Email / Mật khẩu cho TTC CMS Site con. Hãy mở Cài đặt CMS trước.",
+            )
+        return
+    if provider == "ttc_studio":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password or not cfg.cms_target_site_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa cấu hình đầy đủ tài khoản và Website đích TTC Studio. Hãy mở Cài đặt CMS trước.",
+            )
+        return
     if not cfg.encrypted_api_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1444,6 +1936,8 @@ async def run_scrape_and_publish_job_by_id(
     fetcher: StoryHttpFetcher,
     cms_client: CmsApiClient,
     *,
+    ttc_cms_client: TtcCmsClient | None = None,
+    ttc_studio_client: TtcStudioClient | None = None,
     session_factory: sessionmaker | None = None,
     raise_on_error: bool = False,
     source_mode: str = "manual",
@@ -1486,7 +1980,14 @@ async def run_scrape_and_publish_job_by_id(
             upload_images_to_cdn=payload.upload_images_to_cdn,
         )
         try:
-            await publish_story(db, story_id, publish_req, cms_client)
+            await publish_story(
+                db,
+                story_id,
+                publish_req,
+                cms_client,
+                ttc_cms_client,
+                ttc_studio_client,
+            )
         except HTTPException as exc:
             if raise_on_error:
                 raise

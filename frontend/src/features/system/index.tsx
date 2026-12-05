@@ -29,7 +29,20 @@ import { APP_BRAND_NAME } from "../../shared/brand";
 import { formatFileSize } from "../../shared/components/media";
 import type { UpdaterStatus } from "../../shared/types/desktop";
 import { fetchAutoPostSettings, updateAutoPostSettings } from "../autopost/api";
-import { fetchStoryConfig, updateStoryConfig } from "../media/components/story/api";
+import {
+  connectCmsMetadata,
+  fetchStoryConfig,
+  updateStoryConfig,
+} from "../media/components/story/api";
+import {
+  CMS_PROVIDER_OPTIONS,
+  formatCmsTargetBadge,
+  isStoryCmsConfigured,
+  type CmsProvider,
+  type CmsPublishStatus,
+  type CmsStudioChapterMode,
+  type CmsTargetSite,
+} from "../media/components/story/types";
 import { clearSystemCache, fetchSystemSettings, updateSystemSettings } from "./api";
 
 export interface SystemOverviewUpdaterProps {
@@ -78,12 +91,22 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
   const [opDirty, setOpDirty] = useState(false);
 
   // CMS story publishing config state
+  const [cmsProvider, setCmsProvider] = useState<CmsProvider>("feji");
   const [cmsApiBaseUrl, setCmsApiBaseUrl] = useState<string>("");
   const [cmsWebsiteDomain, setCmsWebsiteDomain] = useState<string>("");
   const [cmsApiTokenInput, setCmsApiTokenInput] = useState<string>("");
   const [cmsEditingToken, setCmsEditingToken] = useState<boolean>(false);
   const [cmsShowToken, setCmsShowToken] = useState<boolean>(false);
   const [cmsClearToken, setCmsClearToken] = useState<boolean>(false);
+  const [cmsLoginEmail, setCmsLoginEmail] = useState<string>("");
+  const [cmsPasswordInput, setCmsPasswordInput] = useState<string>("");
+  const [cmsEditingPassword, setCmsEditingPassword] = useState<boolean>(false);
+  const [cmsShowPassword, setCmsShowPassword] = useState<boolean>(false);
+  const [cmsClearPassword, setCmsClearPassword] = useState<boolean>(false);
+  const [cmsTargetSiteId, setCmsTargetSiteId] = useState<string>("");
+  const [cmsPublishStatus, setCmsPublishStatus] = useState<CmsPublishStatus>("published");
+  const [cmsChapterMode, setCmsChapterMode] = useState<CmsStudioChapterMode>("per_chapter_linked");
+  const [cmsSites, setCmsSites] = useState<CmsTargetSite[]>([]);
   const [cmsDirty, setCmsDirty] = useState<boolean>(false);
 
   useEffect(() => {
@@ -109,9 +132,15 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
   useEffect(() => {
     const c = storyConfigQuery.data;
     if (c && !cmsDirty) {
+      setCmsProvider(c.cms_provider ?? "feji");
       setCmsApiBaseUrl(c.api_base_url);
       setCmsWebsiteDomain(c.website_domain ?? "");
       setCmsEditingToken(!c.has_api_token);
+      setCmsLoginEmail(c.cms_login_email ?? "");
+      setCmsEditingPassword(!c.has_cms_password);
+      setCmsTargetSiteId(c.cms_target_site_id ?? "");
+      setCmsPublishStatus(c.cms_publish_status ?? "published");
+      setCmsChapterMode(c.cms_studio_chapter_mode ?? "per_chapter_linked");
     }
   }, [storyConfigQuery.data, cmsDirty]);
 
@@ -169,31 +198,85 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
     },
   });
 
+  const buildCmsUpdatePayload = () => ({
+    cms_provider: cmsProvider,
+    api_base_url: cmsApiBaseUrl.trim(),
+    website_domain: cmsWebsiteDomain.trim() || null,
+    api_token: cmsClearToken ? undefined : cmsApiTokenInput.trim() || undefined,
+    clear_api_token: cmsClearToken || undefined,
+    cms_login_email: cmsLoginEmail.trim() || null,
+    cms_password: cmsClearPassword ? undefined : cmsPasswordInput.trim() || undefined,
+    clear_cms_password: cmsClearPassword || undefined,
+    cms_target_site_id: cmsTargetSiteId.trim() || null,
+    cms_publish_status: cmsPublishStatus,
+    cms_studio_chapter_mode: cmsChapterMode,
+  });
+
   const saveCmsMutation = useMutation({
-    mutationFn: () =>
-      updateStoryConfig({
-        api_base_url: cmsApiBaseUrl.trim(),
-        website_domain: cmsWebsiteDomain.trim() || null,
-        api_token: cmsClearToken ? undefined : cmsApiTokenInput.trim() || undefined,
-        clear_api_token: cmsClearToken || undefined,
-      }),
+    mutationFn: () => updateStoryConfig(buildCmsUpdatePayload()),
     onSuccess: (updated) => {
       setCmsDirty(false);
       setCmsApiTokenInput("");
       setCmsClearToken(false);
       setCmsEditingToken(!updated.has_api_token);
+      setCmsPasswordInput("");
+      setCmsClearPassword(false);
+      setCmsEditingPassword(!updated.has_cms_password);
       queryClient.setQueryData(["story-config"], updated);
       setBanner({
         tone: "ok",
-        text: updated.has_api_token
-          ? `Đã lưu cấu hình CMS (${updated.website_domain || updated.api_base_url}) · Token: ${updated.masked_api_token}.`
-          : "Đã lưu cấu hình CMS (chưa có CMS API Token).",
+        text: `Đã lưu cấu hình CMS (${formatCmsTargetBadge(updated)}).`,
       });
     },
     onError: (err: Error) => {
       setBanner({ tone: "error", text: err.message });
     },
   });
+
+  const testCmsConnectMutation = useMutation({
+    mutationFn: async () => {
+      const saved = await updateStoryConfig(buildCmsUpdatePayload());
+      queryClient.setQueryData(["story-config"], saved);
+      return connectCmsMetadata();
+    },
+    onSuccess: (meta) => {
+      setCmsDirty(false);
+      setCmsPasswordInput("");
+      setCmsEditingPassword(false);
+      if (meta.sites?.length) {
+        setCmsSites(meta.sites);
+        const chosen = meta.selected_site_id || cmsTargetSiteId || meta.sites[0].id;
+        setCmsTargetSiteId(chosen);
+        const matched = meta.sites.find((s) => s.id === chosen);
+        if (matched?.domain) setCmsWebsiteDomain(matched.domain);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["story-config"] });
+      setBanner({
+        tone: "ok",
+        text:
+          cmsProvider === "ttc_studio"
+            ? `Kết nối TTC Studio OK: tải được ${meta.sites.length} website con.`
+            : `Kết nối CMS OK: tải được ${meta.categories.length} danh mục.`,
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
+    },
+  });
+
+  const handleCmsProviderSwitch = (next: CmsProvider) => {
+    setCmsProvider(next);
+    setCmsDirty(true);
+    const knownDefaults = CMS_PROVIDER_OPTIONS.map((o) => o.defaultUrl);
+    const trimmed = cmsApiBaseUrl.trim();
+    const nextDef = CMS_PROVIDER_OPTIONS.find((o) => o.id === next)?.defaultUrl ?? "";
+    if (!trimmed || knownDefaults.some((d) => trimmed === d || trimmed === d.replace(/\/api$/, ""))) {
+      setCmsApiBaseUrl(nextDef);
+      if (next === "ttc_cms") setCmsWebsiteDomain("vmstoryav.teasy.live");
+      else if (next === "feji") setCmsWebsiteDomain("vmteasyaz.feji.io");
+      else if (next === "ttc_studio") setCmsWebsiteDomain("");
+    }
+  };
 
   const openFolder = async (folderPath: string | undefined, label: string) => {
     if (!folderPath) return;
@@ -652,33 +735,64 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
         </div>
       </section>
 
-      {/* Section 3b: CMS API & Token Configuration */}
+      {/* Section 3b: Multi-CMS Configuration */}
       <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-white">
               <KeyRound className="h-4 w-4 text-emerald-400" />
-              Cấu hình CMS đăng truyện &amp; API Token
+              Cấu hình Site CMS đăng truyện &amp; Xác thực
             </h2>
             <p className="mt-1 text-xs text-zinc-400">
-              Hiển thị trạng thái CMS API Token đã lưu và cho phép chỉnh sửa nhanh site đích đăng truyện.
+              Chọn hệ thống CMS đích (API Feji, Site con TTC CMS /admin hoặc Cổng TTC Studio) — áp dụng cho cả Cào tay và Auto Reels.
             </p>
           </div>
-          {storyConfigQuery.data?.has_api_token && storyConfigQuery.data.masked_api_token ? (
+          {isStoryCmsConfigured(storyConfigQuery.data) ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
-              CMS API Token (Đã lưu: {storyConfigQuery.data.masked_api_token})
+              {formatCmsTargetBadge(storyConfigQuery.data)}
+              {storyConfigQuery.data?.cms_provider === "feji" && storyConfigQuery.data.masked_api_token
+                ? ` · Token: ${storyConfigQuery.data.masked_api_token}`
+                : ""}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300">
-              Chưa lưu CMS API Token
+              Chưa hoàn tất thông tin kết nối CMS
             </span>
           )}
         </div>
 
+        {/* 3 Provider Selector Cards with site notes */}
+        <div className="mt-4 grid gap-2.5 sm:grid-cols-3">
+          {CMS_PROVIDER_OPTIONS.map((opt) => {
+            const active = cmsProvider === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleCmsProviderSwitch(opt.id)}
+                className={`flex flex-col rounded-xl border p-3 text-left transition ${
+                  active
+                    ? "border-indigo-500 bg-indigo-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <span className="text-xs font-semibold">{opt.label}</span>
+                <span className="mt-1 text-[11px] leading-snug text-zinc-400">{opt.siteNote}</span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="mt-4 grid gap-4 sm:grid-cols-2">
           <label className="block space-y-1.5">
-            <span className="text-xs text-zinc-300">CMS API Base URL</span>
+            <span className="text-xs text-zinc-300">
+              {cmsProvider === "feji"
+                ? "CMS API Base URL"
+                : cmsProvider === "ttc_studio"
+                  ? "URL Cổng TTC Studio"
+                  : "URL Site TTC CMS"}
+            </span>
             <input
               type="url"
               value={cmsApiBaseUrl}
@@ -686,7 +800,7 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
                 setCmsApiBaseUrl(e.target.value);
                 setCmsDirty(true);
               }}
-              placeholder="https://api.example.com"
+              placeholder={CMS_PROVIDER_OPTIONS.find((o) => o.id === cmsProvider)?.defaultUrl}
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
             />
           </label>
@@ -694,7 +808,9 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
           <label className="block space-y-1.5">
             <span className="flex items-center gap-1.5 text-xs text-zinc-300">
               <Globe className="h-3.5 w-3.5 text-zinc-400" />
-              Site CMS đích (Website Domain)
+              {cmsProvider === "ttc_studio"
+                ? "Domain Website đích (zaply.live)"
+                : "Site CMS đích (Website Domain)"}
             </span>
             <input
               type="text"
@@ -703,12 +819,19 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
                 setCmsWebsiteDomain(e.target.value);
                 setCmsDirty(true);
               }}
-              placeholder="https://vmteasyaz.feji.io"
+              placeholder={
+                cmsProvider === "ttc_cms"
+                  ? "vmstoryav.teasy.live"
+                  : cmsProvider === "ttc_studio"
+                    ? "dailydramaca.zaply.live"
+                    : "vmteasyaz.feji.io"
+              }
               className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
             />
           </label>
         </div>
 
+        {cmsProvider === "feji" ? (
         <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-medium text-zinc-200">
@@ -798,6 +921,195 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
             </div>
           )}
         </div>
+        ) : (
+          <div className="mt-4 space-y-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="text-xs text-zinc-300">
+                  Email đăng nhập {cmsProvider === "ttc_studio" ? "TTC Studio" : "TTC CMS (/admin)"}
+                </span>
+                <input
+                  type="email"
+                  value={cmsLoginEmail}
+                  onChange={(e) => {
+                    setCmsLoginEmail(e.target.value);
+                    setCmsDirty(true);
+                  }}
+                  placeholder={
+                    cmsProvider === "ttc_studio"
+                      ? "nghiep6688@ttcnetwork.site"
+                      : "vinhmai@teasy.live"
+                  }
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-zinc-300">
+                    Mật khẩu{" "}
+                    {storyConfigQuery.data?.has_cms_password && storyConfigQuery.data.masked_cms_password && (
+                      <span className="ml-1 font-mono text-emerald-300">
+                        (Đã lưu: {storyConfigQuery.data.masked_cms_password})
+                      </span>
+                    )}
+                  </span>
+                  {storyConfigQuery.data?.has_cms_password && !cmsClearPassword && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCmsEditingPassword((p) => !p);
+                          setCmsDirty(true);
+                          if (cmsEditingPassword) setCmsPasswordInput("");
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-200 hover:bg-indigo-500/25"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        {cmsEditingPassword ? "Đóng" : "Chỉnh sửa"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCmsClearPassword(true);
+                          setCmsEditingPassword(false);
+                          setCmsPasswordInput("");
+                          setCmsDirty(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Xóa
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {cmsClearPassword ? (
+                  <div className="mt-1.5 flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                    <span>Mật khẩu sẽ bị xóa khi bấm Lưu.</span>
+                    <button
+                      type="button"
+                      onClick={() => setCmsClearPassword(false)}
+                      className="underline"
+                    >
+                      Hoàn tác
+                    </button>
+                  </div>
+                ) : cmsEditingPassword ? (
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <input
+                      type={cmsShowPassword ? "text" : "password"}
+                      value={cmsPasswordInput}
+                      onChange={(e) => {
+                        setCmsPasswordInput(e.target.value);
+                        setCmsDirty(true);
+                      }}
+                      placeholder="Nhập mật khẩu..."
+                      className="w-full rounded-lg border border-indigo-500/60 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setCmsShowPassword((p) => !p)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-700"
+                    >
+                      {cmsShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      {cmsShowPassword ? "Ẩn" : "Hiện"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 font-mono text-xs text-zinc-300">
+                    {storyConfigQuery.data?.masked_cms_password || "Chưa lưu mật khẩu"}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {cmsProvider === "ttc_studio" && (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1.5">
+                  <span className="text-xs text-zinc-300">Website đích trên TTC Studio</span>
+                  {cmsSites.length > 0 ? (
+                    <select
+                      value={cmsTargetSiteId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setCmsTargetSiteId(id);
+                        setCmsDirty(true);
+                        const m = cmsSites.find((s) => s.id === id);
+                        if (m?.domain) setCmsWebsiteDomain(m.domain);
+                      }}
+                      className="w-full rounded-lg border border-indigo-500/50 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-400 focus:outline-none"
+                    >
+                      {cmsSites.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={cmsTargetSiteId}
+                      onChange={(e) => {
+                        setCmsTargetSiteId(e.target.value);
+                        setCmsDirty(true);
+                      }}
+                      placeholder="VD: 34 (bấm Kết nối để tải danh sách site)"
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                    />
+                  )}
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs text-zinc-300">Chế độ đăng chương (TTC Studio)</span>
+                  <select
+                    value={cmsChapterMode}
+                    onChange={(e) => {
+                      setCmsChapterMode(e.target.value as CmsStudioChapterMode);
+                      setCmsDirty(true);
+                    }}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="per_chapter_linked">1 bài / 1 chương + Tự nối Chapter Links</option>
+                    <option value="single_post">Gộp 1 bài duy nhất</option>
+                  </select>
+                </label>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-zinc-300">
+                <span>Trạng thái khi đăng:</span>
+                <select
+                  value={cmsPublishStatus}
+                  onChange={(e) => {
+                    setCmsPublishStatus(e.target.value as CmsPublishStatus);
+                    setCmsDirty(true);
+                  }}
+                  className="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="published">PUBLISHED — Công khai &amp; lấy link ngay</option>
+                  <option value="draft">DRAFT — Lưu nháp</option>
+                </select>
+              </label>
+
+              <button
+                type="button"
+                disabled={testCmsConnectMutation.isPending || !cmsApiBaseUrl.trim()}
+                onClick={() => testCmsConnectMutation.mutate()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${testCmsConnectMutation.isPending ? "animate-spin" : ""}`}
+                />
+                {cmsProvider === "ttc_studio"
+                  ? "Lưu & Tải danh sách Website"
+                  : "Lưu & Kiểm tra đăng nhập"}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="mt-4 flex justify-end">
           <button

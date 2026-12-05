@@ -25,6 +25,8 @@ from app.modules.stories.schemas import (
 )
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.stories.sheets_issues_client import IssueSheetClient, get_issue_sheet_client
+from app.modules.stories.ttc_cms_client import TtcCmsClient, get_ttc_cms_client
+from app.modules.stories.ttc_studio_client import TtcStudioClient, get_ttc_studio_client
 
 router = APIRouter(prefix="/stories", tags=["Story Scraper & CMS"])
 
@@ -48,8 +50,12 @@ def patch_config(
 async def post_cms_connect(
     db: Session = Depends(get_db),
     cms_client: CmsApiClient = Depends(get_cms_client),
+    ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
+    ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
 ) -> CmsMetadataOut:
-    return await service.connect_cms_metadata(db, cms_client)
+    return await service.connect_cms_metadata(
+        db, cms_client, ttc_cms_client, ttc_studio_client
+    )
 
 
 @router.get("/site-profiles", response_model=list[SiteProfileOut])
@@ -144,6 +150,8 @@ async def post_scrape_and_publish_story(
     db: Session = Depends(get_db),
     fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
     cms_client: CmsApiClient = Depends(get_cms_client),
+    ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
+    ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
 ) -> StoryScrapeAndPublishOut:
     service.require_cms_token_configured(db)
     scrape_req = StoryScrapeRequest(
@@ -162,6 +170,8 @@ async def post_scrape_and_publish_story(
                 payload,
                 fetcher,
                 cms_client,
+                ttc_cms_client=ttc_cms_client,
+                ttc_studio_client=ttc_studio_client,
                 raise_on_error=False,
             )
         )
@@ -175,6 +185,8 @@ async def post_scrape_and_publish_story(
         payload,
         fetcher,
         cms_client,
+        ttc_cms_client=ttc_cms_client,
+        ttc_studio_client=ttc_studio_client,
         session_factory=inline_factory,
         raise_on_error=True,
     )
@@ -217,8 +229,12 @@ async def post_publish_story(
     payload: StoryPublishRequest,
     db: Session = Depends(get_db),
     cms_client: CmsApiClient = Depends(get_cms_client),
+    ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
+    ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
 ) -> StoryPublishResultOut:
-    return await service.publish_story(db, story_id, payload, cms_client)
+    return await service.publish_story(
+        db, story_id, payload, cms_client, ttc_cms_client, ttc_studio_client
+    )
 
 
 @router.post("/{story_id}/verify", response_model=StoryPublishResultOut)
@@ -226,8 +242,12 @@ async def post_verify_story(
     story_id: int,
     db: Session = Depends(get_db),
     cms_client: CmsApiClient = Depends(get_cms_client),
+    ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
+    ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
 ) -> StoryPublishResultOut:
-    return await service.verify_story_publication(db, story_id, cms_client)
+    return await service.verify_story_publication(
+        db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+    )
 
 
 @router.post("/{story_id}/unpublish", response_model=StoryUnpublishOut)
@@ -235,5 +255,9 @@ async def post_unpublish_story(
     story_id: int,
     db: Session = Depends(get_db),
     cms_client: CmsApiClient = Depends(get_cms_client),
+    ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
+    ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
 ) -> StoryUnpublishOut:
-    return await service.unpublish_story(db, story_id, cms_client)
+    return await service.unpublish_story(
+        db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+    )

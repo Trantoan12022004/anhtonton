@@ -19,6 +19,8 @@ from app.modules.stories.sheets_issues_client import (
     get_issue_sheet_client,
     normalize_sheet_item,
 )
+from app.modules.stories.ttc_cms_client import get_ttc_cms_client
+from app.modules.stories.ttc_studio_client import get_ttc_studio_client
 
 
 class FakeFetcher:
@@ -197,10 +199,91 @@ class FakeCmsClient:
         return f"https://cdn.igallery.blog/{website}/{local_path.name}"
 
 
+class FakeTtcCmsClient:
+    def __init__(self) -> None:
+        self.created_posts: list[dict[str, Any]] = []
+        self.deleted_ids: list[int] = []
+
+    async def fetch_metadata(self, site_url: str, email: str, password: str):
+        return {"categories": [{"id": 7, "name": "Drama Us No 1"}], "tags": [], "series": [], "sites": []}
+
+    async def create_story_post(self, site_url: str, email: str, password: str, **kwargs: Any):
+        pid = 2311 + len(self.created_posts)
+        slug = "teasy-merged-story-abc1"
+        rec = {
+            "postId": pid,
+            "slug": slug,
+            "link": f"https://vmstoryav.teasy.live/story/{slug}",
+            "status": "PUBLISHED" if kwargs.get("status_value") != "draft" else "DRAFT",
+            "title": kwargs.get("title"),
+            "body_html": kwargs.get("body_html"),
+            "excerpt": kwargs.get("excerpt"),
+        }
+        self.created_posts.append(rec)
+        return rec
+
+    async def verify_post(self, site_url: str, email: str, password: str, post_id: int, public_url: str, *, expect_published: bool = True):
+        return True, []
+
+    async def delete_post(self, site_url: str, email: str, password: str, post_id: int) -> None:
+        self.deleted_ids.append(post_id)
+
+
+class FakeTtcStudioClient:
+    def __init__(self) -> None:
+        self.published_calls: list[dict[str, Any]] = []
+        self.deleted_batches: list[list[int]] = []
+
+    async def fetch_metadata(self, portal_url: str, email: str, password: str, *, target_site_id: str | None = None):
+        sites = [
+            {"id": "34", "name": "dailydramaca Drama US · dailydramaca.zaply.live", "domain": "dailydramaca.zaply.live"},
+            {"id": "31", "name": "dailydramaus Drama US · dailydramaus.zaply.live", "domain": "dailydramaus.zaply.live"},
+        ]
+        return {
+            "categories": [{"id": 12, "name": "Drama US"}],
+            "tags": [],
+            "series": [],
+            "sites": sites,
+            "selected_site_id": target_site_id or "34",
+        }
+
+    async def publish_story(self, portal_url: str, email: str, password: str, **kwargs: Any):
+        self.published_calls.append(kwargs)
+        chapters = kwargs.get("chapters") or []
+        posts = []
+        for idx, _ch in enumerate(chapters, start=1):
+            aid = 420000 + idx
+            slug = f"chapter-{idx}-studio-novel"
+            posts.append(
+                {
+                    "postId": aid,
+                    "slug": slug,
+                    "title": f"Chapter {idx} — {kwargs.get('story_title')}",
+                    "link": f"https://dailydramaca.zaply.live/{aid}-{slug}",
+                }
+            )
+        return {
+            "posts": posts,
+            "first_chapter_url": posts[0]["link"] if posts else None,
+            "target_host": "dailydramaca.zaply.live",
+            "linked_chapters": len(posts) >= 2,
+            "link_warning": None,
+        }
+
+    async def verify_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, posts: list[dict[str, Any]], expect_published: bool = True):
+        return True, []
+
+    async def delete_articles(self, portal_url: str, email: str, password: str, *, domain_id: str, article_ids: list[int]) -> int:
+        self.deleted_batches.append(article_ids)
+        return len(article_ids)
+
+
 def _build_test_client(
     fetcher: FakeFetcher,
     cms: FakeCmsClient,
     sheet_client: FakeIssueSheetClient | None = None,
+    ttc_cms_client: FakeTtcCmsClient | None = None,
+    ttc_studio_client: FakeTtcStudioClient | None = None,
 ):
     engine = create_engine(
         "sqlite://",
@@ -218,10 +301,14 @@ def _build_test_client(
             db.close()
 
     sheet = sheet_client or FakeIssueSheetClient()
+    ttc_cms = ttc_cms_client or FakeTtcCmsClient()
+    ttc_studio = ttc_studio_client or FakeTtcStudioClient()
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_story_fetcher] = lambda: fetcher
     app.dependency_overrides[get_cms_client] = lambda: cms
     app.dependency_overrides[get_issue_sheet_client] = lambda: sheet
+    app.dependency_overrides[get_ttc_cms_client] = lambda: ttc_cms
+    app.dependency_overrides[get_ttc_studio_client] = lambda: ttc_studio
     return TestClient(app), TestingSessionLocal
 
 
@@ -1676,5 +1763,174 @@ def test_cms_slug_200_char_suffix_and_422_retry_on_series_and_posts(tmp_path: Pa
             assert cms.created_series_calls[0]["slug"].endswith("-2")
             assert cms.created_series_calls[0]["title"] == "Collision Novel"
             assert cms.created_post_payloads[0]["permalink"].endswith("-2")
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ttc_cms_config_connect_publish_verify_and_unpublish(tmp_path: Path):
+    base = "https://ttc-src.example/book"
+    pages = {
+        f"{base}/chapter-1": f"""
+            <html><head><meta property="og:title" content="Teasy Merging Story" /></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">Teasy Merging Story</a></nav>
+            <article class="story-article"><h1>Chapter 1: Beginning</h1>
+            <p>I stood in front of the entire boardroom when the envelope hit the polished mahogany table.</p>
+            <p>Everyone stopped whispering and stared at the signatures printed across the bottom page.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            </body></html>
+        """,
+        f"{base}/chapter-2": f"""
+            <html><head><title>Teasy Merging Story</title></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">Teasy Merging Story</a></nav>
+            <article class="story-article"><h1>Chapter 2: Climax</h1>
+            <p>Opening scene of chapter two with enough narrative details to pass clean extraction.</p>
+            <p>Closing paragraph of chapter two as the truth finally came out before the guests.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            </body></html>
+        """,
+    }
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    ttc_cms = FakeTtcCmsClient()
+    client, _ = _build_test_client(fetcher, cms, ttc_cms_client=ttc_cms)
+
+    try:
+        with client:
+            cfg_res = client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "cms_provider": "ttc_cms",
+                    "api_base_url": "https://vmstoryav.teasy.live/admin/posts",
+                    "cms_login_email": "vinhmai@teasy.live",
+                    "cms_password": "SecretPassword123!",
+                    "cms_publish_status": "published",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            assert cfg_res.status_code == 200, cfg_res.text
+            cfg_data = cfg_res.json()
+            assert cfg_data["cms_provider"] == "ttc_cms"
+            assert cfg_data["api_base_url"] == "https://vmstoryav.teasy.live"
+            assert cfg_data["website_domain"] == "vmstoryav.teasy.live"
+            assert cfg_data["has_cms_password"] is True
+            assert "SecretPassword123!" not in cfg_res.text
+
+            conn = client.post("/api/v1/stories/cms/connect")
+            assert conn.status_code == 200, conn.text
+            assert conn.json()["cms_provider"] == "ttc_cms"
+            assert conn.json()["categories"][0]["name"] == "Drama Us No 1"
+
+            s_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": f"{base}/chapter-1", "delay_seconds": 0.0},
+            )
+            assert s_res.status_code == 202
+            story_id = s_res.json()["id"]
+
+            pub_res = client.post(f"/api/v1/stories/{story_id}/publish", json={"category_id": 7})
+            assert pub_res.status_code == 200, pub_res.text
+            pub_data = pub_res.json()
+            assert pub_data["verified"] is True
+            assert pub_data["published_post_count"] == 1
+            assert pub_data["first_chapter_url"] == "https://vmstoryav.teasy.live/story/teasy-merged-story-abc1"
+            assert "Chapter 1: Beginning" in (ttc_cms.created_posts[0]["body_html"] or "")
+            assert "Chapter 2: Climax" in (ttc_cms.created_posts[0]["body_html"] or "")
+
+            ver_res = client.post(f"/api/v1/stories/{story_id}/verify")
+            assert ver_res.status_code == 200
+            assert ver_res.json()["verified"] is True
+
+            unpub_res = client.post(f"/api/v1/stories/{story_id}/unpublish")
+            assert unpub_res.status_code == 200
+            assert unpub_res.json()["deleted_posts_count"] == 1
+            assert ttc_cms.deleted_ids == [2311]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ttc_studio_config_connect_per_chapter_publish_and_unpublish(tmp_path: Path):
+    base = "https://studio-src.example/book"
+    pages = {
+        f"{base}/chapter-1": f"""
+            <html><head><meta property="og:title" content="Studio Multi Chapter Novel" /></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">Studio Multi Chapter Novel</a></nav>
+            <article class="story-article"><h1>Chapter 1</h1>
+            <p>Chapter one narrative paragraph with sufficient words for clean scraping and splitting.</p>
+            <p>More plot details inside chapter one as the main character walked into the mansion.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            </body></html>
+        """,
+        f"{base}/chapter-2": f"""
+            <html><head><title>Studio Multi Chapter Novel</title></head>
+            <body>
+            <nav class="breadcrumb"><a href="{base}">Studio Multi Chapter Novel</a></nav>
+            <article class="story-article"><h1>Chapter 2</h1>
+            <p>Chapter two narrative paragraph with sufficient words for extraction on the second page.</p>
+            <p>Ending paragraph of chapter two concluding the test story cleanly.</p>
+            </article>
+            <a href="{base}/chapter-1">Chapter 1</a>
+            <a href="{base}/chapter-2">Chapter 2</a>
+            </body></html>
+        """,
+    }
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    ttc_studio = FakeTtcStudioClient()
+    client, _ = _build_test_client(fetcher, cms, ttc_studio_client=ttc_studio)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "cms_provider": "ttc_studio",
+                    "api_base_url": "https://cms.ttcnetwork.site/partner/docs",
+                    "cms_login_email": "nghiep6688@ttcnetwork.site",
+                    "cms_password": "StudioPassword99!",
+                    "cms_publish_status": "published",
+                    "cms_studio_chapter_mode": "per_chapter_linked",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            conn = client.post("/api/v1/stories/cms/connect")
+            assert conn.status_code == 200, conn.text
+            conn_data = conn.json()
+            assert conn_data["cms_provider"] == "ttc_studio"
+            assert len(conn_data["sites"]) == 2
+            assert conn_data["selected_site_id"] == "34"
+
+            s_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": f"{base}/chapter-1", "delay_seconds": 0.0},
+            )
+            assert s_res.status_code == 202
+            story_id = s_res.json()["id"]
+
+            pub_res = client.post(f"/api/v1/stories/{story_id}/publish", json={})
+            assert pub_res.status_code == 200, pub_res.text
+            pub_data = pub_res.json()
+            assert pub_data["verified"] is True
+            assert pub_data["published_post_count"] == 2
+            assert pub_data["first_chapter_url"] == "https://dailydramaca.zaply.live/420001-chapter-1-studio-novel"
+            assert ttc_studio.published_calls[0]["chapter_mode"] == "per_chapter_linked"
+            assert ttc_studio.published_calls[0]["status_value"] == "published"
+
+            unpub_res = client.post(f"/api/v1/stories/{story_id}/unpublish")
+            assert unpub_res.status_code == 200
+            assert unpub_res.json()["deleted_posts_count"] == 2
+            assert ttc_studio.deleted_batches == [[420001, 420002]]
     finally:
         app.dependency_overrides.clear()
