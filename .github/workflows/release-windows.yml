@@ -210,15 +210,17 @@ jobs:
               if (-not $cfg.cms_provider) {
                 throw "Missing cms_provider from /api/v1/stories/config"
               }
-              $flts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/filters" -TimeoutSec 30)
-              $prts = @(Invoke-RestMethod -Uri "http://127.0.0.1:18765/api/v1/studio/presets" -TimeoutSec 30)
-              if ($flts.Count -lt 12) {
-                throw "Expected >= 12 bundled+builtin studio filters, got $($flts.Count)"
+              $fltsJson = (Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/v1/studio/filters" -TimeoutSec 30).Content
+              $prtsJson = (Invoke-WebRequest -Uri "http://127.0.0.1:18765/api/v1/studio/presets" -TimeoutSec 30).Content
+              $fltsCount = [System.Text.Json.JsonDocument]::Parse($fltsJson).RootElement.GetArrayLength()
+              $prtsCount = [System.Text.Json.JsonDocument]::Parse($prtsJson).RootElement.GetArrayLength()
+              if ($fltsCount -lt 12) {
+                throw "Expected >= 12 bundled+builtin studio filters, got $fltsCount"
               }
-              if ($prts.Count -lt 3) {
-                throw "Expected >= 3 bundled studio presets, got $($prts.Count)"
+              if ($prtsCount -lt 3) {
+                throw "Expected >= 3 bundled studio presets, got $prtsCount"
               }
-              Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider), filters=$($flts.Count), presets=$($prts.Count)"
+              Write-Host "CI Backend Smoke Test PASSED: v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider), filters=$fltsCount, presets=$prtsCount"
             } catch {
               $logFile = Join-Path $tmpApp "logs\backend.log"
               if (Test-Path $logFile) { Get-Content $logFile -Tail 60 }
