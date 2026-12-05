@@ -151,6 +151,16 @@ def build_seo_metadata(title: str, chapters: list[dict[str, Any]]) -> dict[str, 
     }
 
 
+def build_suffixed_slug(base_slug: str, suffix_tag: str) -> str:
+    """Append a collision suffix while respecting CMS_MAX_SLUG_LEN so truncation never drops the suffix."""
+    clean_base = re.sub(r"[^a-z0-9-]+", "-", (base_slug or "").lower()).strip("-") or "story"
+    clean_tag = re.sub(r"[^a-z0-9-]+", "-", (suffix_tag or "").lower()).strip("-") or "2"
+    suffix = f"-{clean_tag}"
+    max_base = max(8, CMS_MAX_SLUG_LEN - len(suffix))
+    trimmed = clean_base[:max_base].strip("-") or "story"
+    return f"{trimmed}{suffix}"[:CMS_MAX_SLUG_LEN].strip("-")
+
+
 def choose_unique_series_name_and_slug(
     desired_title: str,
     existing_series: list[dict[str, Any]],
@@ -159,20 +169,53 @@ def choose_unique_series_name_and_slug(
     existing_slugs = {str(s.get("slug") or "").strip().lower() for s in existing_series if s.get("slug")}
 
     base_title = truncate_cms_text(desired_title, CMS_MAX_TITLE_LEN) or "Untitled Story"
-    base_slug = slugify(base_title)
+    base_slug = slugify(base_title)[:CMS_MAX_SLUG_LEN].strip("-") or "story"
 
-    if _normalize_compare(base_title) not in existing_names and base_slug not in existing_slugs:
+    name_taken = _normalize_compare(base_title) in existing_names
+    slug_taken = base_slug in existing_slugs
+    if not name_taken and not slug_taken:
         return base_title, base_slug
 
     suffix = 2
     while True:
-        suffix_text = f" ({suffix})"
-        trimmed_base = truncate_cms_text(base_title, CMS_MAX_FIELD_LEN - len(suffix_text))
-        cand_title = f"{trimmed_base}{suffix_text}"
-        cand_slug = f"{base_slug}-{suffix}"
-        if _normalize_compare(cand_title) not in existing_names and cand_slug not in existing_slugs:
+        if name_taken:
+            suffix_text = f" ({suffix})"
+            trimmed_base = truncate_cms_text(base_title, CMS_MAX_FIELD_LEN - len(suffix_text))
+            cand_title = f"{trimmed_base}{suffix_text}"
+        else:
+            cand_title = base_title
+        cand_slug = build_suffixed_slug(base_slug, str(suffix))
+        title_ok = (not name_taken) or (_normalize_compare(cand_title) not in existing_names)
+        if title_ok and cand_slug not in existing_slugs:
             return cand_title, cand_slug
         suffix += 1
+
+
+def classify_cms_collision(exc: CmsApiError) -> tuple[bool, bool]:
+    """Return (is_slug_collision, is_title_collision) for HTTP 422 duplicate errors."""
+    if exc.status_code != 422:
+        return False, False
+    msg = (exc.message or "").lower()
+    has_dup_word = any(
+        kw in msg
+        for kw in (
+            "already been taken",
+            "duplicate",
+            "tồn tại",
+            "unique",
+            "trùng",
+            "đã có",
+            "exists",
+        )
+    )
+    mentions_slug = "slug" in msg or "permalink" in msg
+    mentions_title = ("title:" in msg or "name:" in msg or "title " in msg or "name " in msg)
+    is_slug = mentions_slug or (has_dup_word and not mentions_title)
+    is_title = mentions_title and (has_dup_word or mentions_slug or True)
+    # If message explicitly complains only about slug/permalink, don't force title change
+    if mentions_slug and not mentions_title:
+        is_title = False
+    return is_slug, is_title
 
 
 class CmsApiClient:

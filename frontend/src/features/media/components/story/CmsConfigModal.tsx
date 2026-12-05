@@ -28,6 +28,9 @@ export function CmsConfigModal({
   const [apiBaseUrl, setApiBaseUrl] = useState(config.api_base_url);
   const [websiteDomain, setWebsiteDomain] = useState(config.website_domain ?? "");
   const [apiToken, setApiToken] = useState("");
+  const [isEditingApiToken, setIsEditingApiToken] = useState(!config.has_api_token);
+  const [showApiToken, setShowApiToken] = useState(false);
+  const [clearApiToken, setClearApiToken] = useState(false);
   const [uploadToken, setUploadToken] = useState("");
   const [defaultAuthor, setDefaultAuthor] = useState(config.default_author ?? "");
   const [storyOutputDir, setStoryOutputDir] = useState(config.story_output_dir);
@@ -57,7 +60,8 @@ export function CmsConfigModal({
     onSave({
       api_base_url: apiBaseUrl.trim(),
       website_domain: websiteDomain.trim() || null,
-      api_token: apiToken.trim() || undefined,
+      api_token: clearApiToken ? undefined : apiToken.trim() || undefined,
+      clear_api_token: clearApiToken || undefined,
       upload_token: uploadToken.trim() || undefined,
       default_author: defaultAuthor.trim() || null,
       story_output_dir: storyOutputDir.trim(),
@@ -120,20 +124,90 @@ export function CmsConfigModal({
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-medium text-zinc-300">
-                  CMS API Token {config.has_api_token && `(Đã lưu: ${config.masked_api_token})`}
-                </label>
-                <input
-                  type="password"
-                  value={apiToken}
-                  onChange={(e) => setApiToken(e.target.value)}
-                  placeholder={
-                    config.has_api_token
-                      ? "Để trống để giữ nguyên token đã lưu..."
-                      : "Dán Bearer API Token..."
-                  }
-                  className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
-                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    CMS API Token{" "}
+                    {config.has_api_token && config.masked_api_token ? (
+                      <span className="ml-1 inline-flex items-center rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
+                        (Đã lưu: {config.masked_api_token})
+                      </span>
+                    ) : (
+                      <span className="ml-1 text-[11px] text-amber-300">(Chưa cấu hình)</span>
+                    )}
+                  </label>
+                  {config.has_api_token && !clearApiToken && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingApiToken((prev) => !prev);
+                          if (isEditingApiToken) {
+                            setApiToken("");
+                          }
+                        }}
+                        className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200 hover:underline"
+                      >
+                        {isEditingApiToken ? "Hủy chỉnh sửa" : "Chỉnh sửa"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearApiToken(true);
+                          setIsEditingApiToken(false);
+                          setApiToken("");
+                        }}
+                        className="text-[11px] font-medium text-rose-300 hover:text-rose-200 hover:underline"
+                      >
+                        Xóa token
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {clearApiToken ? (
+                  <div className="mt-1.5 flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                    <span>Token hiện tại sẽ bị xóa khi bấm Lưu cấu hình.</span>
+                    <button
+                      type="button"
+                      onClick={() => setClearApiToken(false)}
+                      className="font-medium text-amber-100 underline hover:text-white"
+                    >
+                      Hoàn tác
+                    </button>
+                  </div>
+                ) : isEditingApiToken ? (
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <input
+                      type={showApiToken ? "text" : "password"}
+                      value={apiToken}
+                      onChange={(e) => setApiToken(e.target.value)}
+                      placeholder={
+                        config.has_api_token
+                          ? "Nhập CMS API Token mới (hoặc để trống để giữ nguyên)..."
+                          : "Dán Bearer API Token..."
+                      }
+                      className="w-full rounded-lg border border-indigo-500/60 bg-zinc-900 px-3 py-2 font-mono text-xs text-white focus:border-indigo-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiToken((prev) => !prev)}
+                      className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                    >
+                      {showApiToken ? "Ẩn" : "Hiện"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-1 flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/80 px-3 py-2 font-mono text-xs text-zinc-300">
+                    <span>{config.masked_api_token || "••••••••"}</span>
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingApiToken(true)}
+                      className="font-sans text-[11px] font-medium text-indigo-300 hover:text-indigo-200"
+                    >
+                      Đổi token
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div>

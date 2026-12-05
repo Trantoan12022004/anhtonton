@@ -25,12 +25,15 @@ import {
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
-import { fetchStoryConfig, fetchStorySiteIssues } from "../story/api";
+import {
+  createStorySiteIssue,
+  fetchStoryConfig,
+  fetchStorySiteIssues,
+} from "../story/api";
 import {
   ReportSiteIssueModal,
   type ReportSiteIssueDefaults,
 } from "../story/ReportSiteIssueModal";
-import { UnfixedSiteIssuesPill } from "../story/SiteIssuesPanel";
 import {
   deleteAutoPipelineJob,
   fetchAutoPipelineJobDetail,
@@ -115,6 +118,23 @@ export function AutoPipelineRunner({
     refetchInterval: 15000,
   });
   const unfixedSiteIssuesCount = siteIssuesSummaryQuery.data?.stats.unfixed ?? 0;
+
+  const quickReportMutation = useMutation({
+    mutationFn: createStorySiteIssue,
+    onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã gửi báo cáo lỗi lên Google Sheets cho site '${created.domain}'.`,
+      });
+    },
+    onError: (err: Error) => {
+      setBanner({
+        tone: "error",
+        text: err.message || "Không gửi được báo cáo lỗi lên Google Sheets.",
+      });
+    },
+  });
 
   useEffect(() => {
     if (storyConfigQuery.data && !translateTouched) {
@@ -405,7 +425,23 @@ export function AutoPipelineRunner({
 
         <div className="flex flex-wrap items-center gap-2">
           {onOpenSiteIssues && (
-            <UnfixedSiteIssuesPill count={unfixedSiteIssuesCount} onClick={onOpenSiteIssues} />
+            <button
+              type="button"
+              onClick={onOpenSiteIssues}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                unfixedSiteIssuesCount > 0
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Flag className="h-3.5 w-3.5 text-rose-400" />
+              Tab Báo lỗi
+              {unfixedSiteIssuesCount > 0 && (
+                <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  {unfixedSiteIssuesCount}
+                </span>
+              )}
+            </button>
           )}
           {onOpenContentTab && (
             <button
@@ -960,23 +996,60 @@ export function AutoPipelineRunner({
                           />
                         </div>
                         <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
-                        {item.error_message && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
-                            <span>
-                              <strong>Lỗi:</strong> {item.error_message}
-                            </span>
-                            {needsChapterInput && onOpenSiteIssues && (
-                              <button
-                                type="button"
-                                onClick={onOpenSiteIssues}
-                                className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/25"
-                              >
-                                <Wrench className="h-2.5 w-2.5" />
-                                Đã lưu Site lỗi →
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        {item.error_message && (() => {
+                          const isCmsErr =
+                            /cms|feji|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                              item.error_message,
+                            );
+                          const reportTargetUrl = item.story_url || item.reels_url;
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                              <span>
+                                <strong>Lỗi:</strong> {item.error_message}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {reportTargetUrl && (
+                                  <button
+                                    type="button"
+                                    disabled={quickReportMutation.isPending}
+                                    onClick={() =>
+                                      quickReportMutation.mutate({
+                                        url: reportTargetUrl,
+                                        issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                                        cms_target_domain: isCmsErr
+                                          ? storyConfigQuery.data?.website_domain ?? null
+                                          : null,
+                                        source_mode: "auto",
+                                        auto_item_id: item.id,
+                                        story_id: item.scraped_story_id,
+                                        story_title: item.story_title || item.reels_title,
+                                        scraped_chapters: item.total_chapters,
+                                        error_message: item.error_message,
+                                      })
+                                    }
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                                  >
+                                    <Wrench className="h-2.5 w-2.5" />
+                                    {quickReportMutation.isPending
+                                      ? "Đang gửi..."
+                                      : isCmsErr
+                                        ? "Báo cáo lỗi CMS"
+                                        : "Báo cáo lỗi cào"}
+                                  </button>
+                                )}
+                                {onOpenSiteIssues && (
+                                  <button
+                                    type="button"
+                                    onClick={onOpenSiteIssues}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-800"
+                                  >
+                                    Tab Báo lỗi →
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {/* 3-Column Pipeline Stages */}
@@ -1155,6 +1228,8 @@ export function AutoPipelineRunner({
                                         setReportDefaults({
                                           url: item.story_url ?? "",
                                           issue_type: "missing_chapters",
+                                          cms_target_domain:
+                                            storyConfigQuery.data?.website_domain ?? null,
                                           source_mode: "auto",
                                           story_id: item.scraped_story_id,
                                           auto_item_id: item.id,
@@ -1313,7 +1388,7 @@ export function AutoPipelineRunner({
           onReported={(created) => {
             setBanner({
               tone: "ok",
-              text: `Đã lưu báo cáo cào thiếu chương cho site '${created.domain}' vào mục Site lỗi cần update code.`,
+              text: `Đã gửi báo cáo cho site '${created.domain}' lên Google Sheets (tab Báo lỗi).`,
             });
           }}
         />

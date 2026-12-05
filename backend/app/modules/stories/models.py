@@ -48,6 +48,8 @@ class StoryCmsConfig(Base):
     agy_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     auto_download_images: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     auto_translate_en: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    issue_sheet_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    issue_sheet_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )

@@ -1,5 +1,5 @@
 import asyncio
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import get_db
@@ -24,6 +24,7 @@ from app.modules.stories.schemas import (
     StoryUnpublishOut,
 )
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
+from app.modules.stories.sheets_issues_client import IssueSheetClient, get_issue_sheet_client
 
 router = APIRouter(prefix="/stories", tags=["Story Scraper & CMS"])
 
@@ -63,15 +64,17 @@ def remove_site_profile(profile_id: int, db: Session = Depends(get_db)) -> Respo
 
 
 @router.get("/site-issues", response_model=StorySiteIssueListOut)
-def get_site_issues(
+async def get_site_issues(
     status_filter: str = Query(default="all", alias="status"),
     issue_type: str | None = Query(default=None),
     source_mode: str | None = Query(default=None),
     q: str | None = Query(default=None),
     db: Session = Depends(get_db),
+    sheet_client: IssueSheetClient = Depends(get_issue_sheet_client),
 ) -> StorySiteIssueListOut:
-    return service.list_site_issues(
+    return await service.list_site_issues_from_sheet(
         db,
+        sheet_client,
         status_filter=status_filter,
         issue_type=issue_type,
         source_mode=source_mode,
@@ -80,26 +83,32 @@ def get_site_issues(
 
 
 @router.post("/site-issues", response_model=StorySiteIssueOut, status_code=status.HTTP_201_CREATED)
-def post_site_issue(
+async def post_site_issue(
     payload: StorySiteIssueCreate,
     db: Session = Depends(get_db),
+    sheet_client: IssueSheetClient = Depends(get_issue_sheet_client),
 ) -> StorySiteIssueOut:
-    return service.create_site_issue(db, payload)
+    return await service.report_site_issue_to_sheet(db, payload, sheet_client)
 
 
 @router.patch("/site-issues/{issue_id}", response_model=StorySiteIssueOut)
 def patch_site_issue(
-    issue_id: int,
+    issue_id: str,
     payload: StorySiteIssueUpdate,
     db: Session = Depends(get_db),
 ) -> StorySiteIssueOut:
-    return service.update_site_issue(db, issue_id, payload)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Trạng thái báo lỗi được quản trị viên cập nhật trực tiếp trên Google Sheets.",
+    )
 
 
 @router.delete("/site-issues/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_site_issue(issue_id: int, db: Session = Depends(get_db)) -> Response:
-    service.delete_site_issue(db, issue_id)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+def remove_site_issue(issue_id: str, db: Session = Depends(get_db)) -> Response:
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Báo lỗi được quản trị viên quản lý trực tiếp trên Google Sheets.",
+    )
 
 
 @router.post("/scrape", response_model=StoryDetailOut, status_code=status.HTTP_202_ACCEPTED)

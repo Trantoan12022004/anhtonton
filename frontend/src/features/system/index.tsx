@@ -4,14 +4,19 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   Gauge,
+  Globe,
   HardDrive,
   Info,
+  KeyRound,
   Loader2,
   MemoryStick,
   MonitorCheck,
+  Pencil,
   RefreshCw,
   Save,
   Settings,
@@ -24,6 +29,7 @@ import { APP_BRAND_NAME } from "../../shared/brand";
 import { formatFileSize } from "../../shared/components/media";
 import type { UpdaterStatus } from "../../shared/types/desktop";
 import { fetchAutoPostSettings, updateAutoPostSettings } from "../autopost/api";
+import { fetchStoryConfig, updateStoryConfig } from "../media/components/story/api";
 import { clearSystemCache, fetchSystemSettings, updateSystemSettings } from "./api";
 
 export interface SystemOverviewUpdaterProps {
@@ -52,6 +58,11 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
     queryFn: fetchAutoPostSettings,
   });
 
+  const storyConfigQuery = useQuery({
+    queryKey: ["story-config"],
+    queryFn: fetchStoryConfig,
+  });
+
   // Performance form state
   const [concurrentJobs, setConcurrentJobs] = useState<number>(2);
   const [useNvenc, setUseNvenc] = useState<boolean>(true);
@@ -65,6 +76,15 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
   const [hourlyCap, setHourlyCap] = useState<number>(6);
   const [commentPrefix, setCommentPrefix] = useState<string>("Đọc tiếp tại đây: ");
   const [opDirty, setOpDirty] = useState(false);
+
+  // CMS story publishing config state
+  const [cmsApiBaseUrl, setCmsApiBaseUrl] = useState<string>("");
+  const [cmsWebsiteDomain, setCmsWebsiteDomain] = useState<string>("");
+  const [cmsApiTokenInput, setCmsApiTokenInput] = useState<string>("");
+  const [cmsEditingToken, setCmsEditingToken] = useState<boolean>(false);
+  const [cmsShowToken, setCmsShowToken] = useState<boolean>(false);
+  const [cmsClearToken, setCmsClearToken] = useState<boolean>(false);
+  const [cmsDirty, setCmsDirty] = useState<boolean>(false);
 
   useEffect(() => {
     const d = settingsQuery.data;
@@ -85,6 +105,15 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
       setCommentPrefix(a.default_comment_prefix);
     }
   }, [autopostQuery.data, opDirty]);
+
+  useEffect(() => {
+    const c = storyConfigQuery.data;
+    if (c && !cmsDirty) {
+      setCmsApiBaseUrl(c.api_base_url);
+      setCmsWebsiteDomain(c.website_domain ?? "");
+      setCmsEditingToken(!c.has_api_token);
+    }
+  }, [storyConfigQuery.data, cmsDirty]);
 
   const savePerfMutation = useMutation({
     mutationFn: () =>
@@ -134,6 +163,32 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
       setBanner({ tone: "ok", text: res.message });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
+    },
+  });
+
+  const saveCmsMutation = useMutation({
+    mutationFn: () =>
+      updateStoryConfig({
+        api_base_url: cmsApiBaseUrl.trim(),
+        website_domain: cmsWebsiteDomain.trim() || null,
+        api_token: cmsClearToken ? undefined : cmsApiTokenInput.trim() || undefined,
+        clear_api_token: cmsClearToken || undefined,
+      }),
+    onSuccess: (updated) => {
+      setCmsDirty(false);
+      setCmsApiTokenInput("");
+      setCmsClearToken(false);
+      setCmsEditingToken(!updated.has_api_token);
+      queryClient.setQueryData(["story-config"], updated);
+      setBanner({
+        tone: "ok",
+        text: updated.has_api_token
+          ? `Đã lưu cấu hình CMS (${updated.website_domain || updated.api_base_url}) · Token: ${updated.masked_api_token}.`
+          : "Đã lưu cấu hình CMS (chưa có CMS API Token).",
+      });
     },
     onError: (err: Error) => {
       setBanner({ tone: "error", text: err.message });
@@ -593,6 +648,170 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
               <Save className="h-3.5 w-3.5" />
             )}
             Lưu cài đặt đăng bài
+          </button>
+        </div>
+      </section>
+
+      {/* Section 3b: CMS API & Token Configuration */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+              <KeyRound className="h-4 w-4 text-emerald-400" />
+              Cấu hình CMS đăng truyện &amp; API Token
+            </h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              Hiển thị trạng thái CMS API Token đã lưu và cho phép chỉnh sửa nhanh site đích đăng truyện.
+            </p>
+          </div>
+          {storyConfigQuery.data?.has_api_token && storyConfigQuery.data.masked_api_token ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-xs font-semibold text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              CMS API Token (Đã lưu: {storyConfigQuery.data.masked_api_token})
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-300">
+              Chưa lưu CMS API Token
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <label className="block space-y-1.5">
+            <span className="text-xs text-zinc-300">CMS API Base URL</span>
+            <input
+              type="url"
+              value={cmsApiBaseUrl}
+              onChange={(e) => {
+                setCmsApiBaseUrl(e.target.value);
+                setCmsDirty(true);
+              }}
+              placeholder="https://api.example.com"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+
+          <label className="block space-y-1.5">
+            <span className="flex items-center gap-1.5 text-xs text-zinc-300">
+              <Globe className="h-3.5 w-3.5 text-zinc-400" />
+              Site CMS đích (Website Domain)
+            </span>
+            <input
+              type="text"
+              value={cmsWebsiteDomain}
+              onChange={(e) => {
+                setCmsWebsiteDomain(e.target.value);
+                setCmsDirty(true);
+              }}
+              placeholder="https://vmteasyaz.feji.io"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            />
+          </label>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-medium text-zinc-200">
+              CMS API Token{" "}
+              {storyConfigQuery.data?.has_api_token && storyConfigQuery.data.masked_api_token && (
+                <span className="ml-1 font-mono text-emerald-300">
+                  (Đã lưu: {storyConfigQuery.data.masked_api_token})
+                </span>
+              )}
+            </div>
+            {storyConfigQuery.data?.has_api_token && !cmsClearToken && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmsEditingToken((prev) => !prev);
+                    setCmsDirty(true);
+                    if (cmsEditingToken) setCmsApiTokenInput("");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                >
+                  <Pencil className="h-3 w-3" />
+                  {cmsEditingToken ? "Đóng ô nhập" : "Chỉnh sửa"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmsClearToken(true);
+                    setCmsEditingToken(false);
+                    setCmsApiTokenInput("");
+                    setCmsDirty(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Xóa token
+                </button>
+              </div>
+            )}
+          </div>
+
+          {cmsClearToken ? (
+            <div className="mt-3 flex items-center justify-between rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              <span>CMS API Token hiện tại sẽ bị xóa khi bấm Lưu cấu hình CMS.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCmsClearToken(false);
+                  setCmsDirty(true);
+                }}
+                className="font-medium text-amber-100 underline hover:text-white"
+              >
+                Hoàn tác
+              </button>
+            </div>
+          ) : cmsEditingToken ? (
+            <div className="mt-3 flex items-center gap-2">
+              <input
+                type={cmsShowToken ? "text" : "password"}
+                value={cmsApiTokenInput}
+                onChange={(e) => {
+                  setCmsApiTokenInput(e.target.value);
+                  setCmsDirty(true);
+                }}
+                placeholder={
+                  storyConfigQuery.data?.has_api_token
+                    ? "Nhập CMS API Token mới để thay thế token cũ..."
+                    : "Dán Bearer CMS API Token..."
+                }
+                className="w-full rounded-lg border border-indigo-500/60 bg-zinc-900 px-3 py-2 font-mono text-xs text-white focus:border-indigo-400 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setCmsShowToken((prev) => !prev)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+              >
+                {cmsShowToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {cmsShowToken ? "Ẩn" : "Hiện"}
+              </button>
+            </div>
+          ) : (
+            <div className="mt-2.5 flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 font-mono text-xs text-zinc-300">
+              <span>{storyConfigQuery.data?.masked_api_token || "Chưa có token"}</span>
+              <span className="font-sans text-[11px] text-zinc-500">
+                Bấm “Chỉnh sửa” để thay đổi token
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-4 flex justify-end">
+          <button
+            type="button"
+            disabled={saveCmsMutation.isPending || storyConfigQuery.isLoading || !cmsApiBaseUrl.trim()}
+            onClick={() => saveCmsMutation.mutate()}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {saveCmsMutation.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Save className="h-3.5 w-3.5" />
+            )}
+            Lưu cấu hình CMS
           </button>
         </div>
       </section>

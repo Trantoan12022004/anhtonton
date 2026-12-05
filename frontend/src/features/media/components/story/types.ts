@@ -187,12 +187,14 @@ export interface StoryScrapeAndPublishResult {
   error_message: string | null;
 }
 
-export type StorySiteIssueType = "scrape_error" | "missing_chapters";
+export type StorySiteIssueType = "scrape_error" | "cms_publish_error" | "missing_chapters";
+export type StorySiteIssueStatus = "unfixed" | "in_progress" | "fixed";
 export type StorySiteSourceMode = "manual" | "auto";
 
 export interface StorySiteIssue {
-  id: number;
+  id: string | number;
   domain: string;
+  cms_target_domain: string | null;
   sample_url: string;
   issue_type: StorySiteIssueType | string;
   source_mode: StorySiteSourceMode | string;
@@ -205,24 +207,31 @@ export interface StorySiteIssue {
   error_message: string | null;
   user_note: string | null;
   occurrence_count: number;
+  status: StorySiteIssueStatus;
+  status_label: string;
   is_fixed: boolean;
   fixed_at: string | null;
   fix_note: string | null;
-  first_seen_at: string;
-  last_seen_at: string;
-  created_at: string;
-  updated_at: string;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
 }
 
 export interface StorySiteIssueStats {
   total: number;
   unfixed: number;
+  in_progress: number;
   fixed: number;
   scrape_error_unfixed: number;
+  cms_publish_error_unfixed: number;
   missing_chapters_unfixed: number;
 }
 
 export interface StorySiteIssueList {
+  configured: boolean;
+  sheet_url: string | null;
+  sync_error: string | null;
   items: StorySiteIssue[];
   stats: StorySiteIssueStats;
 }
@@ -230,6 +239,7 @@ export interface StorySiteIssueList {
 export interface StorySiteIssueCreatePayload {
   url?: string | null;
   issue_type?: StorySiteIssueType;
+  cms_target_domain?: string | null;
   source_mode?: StorySiteSourceMode;
   story_id?: number | null;
   auto_item_id?: number | null;

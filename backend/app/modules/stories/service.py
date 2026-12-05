@@ -1,6 +1,8 @@
 import asyncio
 import json
 from pathlib import Path
+import re
+import secrets
 from typing import Any
 from urllib.parse import urlparse
 from fastapi import HTTPException, status
@@ -11,16 +13,21 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.modules.stories.cms_client import (
+    CMS_MAX_FIELD_LEN,
     CMS_MAX_SEARCH_LEN,
     CmsApiClient,
     CmsApiError,
     build_chapter_batch_html,
     build_seo_metadata,
+    build_suffixed_slug,
     choose_unique_series_name_and_slug,
+    classify_cms_collision,
     clean_bearer_token,
     normalize_api_base_url,
     truncate_cms_text,
 )
+from app.modules.stories.parsers import slugify
+from app.modules.stories.sheets_issues_client import IssueSheetClient, IssueSheetError
 from app.modules.stories.models import (
     ScrapedStory,
     StoryChapter,
@@ -34,6 +41,8 @@ from app.modules.stories.schemas import (
     CmsMetadataOut,
     CmsSeriesOut,
     CmsTagOut,
+    IssueSheetConfigOut,
+    IssueSheetConfigUpdate,
     SiteProfileOut,
     StoryChapterOut,
     StoryConfigOut,
@@ -494,6 +503,226 @@ def delete_site_issue(db: Session, issue_id: int) -> None:
     db.commit()
 
 
+# --- Google Sheets Issue Tracker Config & Live API ---
+
+
+def resolve_issue_sheet_credentials(db: Session) -> tuple[str | None, str | None, bool]:
+    """Return (sheet_url, secret, from_code_config) strictly from backend code/env settings."""
+    _ = db
+    settings = get_settings()
+    env_url = (settings.issue_tracker_sheet_url or "").strip() or None
+    env_secret = (settings.issue_tracker_sheet_secret or "").strip() or None
+    return env_url, env_secret, bool(env_url)
+
+
+def get_issue_sheet_config_out(db: Session) -> IssueSheetConfigOut:
+    sheet_url, secret, using_env_default = resolve_issue_sheet_credentials(db)
+    return IssueSheetConfigOut(
+        sheet_url=sheet_url,
+        has_secret=bool(secret),
+        masked_secret=mask_secret(secret) if secret else None,
+        configured=bool(sheet_url),
+        using_env_default=using_env_default,
+    )
+
+
+def update_issue_sheet_config(
+    db: Session, payload: IssueSheetConfigUpdate
+) -> IssueSheetConfigOut:
+    cfg = ensure_story_config(db)
+    if payload.sheet_url is not None:
+        cleaned = payload.sheet_url.strip()
+        if cleaned:
+            parsed = urlparse(cleaned)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Link Google Apps Script Web App phải là URL http/https hợp lệ.",
+                )
+            cfg.issue_sheet_url = cleaned
+        else:
+            cfg.issue_sheet_url = None
+
+    if payload.clear_secret:
+        cfg.issue_sheet_secret = None
+    elif payload.secret is not None and payload.secret.strip():
+        cfg.issue_sheet_secret = payload.secret.strip()
+
+    db.commit()
+    db.refresh(cfg)
+    return get_issue_sheet_config_out(db)
+
+
+async def list_site_issues_from_sheet(
+    db: Session,
+    sheet_client: IssueSheetClient,
+    *,
+    status_filter: str = "all",
+    issue_type: str | None = None,
+    source_mode: str | None = None,
+    q: str | None = None,
+) -> StorySiteIssueListOut:
+    sheet_url, secret, _using_env = resolve_issue_sheet_credentials(db)
+    if not sheet_url:
+        return StorySiteIssueListOut(
+            configured=False,
+            sheet_url=None,
+            sync_error=None,
+            items=[],
+            stats=StorySiteIssueStatsOut(),
+        )
+
+    try:
+        all_rows = await sheet_client.list_issues(sheet_url, secret)
+    except IssueSheetError as exc:
+        return StorySiteIssueListOut(
+            configured=True,
+            sheet_url=None,
+            sync_error=str(exc),
+            items=[],
+            stats=StorySiteIssueStatsOut(),
+        )
+
+    unfixed_rows = [r for r in all_rows if r.get("status") != "fixed"]
+    in_progress_rows = [r for r in all_rows if r.get("status") == "in_progress"]
+    only_unfixed_rows = [r for r in all_rows if r.get("status") == "unfixed"]
+    stats = StorySiteIssueStatsOut(
+        total=len(all_rows),
+        unfixed=len(only_unfixed_rows),
+        in_progress=len(in_progress_rows),
+        fixed=len(all_rows) - len(unfixed_rows),
+        scrape_error_unfixed=sum(1 for r in unfixed_rows if r.get("issue_type") == "scrape_error"),
+        cms_publish_error_unfixed=sum(
+            1 for r in unfixed_rows if r.get("issue_type") == "cms_publish_error"
+        ),
+        missing_chapters_unfixed=sum(
+            1 for r in unfixed_rows if r.get("issue_type") == "missing_chapters"
+        ),
+    )
+
+    filtered = list(all_rows)
+    if status_filter in ("unfixed", "in_progress", "fixed"):
+        filtered = [r for r in filtered if r.get("status") == status_filter]
+    if issue_type in ("scrape_error", "cms_publish_error", "missing_chapters"):
+        filtered = [r for r in filtered if r.get("issue_type") == issue_type]
+    if source_mode in ("manual", "auto"):
+        filtered = [r for r in filtered if r.get("source_mode") == source_mode]
+    if q and q.strip():
+        needle = q.strip().lower()
+        filtered = [
+            r
+            for r in filtered
+            if any(
+                needle in str(r.get(field) or "").lower()
+                for field in (
+                    "domain",
+                    "cms_target_domain",
+                    "sample_url",
+                    "story_title",
+                    "error_message",
+                    "user_note",
+                    "fix_note",
+                )
+            )
+        ]
+
+    status_rank = {"unfixed": 0, "in_progress": 1, "fixed": 2}
+    filtered.sort(
+        key=lambda r: (
+            status_rank.get(str(r.get("status") or "unfixed"), 0),
+            -(len(str(r.get("last_seen_at") or ""))),
+        )
+    )
+    # Sort newest last_seen_at first within each status bucket
+    filtered.sort(key=lambda r: str(r.get("last_seen_at") or ""), reverse=True)
+    filtered.sort(key=lambda r: status_rank.get(str(r.get("status") or "unfixed"), 0))
+
+    return StorySiteIssueListOut(
+        configured=True,
+        sheet_url=None,
+        sync_error=None,
+        items=[StorySiteIssueOut(**r) for r in filtered],
+        stats=stats,
+    )
+
+
+async def report_site_issue_to_sheet(
+    db: Session,
+    payload: StorySiteIssueCreate,
+    sheet_client: IssueSheetClient,
+) -> StorySiteIssueOut:
+    sheet_url, secret, _using_env = resolve_issue_sheet_credentials(db)
+    if not sheet_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hệ thống tiếp nhận báo lỗi chưa được cấu hình. Vui lòng liên hệ quản trị viên.",
+        )
+
+    url = payload.url
+    story_title = payload.story_title
+    parser_used = payload.parser_used
+    scraped_chapters = payload.scraped_chapters
+    error_message = payload.error_message
+
+    if payload.story_id is not None:
+        story = db.execute(
+            select(ScrapedStory).where(ScrapedStory.id == payload.story_id)
+        ).scalar_one_or_none()
+        if story is not None:
+            url = url or story.source_url
+            story_title = story_title or story.title
+            parser_used = parser_used or story.parser_used
+            if scraped_chapters is None:
+                scraped_chapters = story.total_chapters
+            error_message = error_message or story.error_message
+
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cần cung cấp URL trang nguồn hoặc story_id hợp lệ.",
+        )
+
+    cleaned_url, domain = _normalize_issue_url(url)
+    clean_title = (story_title or "").strip()[:500] or None
+    if clean_title in ("Đang phân tích truyện...", "Đang phân tích..."):
+        clean_title = None
+
+    cms_target = (payload.cms_target_domain or "").strip() or None
+    if not cms_target and payload.issue_type == "cms_publish_error":
+        cms_cfg = ensure_story_config(db)
+        cms_target = (cms_cfg.website_domain or urlparse(cms_cfg.api_base_url).netloc).strip() or None
+    if cms_target:
+        if "://" in cms_target:
+            cms_target = (urlparse(cms_target).netloc or cms_target).strip()
+        cms_target = cms_target.rstrip("/").lower() or None
+
+    sheet_payload = {
+        "domain": domain,
+        "cms_target_domain": cms_target or "",
+        "sample_url": cleaned_url,
+        "issue_type": payload.issue_type,
+        "source_mode": payload.source_mode,
+        "story_id": payload.story_id,
+        "auto_item_id": payload.auto_item_id,
+        "story_title": clean_title or "",
+        "parser_used": (parser_used or "").strip()[:64],
+        "scraped_chapters": scraped_chapters,
+        "expected_chapters": payload.expected_chapters,
+        "error_message": (error_message or "").strip(),
+        "user_note": (payload.user_note or "").strip(),
+    }
+
+    try:
+        saved = await sheet_client.submit_issue(sheet_url, sheet_payload, secret)
+    except IssueSheetError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return StorySiteIssueOut(**saved)
+
+
 # --- Stories CRUD & Serialization ---
 
 
@@ -737,21 +966,6 @@ async def run_scrape_job_by_id(
                 st.error_message = str(exc)
                 st.progress_message = "Cào thất bại."
                 db.commit()
-                try:
-                    record_site_issue(
-                        db,
-                        url=st.source_url,
-                        issue_type="scrape_error",
-                        source_mode=source_mode,
-                        story_id=st.id,
-                        auto_item_id=auto_item_id,
-                        story_title=st.title,
-                        parser_used=st.parser_used,
-                        scraped_chapters=st.total_chapters,
-                        error_message=str(exc),
-                    )
-                except Exception:
-                    db.rollback()
     finally:
         _cancel_events.pop(story_id, None)
 
@@ -926,58 +1140,98 @@ async def publish_story(
 
     seo = build_seo_metadata(desired_title, chapters_dicts)
 
-    # 2. Always create a brand-new Series (auto-append suffix if colliding with existing series)
+    # 2. Always create a brand-new Series, retrying with incremental/random suffixes if CMS returns 422 slug/name collision
     try:
         search_query = truncate_cms_text(desired_title, CMS_MAX_SEARCH_LEN)
         existing_series = await cms_client.search_series(cfg.api_base_url, api_token, search_query)
         unique_title, unique_slug = choose_unique_series_name_and_slug(desired_title, existing_series)
+        base_slug = slugify(desired_title)
 
-        series_payload: dict[str, Any] = {
-            "title": unique_title,
-            "slug": unique_slug,
-            "description": f"<p>{seo['seo_description']}</p>",
-            "seo_title": seo["seo_title"],
-            "seo_description": seo["seo_description"],
-            "seokeyword": seo["seokeyword"],
-        }
-        if category_id is not None:
-            series_payload["category_id"] = category_id
-        if feature_image_url:
-            series_payload["feature_image"] = feature_image_url
+        next_num = 2
+        m_num = re.search(r"-(\d+)$", unique_slug)
+        if m_num:
+            next_num = int(m_num.group(1)) + 1
 
-        created_series = await cms_client.create_series(cfg.api_base_url, api_token, series_payload)
+        cur_title = unique_title
+        cur_slug = unique_slug
+        created_series: dict[str, Any] | None = None
+        for attempt in range(5):
+            series_payload: dict[str, Any] = {
+                "title": cur_title,
+                "slug": cur_slug,
+                "description": f"<p>{seo['seo_description']}</p>",
+                "seo_title": seo["seo_title"],
+                "seo_description": seo["seo_description"],
+                "seokeyword": seo["seokeyword"],
+            }
+            if category_id is not None:
+                series_payload["category_id"] = category_id
+            if feature_image_url:
+                series_payload["feature_image"] = feature_image_url
+
+            try:
+                created_series = await cms_client.create_series(cfg.api_base_url, api_token, series_payload)
+                break
+            except CmsApiError as exc:
+                is_slug_dup, is_title_dup = classify_cms_collision(exc)
+                if not (is_slug_dup or is_title_dup) or attempt == 4:
+                    raise
+                tag = str(next_num) if attempt < 3 else secrets.token_hex(2)
+                next_num += 1
+                cur_slug = build_suffixed_slug(base_slug, tag)
+                if is_title_dup:
+                    suffix_txt = f" ({tag})"
+                    base_title_clean = truncate_cms_text(desired_title, CMS_MAX_FIELD_LEN - len(suffix_txt))
+                    cur_title = f"{base_title_clean}{suffix_txt}"
+
+        assert created_series is not None
         series_id = int(created_series["id"])
-        series_name = str(created_series.get("name") or unique_title)
-        series_slug = str(created_series.get("slug") or unique_slug)
+        series_name = str(created_series.get("name") or cur_title)
+        series_slug = str(created_series.get("slug") or cur_slug)
 
-        # 3. Publish all chapters in one batch (mode="chapter")
+        # 3. Publish all chapters in one batch (mode="chapter"), retrying permalink suffix on 422 slug collisions
         batch_html = build_chapter_batch_html(
             chapters_dicts,
             intro_description=seo["seo_description"],
             url_overrides=url_overrides,
         )
-        post_payload: dict[str, Any] = {
-            "mode": "chapter",
-            "skip_intro": True,
-            "title": series_name,
-            "content": batch_html,
-            "permalink": series_slug,
-            "series_id": series_id,
-            "apply_image_to_all": payload.apply_image_to_all,
-            "seo_title": seo["seo_title"],
-            "seo_description": seo["seo_description"],
-            "seokeyword": seo["seokeyword"],
-        }
-        if feature_image_url:
-            post_payload["feature_image"] = feature_image_url
-        if category_id is not None:
-            post_payload["category"] = category_id
-        if tag_ids:
-            post_payload["tags"] = tag_ids
-        if author:
-            post_payload["author"] = author
+        cur_permalink = series_slug
+        created_posts: list[dict[str, Any]] | None = None
+        for attempt in range(5):
+            post_payload: dict[str, Any] = {
+                "mode": "chapter",
+                "skip_intro": True,
+                "title": series_name,
+                "content": batch_html,
+                "permalink": cur_permalink,
+                "series_id": series_id,
+                "apply_image_to_all": payload.apply_image_to_all,
+                "seo_title": seo["seo_title"],
+                "seo_description": seo["seo_description"],
+                "seokeyword": seo["seokeyword"],
+            }
+            if feature_image_url:
+                post_payload["feature_image"] = feature_image_url
+            if category_id is not None:
+                post_payload["category"] = category_id
+            if tag_ids:
+                post_payload["tags"] = tag_ids
+            if author:
+                post_payload["author"] = author
 
-        created_posts = await cms_client.create_chapter_posts(cfg.api_base_url, api_token, post_payload)
+            try:
+                created_posts = await cms_client.create_chapter_posts(
+                    cfg.api_base_url, api_token, post_payload
+                )
+                break
+            except CmsApiError as exc:
+                is_slug_dup, _ = classify_cms_collision(exc)
+                if not is_slug_dup or attempt == 4:
+                    raise
+                tag = str(attempt + 2) if attempt < 3 else secrets.token_hex(2)
+                cur_permalink = build_suffixed_slug(series_slug, tag)
+
+        assert created_posts is not None
     except CmsApiError as exc:
         story.status = "uncertain" if exc.uncertain else "ready"
         story.error_message = exc.message

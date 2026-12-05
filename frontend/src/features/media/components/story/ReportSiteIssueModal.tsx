@@ -11,6 +11,7 @@ import type {
 export interface ReportSiteIssueDefaults {
   url?: string;
   issue_type?: StorySiteIssueType;
+  cms_target_domain?: string | null;
   source_mode?: StorySiteSourceMode;
   story_id?: number | null;
   auto_item_id?: number | null;
@@ -37,6 +38,7 @@ export function ReportSiteIssueModal({
   const [issueType, setIssueType] = useState<StorySiteIssueType>(
     defaults.issue_type ?? "missing_chapters",
   );
+  const [cmsTargetDomain, setCmsTargetDomain] = useState(defaults.cms_target_domain ?? "");
   const [sourceMode, setSourceMode] = useState<StorySiteSourceMode>(
     defaults.source_mode ?? "manual",
   );
@@ -46,6 +48,7 @@ export function ReportSiteIssueModal({
       : "",
   );
   const [expectedChapters, setExpectedChapters] = useState("");
+  const [errorDetail, setErrorDetail] = useState(defaults.error_message ?? "");
   const [userNote, setUserNote] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -82,6 +85,8 @@ export function ReportSiteIssueModal({
     reportMutation.mutate({
       url: cleanedUrl,
       issue_type: issueType,
+      cms_target_domain:
+        issueType === "cms_publish_error" ? cmsTargetDomain.trim() || null : null,
       source_mode: sourceMode,
       story_id: defaults.story_id ?? null,
       auto_item_id: defaults.auto_item_id ?? null,
@@ -89,20 +94,20 @@ export function ReportSiteIssueModal({
       parser_used: defaults.parser_used ?? null,
       scraped_chapters: parsedScraped,
       expected_chapters: parsedExpected,
-      error_message: defaults.error_message ?? null,
+      error_message: errorDetail.trim() || null,
       user_note: userNote.trim() || null,
     });
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Flag className="h-4 w-4 text-amber-400" />
             <h3 className="text-sm font-semibold text-white">
-              Báo lỗi site / Cào thiếu chương
+              Gửi báo lỗi lên Google Sheets
             </h3>
           </div>
           <button
@@ -139,7 +144,7 @@ export function ReportSiteIssueModal({
 
           <div>
             <label className="block text-[11px] font-medium text-zinc-300">
-              Link mẫu của site nguồn <span className="text-rose-400">*</span>
+              Link truyện gốc bị lỗi <span className="text-rose-400">*</span>
             </label>
             <input
               type="url"
@@ -157,15 +162,16 @@ export function ReportSiteIssueModal({
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label className="block text-[11px] font-medium text-zinc-300">
-                Loại vấn đề
+                Phân loại lỗi
               </label>
               <select
                 value={issueType}
                 onChange={(e) => setIssueType(e.target.value as StorySiteIssueType)}
                 className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
               >
+                <option value="scrape_error">Lỗi không cào được (link gốc)</option>
+                <option value="cms_publish_error">Lỗi không đăng được lên CMS</option>
                 <option value="missing_chapters">Cào thiếu chương</option>
-                <option value="scrape_error">Lỗi không cào được</option>
               </select>
             </div>
 
@@ -184,45 +190,83 @@ export function ReportSiteIssueModal({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          {issueType === "cms_publish_error" && (
             <div>
               <label className="block text-[11px] font-medium text-zinc-300">
-                Số chương cào được
+                Site CMS đích đang cấu hình (tự nhận diện nếu để trống)
               </label>
               <input
-                type="number"
-                min={0}
-                value={scrapedChapters}
-                onChange={(e) => setScrapedChapters(e.target.value)}
-                placeholder="VD: 3"
-                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                type="text"
+                value={cmsTargetDomain}
+                onChange={(e) => setCmsTargetDomain(e.target.value)}
+                placeholder="VD: vmteasyaz.feji.io"
+                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-white focus:border-amber-500 focus:outline-none"
               />
             </div>
+          )}
 
+          {issueType === "missing_chapters" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-[11px] font-medium text-zinc-300">
+                  Số chương cào được
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={scrapedChapters}
+                  onChange={(e) => setScrapedChapters(e.target.value)}
+                  placeholder="VD: 3"
+                  className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-zinc-300">
+                  Số chương thực tế trên web (tùy chọn)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={expectedChapters}
+                  onChange={(e) => setExpectedChapters(e.target.value)}
+                  placeholder="VD: 12"
+                  className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
+
+          {issueType !== "missing_chapters" && (
             <div>
               <label className="block text-[11px] font-medium text-zinc-300">
-                Số chương thực tế trên web (tùy chọn)
+                Chi tiết thông báo lỗi (đính kèm về Sheet)
               </label>
-              <input
-                type="number"
-                min={1}
-                value={expectedChapters}
-                onChange={(e) => setExpectedChapters(e.target.value)}
-                placeholder="VD: 12"
-                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+              <textarea
+                rows={2}
+                value={errorDetail}
+                onChange={(e) => setErrorDetail(e.target.value)}
+                placeholder="VD: HTTP 403 / HTTP 422 / Không tìm thấy nội dung chương..."
+                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 font-mono text-[11px] text-rose-200 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
               />
             </div>
-          </div>
+          )}
 
           <div>
             <label className="block text-[11px] font-medium text-zinc-300">
-              Ghi chú để sau này update code parser
+              {issueType === "missing_chapters"
+                ? "Lý do / mô tả thiếu chương (tùy chọn — có thể để trống)"
+                : "Ghi chú thêm (tùy chọn)"}
             </label>
             <textarea
               rows={3}
               value={userNote}
               onChange={(e) => setUserNote(e.target.value)}
-              placeholder="VD: Chỉ lấy được chương 1-3, nút Next sang chương 4 bị đổi HTML / load bằng JS..."
+              placeholder={
+                issueType === "missing_chapters"
+                  ? "VD: Chỉ lấy được chương 1-3, nút Next sang chương 4 bị đổi HTML / load bằng JS (hoặc bỏ trống)..."
+                  : "Mô tả thêm nếu cần..."
+              }
               className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
             />
           </div>
@@ -241,7 +285,7 @@ export function ReportSiteIssueModal({
               className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
             >
               <Flag className="h-3.5 w-3.5" />
-              {reportMutation.isPending ? "Đang lưu..." : "Lưu vào danh sách cần update"}
+              {reportMutation.isPending ? "Đang gửi..." : "Gửi báo cáo lên Google Sheets"}
             </button>
           </div>
         </form>

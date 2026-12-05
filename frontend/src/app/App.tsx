@@ -4,6 +4,7 @@ import {
   CalendarClock,
   Clapperboard,
   Film,
+  Flag,
   KeyRound,
   Layers,
   Settings,
@@ -14,13 +15,13 @@ import { FacebookPagesModule } from "../features/facebook";
 import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
+import { IssuesCenterModule } from "../features/issues";
 import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
-import { SyncSidebarCard } from "../features/sync/components/SyncSidebarCard";
 import { useAppUpdater } from "../features/updater/useAppUpdater";
 import { UpdateNotificationBanner } from "../features/updater/components/UpdateNotificationBanner";
 import { UpdateSidebarFooter } from "../features/updater/components/UpdateSidebarFooter";
 
-type NavItemId = "analytics" | "facebook" | "content" | "autopost" | "media" | "system";
+type NavItemId = "analytics" | "facebook" | "content" | "autopost" | "media" | "issues" | "system";
 
 interface NavItem {
   id: NavItemId;
@@ -53,6 +54,11 @@ const NAV_ITEMS: NavItem[] = [
     id: "media",
     label: "Media Studio",
     icon: <Film className="h-4 w-4" />,
+  },
+  {
+    id: "issues",
+    label: "Báo lỗi",
+    icon: <Flag className="h-4 w-4" />,
   },
   {
     id: "system",
@@ -119,7 +125,6 @@ export function App() {
         </nav>
 
         <div className="space-y-2.5">
-          <SyncSidebarCard />
           <UpdateSidebarFooter
             status={updater.status}
             onCheck={updater.checkForUpdates}
@@ -153,10 +158,13 @@ export function App() {
             initialTab={autopostInitialTab}
             initialHighlightCampaignId={autopostHighlightId}
           />
+        ) : activeNav === "issues" ? (
+          <IssuesCenterModule />
         ) : (
           <MediaStudioModule
             onOpenContentTab={() => setActiveNav("content")}
             onOpenSettingsTab={() => setActiveNav("system")}
+            onOpenIssuesTab={() => setActiveNav("issues")}
           />
         )}
       </main>

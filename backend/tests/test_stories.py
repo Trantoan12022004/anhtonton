@@ -15,6 +15,10 @@ from app.main import app
 from app.modules.stories.cms_client import CmsApiError, get_cms_client
 from app.modules.stories.models import StoryCmsConfig, StorySiteProfile
 from app.modules.stories.scraper import StoryFetchError, get_story_fetcher
+from app.modules.stories.sheets_issues_client import (
+    get_issue_sheet_client,
+    normalize_sheet_item,
+)
 
 
 class FakeFetcher:
@@ -33,6 +37,77 @@ class FakeFetcher:
         return out
 
 
+class FakeIssueSheetClient:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+
+    async def list_issues(self, sheet_url: str, secret: str | None = None) -> list[dict[str, Any]]:
+        return [normalize_sheet_item(r) for r in reversed(self.rows)]
+
+    async def submit_issue(
+        self,
+        sheet_url: str,
+        payload: dict[str, Any],
+        secret: str | None = None,
+    ) -> dict[str, Any]:
+        issue_type = str(payload.get("issue_type") or "scrape_error")
+        domain = str(payload.get("domain") or "").strip().lower()
+        cms_target = str(payload.get("cms_target_domain") or "").strip().lower()
+        now_iso = "2026-12-05T10:00:00Z"
+
+        for row in self.rows:
+            if row["status"] == "Đã cập nhật" or row["issue_type"] != issue_type:
+                continue
+            same_key = (
+                (row["cms_target_domain"] or row["domain"]) == (cms_target or domain)
+                if issue_type == "cms_publish_error"
+                else row["domain"] == domain
+            )
+            if same_key:
+                row["occurrence_count"] += 1
+                row["sample_url"] = payload.get("sample_url") or row["sample_url"]
+                row["cms_target_domain"] = cms_target or row.get("cms_target_domain")
+                row["error_message"] = payload.get("error_message") or row.get("error_message")
+                if payload.get("user_note"):
+                    row["user_note"] = payload.get("user_note")
+                row["last_seen_at"] = now_iso
+                return normalize_sheet_item(row)
+
+        row = {
+            "id": f"row-{len(self.rows) + 2}",
+            "first_seen_at": now_iso,
+            "last_seen_at": now_iso,
+            "issue_type": issue_type,
+            "domain": domain,
+            "cms_target_domain": cms_target or None,
+            "sample_url": payload.get("sample_url") or "",
+            "story_title": payload.get("story_title"),
+            "source_mode": payload.get("source_mode") or "manual",
+            "story_id": payload.get("story_id"),
+            "auto_item_id": payload.get("auto_item_id"),
+            "parser_used": payload.get("parser_used"),
+            "scraped_chapters": payload.get("scraped_chapters"),
+            "expected_chapters": payload.get("expected_chapters"),
+            "error_message": payload.get("error_message"),
+            "user_note": payload.get("user_note"),
+            "occurrence_count": 1,
+            "status": "Chưa cập nhật",
+            "fixed_at": None,
+            "fix_note": None,
+        }
+        self.rows.append(row)
+        return normalize_sheet_item(row)
+
+    def set_row_status(self, row_id: str, status_text: str, fix_note: str | None = None) -> None:
+        for row in self.rows:
+            if row["id"] == row_id:
+                row["status"] = status_text
+                if fix_note is not None:
+                    row["fix_note"] = fix_note
+                if status_text == "Đã cập nhật":
+                    row["fixed_at"] = "2026-12-05T11:00:00Z"
+
+
 class FakeCmsClient:
     def __init__(self) -> None:
         self.existing_series: list[dict[str, Any]] = [
@@ -44,6 +119,8 @@ class FakeCmsClient:
         self.deleted_ids: list[int] = []
         self.posts_by_slug: dict[str, dict[str, Any]] = {}
         self.fail_post_uncertain = False
+        self.fail_series_422_once = False
+        self.fail_post_422_once = False
 
     async def fetch_metadata(self, api_base_url: str, token: str, *, author: str | None = None):
         return {
@@ -56,6 +133,12 @@ class FakeCmsClient:
         return self.existing_series
 
     async def create_series(self, api_base_url: str, token: str, payload: dict[str, Any]):
+        if self.fail_series_422_once:
+            self.fail_series_422_once = False
+            raise CmsApiError(
+                'HTTP 422: {"message": "The slug has already been taken."}',
+                status_code=422,
+            )
         new_id = 100 + len(self.created_series_calls) + 1
         rec = {
             "id": new_id,
@@ -71,6 +154,12 @@ class FakeCmsClient:
     async def create_chapter_posts(self, api_base_url: str, token: str, payload: dict[str, Any]):
         if self.fail_post_uncertain:
             raise CmsApiError("Timeout 504", status_code=504, uncertain=True)
+        if self.fail_post_422_once:
+            self.fail_post_422_once = False
+            raise CmsApiError(
+                'HTTP 422: {"message": "The permalink has already been taken."}',
+                status_code=422,
+            )
         self.created_post_payloads.append(payload)
         series_id = payload["series_id"]
         slug_base = payload["permalink"]
@@ -108,7 +197,11 @@ class FakeCmsClient:
         return f"https://cdn.igallery.blog/{website}/{local_path.name}"
 
 
-def _build_test_client(fetcher: FakeFetcher, cms: FakeCmsClient):
+def _build_test_client(
+    fetcher: FakeFetcher,
+    cms: FakeCmsClient,
+    sheet_client: FakeIssueSheetClient | None = None,
+):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -124,9 +217,11 @@ def _build_test_client(fetcher: FakeFetcher, cms: FakeCmsClient):
         finally:
             db.close()
 
+    sheet = sheet_client or FakeIssueSheetClient()
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_story_fetcher] = lambda: fetcher
     app.dependency_overrides[get_cms_client] = lambda: cms
+    app.dependency_overrides[get_issue_sheet_client] = lambda: sheet
     return TestClient(app), TestingSessionLocal
 
 
@@ -1192,13 +1287,27 @@ def test_yieldstudio_zaply_sitemap_cluster_and_og_title_guard(tmp_path: Path) ->
         app.dependency_overrides.clear()
 
 
-def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after_fix(tmp_path: Path):
+def test_site_issues_no_auto_log_and_manual_google_sheets_sync(tmp_path: Path, monkeypatch):
+    from app.modules.stories import service as stories_service
+
+    monkeypatch.setattr(
+        stories_service.get_settings(),
+        "issue_tracker_sheet_url",
+        "https://script.google.com/macros/s/fake-issue-sheet/exec",
+    )
+    monkeypatch.setattr(
+        stories_service.get_settings(),
+        "issue_tracker_sheet_secret",
+        "sheet_secret_token_999",
+    )
+
     broken_url_1 = "https://broken-site.example/story-a/chapter-1"
     broken_url_2 = "https://broken-site.example/story-b/chapter-1"
 
     fetcher = FakeFetcher({})  # Every URL raises StoryFetchError 404
     cms = FakeCmsClient()
-    client, _ = _build_test_client(fetcher, cms)
+    sheet = FakeIssueSheetClient()
+    client, _ = _build_test_client(fetcher, cms, sheet)
 
     try:
         with client:
@@ -1206,12 +1315,22 @@ def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after
                 "/api/v1/stories/config",
                 json={
                     "story_output_dir": str(tmp_path / "story"),
+                    "website_domain": "https://vmteasyaz.feji.io",
                     "auto_translate_en": False,
                     "auto_download_images": False,
                 },
             )
+            # Config endpoint is not exposed to end users
+            assert client.get("/api/v1/stories/site-issues/config").status_code == 405
+            assert (
+                client.patch(
+                    "/api/v1/stories/site-issues/config",
+                    json={"sheet_url": "https://evil.example/exec"},
+                ).status_code
+                == 403
+            )
 
-            # 1st failed scrape -> creates 1 unfixed scrape_error issue
+            # 1. Failed scrape MUST NOT auto-save to Google Sheets
             r1 = client.post(
                 "/api/v1/stories/scrape?inline=true",
                 json={"url": broken_url_1, "delay_seconds": 0.0},
@@ -1219,78 +1338,105 @@ def test_site_issues_auto_logged_on_manual_scrape_failure_dedup_and_reopen_after
             assert r1.status_code == 202
             assert r1.json()["status"] == "failed"
 
-            issues_res = client.get("/api/v1/stories/site-issues")
-            assert issues_res.status_code == 200
-            payload = issues_res.json()
-            assert payload["stats"]["total"] == 1
-            assert payload["stats"]["unfixed"] == 1
-            assert payload["stats"]["scrape_error_unfixed"] == 1
-            issue = payload["items"][0]
-            assert issue["domain"] == "broken-site.example"
-            assert issue["sample_url"] == broken_url_1
-            assert issue["issue_type"] == "scrape_error"
-            assert issue["source_mode"] == "manual"
-            assert issue["occurrence_count"] == 1
-            assert issue["is_fixed"] is False
-            assert "404" in (issue["error_message"] or "")
+            issues_empty = client.get("/api/v1/stories/site-issues")
+            assert issues_empty.status_code == 200
+            assert issues_empty.json()["configured"] is True
+            assert issues_empty.json()["sheet_url"] is None
+            assert issues_empty.json()["stats"]["total"] == 0
+            assert len(sheet.rows) == 0
 
-            # 2nd failed scrape on same domain while still unfixed -> deduplicates & increments occurrence_count
-            r2 = client.post(
-                "/api/v1/stories/scrape?inline=true",
-                json={"url": broken_url_2, "delay_seconds": 0.0},
+            # 2. User explicitly clicks Report -> submits scrape_error with error details
+            rep1 = client.post(
+                "/api/v1/stories/site-issues",
+                json={
+                    "url": broken_url_1,
+                    "issue_type": "scrape_error",
+                    "source_mode": "manual",
+                    "error_message": "HTTP 404 on broken-site.example",
+                },
             )
-            assert r2.status_code == 202
-            assert r2.json()["status"] == "failed"
+            assert rep1.status_code == 201, rep1.text
+            issue1 = rep1.json()
+            assert issue1["domain"] == "broken-site.example"
+            assert issue1["issue_type"] == "scrape_error"
+            assert "404" in (issue1["error_message"] or "")
+            assert issue1["occurrence_count"] == 1
+            assert issue1["status"] == "unfixed"
 
-            issues_res2 = client.get("/api/v1/stories/site-issues?status=unfixed")
-            assert issues_res2.status_code == 200
-            items2 = issues_res2.json()["items"]
-            assert len(items2) == 1
-            assert items2[0]["id"] == issue["id"]
-            assert items2[0]["occurrence_count"] == 2
-            assert items2[0]["sample_url"] == broken_url_2
-
-            # Mark issue as fixed with fix_note
-            fix_res = client.patch(
-                f"/api/v1/stories/site-issues/{issue['id']}",
-                json={"is_fixed": True, "fix_note": "Added custom parser in parsers.py"},
+            # Reporting second broken URL on same domain deduplicates while still open
+            rep2 = client.post(
+                "/api/v1/stories/site-issues",
+                json={
+                    "url": broken_url_2,
+                    "issue_type": "scrape_error",
+                    "source_mode": "manual",
+                    "error_message": "Selector not matched",
+                },
             )
-            assert fix_res.status_code == 200
-            fixed_item = fix_res.json()
-            assert fixed_item["is_fixed"] is True
-            assert fixed_item["fixed_at"] is not None
-            assert fixed_item["fix_note"] == "Added custom parser in parsers.py"
+            assert rep2.status_code == 201
+            assert rep2.json()["id"] == issue1["id"]
+            assert rep2.json()["occurrence_count"] == 2
+            assert rep2.json()["sample_url"] == broken_url_2
 
-            # Verify stats after fix
-            after_fix = client.get("/api/v1/stories/site-issues?status=unfixed").json()
-            assert after_fix["stats"]["unfixed"] == 0
-            assert after_fix["stats"]["fixed"] == 1
-            assert len(after_fix["items"]) == 0
-
-            # Regression: site fails again after being marked fixed -> creates a NEW unfixed record
-            r3 = client.post(
-                "/api/v1/stories/scrape?inline=true",
-                json={"url": broken_url_1, "delay_seconds": 0.0},
+            # 3. Report CMS publish error (stores cms_target_domain)
+            cms_rep = client.post(
+                "/api/v1/stories/site-issues",
+                json={
+                    "url": "https://source-novel.example/story/1",
+                    "issue_type": "cms_publish_error",
+                    "cms_target_domain": "https://vmteasyaz.feji.io",
+                    "source_mode": "auto",
+                    "story_title": "Cake Novel",
+                    "error_message": "HTTP 401: Invalid CMS API Token",
+                },
             )
-            assert r3.status_code == 202
-            after_reg = client.get("/api/v1/stories/site-issues").json()
-            assert after_reg["stats"]["total"] == 2
-            assert after_reg["stats"]["unfixed"] == 1
-            assert after_reg["stats"]["fixed"] == 1
-            assert after_reg["items"][0]["is_fixed"] is False
-            assert after_reg["items"][0]["id"] != issue["id"]
+            assert cms_rep.status_code == 201, cms_rep.text
+            cms_item = cms_rep.json()
+            assert cms_item["issue_type"] == "cms_publish_error"
+            assert cms_item["cms_target_domain"] == "vmteasyaz.feji.io"
+
+            # 4. Admin updates Google Sheets status directly -> app syncs read-only status
+            sheet.set_row_status(issue1["id"], "Đang xử lý")
+            in_prog = client.get("/api/v1/stories/site-issues?status=in_progress").json()
+            assert len(in_prog["items"]) == 1
+            assert in_prog["items"][0]["status"] == "in_progress"
+            assert in_prog["stats"]["in_progress"] == 1
+            assert in_prog["stats"]["cms_publish_error_unfixed"] == 1
+
+            sheet.set_row_status(issue1["id"], "Đã cập nhật", fix_note="Added site parser")
+            fixed_res = client.get("/api/v1/stories/site-issues?status=fixed").json()
+            assert len(fixed_res["items"]) == 1
+            assert fixed_res["items"][0]["is_fixed"] is True
+            assert fixed_res["items"][0]["fix_note"] == "Added site parser"
+
+            # 5. Users in app CANNOT update or delete issues (Admin manages status in Google Sheets)
+            assert client.patch(
+                f"/api/v1/stories/site-issues/{issue1['id']}",
+                json={"is_fixed": True},
+            ).status_code == 403
+            assert client.delete(f"/api/v1/stories/site-issues/{issue1['id']}").status_code == 403
     finally:
         app.dependency_overrides.clear()
 
 
-def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp_path: Path):
-    import asyncio
+def test_site_issues_missing_chapters_optional_note_and_filters(tmp_path: Path, monkeypatch):
     from app.modules.stories import service as stories_service
-    from app.modules.stories.schemas import StoryScrapeRequest
+
+    monkeypatch.setattr(
+        stories_service.get_settings(),
+        "issue_tracker_sheet_url",
+        "https://script.google.com/macros/s/fake-issue-sheet/exec",
+    )
+    monkeypatch.setattr(
+        stories_service.get_settings(),
+        "issue_tracker_sheet_secret",
+        None,
+    )
 
     fetcher = FakeFetcher({})
     cms = FakeCmsClient()
-    client, testing_session = _build_test_client(fetcher, cms)
+    sheet = FakeIssueSheetClient()
+    client, _ = _build_test_client(fetcher, cms, sheet)
 
     try:
         with client:
@@ -1303,8 +1449,8 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
                 },
             )
 
-            # 1. User reports missing chapters from manual scrape
-            rep1 = client.post(
+            # 1. User reports missing chapters WITHOUT optional user_note
+            rep_no_note = client.post(
                 "/api/v1/stories/site-issues",
                 json={
                     "url": "https://partial-site.example/novel/ch-1",
@@ -1314,60 +1460,40 @@ def test_site_issues_missing_chapters_report_filters_and_auto_source_logging(tmp
                     "parser_used": "universal",
                     "scraped_chapters": 3,
                     "expected_chapters": 12,
-                    "user_note": "Stops at chapter 3 because Next button uses onclick",
                 },
             )
-            assert rep1.status_code == 201, rep1.text
-            d1 = rep1.json()
+            assert rep_no_note.status_code == 201, rep_no_note.text
+            d1 = rep_no_note.json()
             assert d1["domain"] == "partial-site.example"
             assert d1["issue_type"] == "missing_chapters"
-            assert d1["source_mode"] == "manual"
+            assert d1["user_note"] is None
             assert d1["scraped_chapters"] == 3
             assert d1["expected_chapters"] == 12
-            assert d1["is_fixed"] is False
 
-            # 2. Simulate Auto Pipeline scrape failure (source_mode="auto", auto_item_id=77)
-            with testing_session() as db:
-                st = stories_service.create_scrape_record(
-                    db,
-                    StoryScrapeRequest(url="https://auto-broken.example/book/1", delay_seconds=0.0),
-                )
-                story_id = st.id
-
-            asyncio.run(
-                stories_service.run_scrape_job_by_id(
-                    story_id,
-                    StoryScrapeRequest(url="https://auto-broken.example/book/1", delay_seconds=0.0),
-                    fetcher,
-                    session_factory=testing_session,
-                    source_mode="auto",
-                    auto_item_id=77,
-                )
+            # 2. Report with optional user_note from Auto pipeline
+            rep_auto = client.post(
+                "/api/v1/stories/site-issues",
+                json={
+                    "url": "https://auto-broken.example/book/1",
+                    "issue_type": "scrape_error",
+                    "source_mode": "auto",
+                    "auto_item_id": 77,
+                    "error_message": "HTTP 403 Forbidden",
+                    "user_note": "Needs cloudscraper",
+                },
             )
+            assert rep_auto.status_code == 201
 
-            # Filter by source_mode=auto
             auto_list = client.get("/api/v1/stories/site-issues?source_mode=auto").json()
             assert len(auto_list["items"]) == 1
             assert auto_list["items"][0]["domain"] == "auto-broken.example"
-            assert auto_list["items"][0]["issue_type"] == "scrape_error"
-            assert auto_list["items"][0]["source_mode"] == "auto"
-            assert auto_list["items"][0]["auto_item_id"] == 77
-            assert auto_list["stats"]["unfixed"] == 2
-            assert auto_list["stats"]["missing_chapters_unfixed"] == 1
-            assert auto_list["stats"]["scrape_error_unfixed"] == 1
+            assert auto_list["items"][0]["user_note"] == "Needs cloudscraper"
 
-            # Filter by issue_type=missing_chapters and search query
             miss_list = client.get(
                 "/api/v1/stories/site-issues?issue_type=missing_chapters&q=partial-site"
             ).json()
             assert len(miss_list["items"]) == 1
             assert miss_list["items"][0]["id"] == d1["id"]
-
-            # Delete issue
-            del_res = client.delete(f"/api/v1/stories/site-issues/{d1['id']}")
-            assert del_res.status_code == 204
-            remaining = client.get("/api/v1/stories/site-issues").json()
-            assert remaining["stats"]["total"] == 1
     finally:
         app.dependency_overrides.clear()
 
@@ -1493,3 +1619,62 @@ def test_truncated_url_sitemap_resolution_feji_recommended_strip_and_ch1_prologu
         quizfoto_cover,
     )
     assert q_meta.first_chapter_url == "https://www.quizfoto.com/story/11482/1/she-kicked-his-cane"
+
+
+def test_cms_slug_200_char_suffix_and_422_retry_on_series_and_posts(tmp_path: Path):
+    from app.modules.stories.cms_client import build_suffixed_slug
+
+    long_slug = "a" * 200
+    suffixed = build_suffixed_slug(long_slug, "2")
+    assert len(suffixed) <= 200
+    assert suffixed.endswith("-2")
+
+    story_url = "https://slug-retry.example/novel/chapter-1"
+    pages = {
+        story_url: """
+            <html><head><meta property="og:title" content="Collision Novel" /></head>
+            <body><article><h1>Chapter 1</h1>
+            <p>First long paragraph to ensure proper extraction from the HTML page.</p>
+            <p>Second paragraph continuing the storyline with enough narrative content.</p>
+            </article></body></html>
+        """,
+    }
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    cms.fail_series_422_once = True
+    cms.fail_post_422_once = True
+    client, _ = _build_test_client(fetcher, cms)
+
+    try:
+        with client:
+            client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "api_base_url": "https://vmteasyaz.feji.io/api",
+                    "website_domain": "https://vmteasyaz.feji.io",
+                    "api_token": "tok_retry_test_123456",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": False,
+                },
+            )
+            s_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": story_url, "delay_seconds": 0.0},
+            )
+            assert s_res.status_code == 202
+            story_id = s_res.json()["id"]
+
+            pub_res = client.post(
+                f"/api/v1/stories/{story_id}/publish",
+                json={"category_id": 1},
+            )
+            assert pub_res.status_code == 200, pub_res.text
+            pub_data = pub_res.json()
+            assert pub_data["story"]["status"] == "published"
+            assert pub_data["verified"] is True
+            assert cms.created_series_calls[0]["slug"].endswith("-2")
+            assert cms.created_series_calls[0]["title"] == "Collision Novel"
+            assert cms.created_post_payloads[0]["permalink"].endswith("-2")
+    finally:
+        app.dependency_overrides.clear()

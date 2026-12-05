@@ -512,35 +512,6 @@ function httpGetOk(urlStr: string, timeoutMs = 1500): Promise<boolean> {
   });
 }
 
-function httpPostBestEffort(urlStr: string, timeoutMs = 3000): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      const parsed = new URL(urlStr);
-      const req = http.request(
-        {
-          hostname: parsed.hostname,
-          port: parsed.port,
-          path: parsed.pathname + parsed.search,
-          method: "POST",
-          timeout: timeoutMs,
-        },
-        (res) => {
-          res.resume();
-          res.on("end", () => resolve());
-        },
-      );
-      req.on("error", () => resolve());
-      req.on("timeout", () => {
-        req.destroy();
-        resolve();
-      });
-      req.end();
-    } catch {
-      resolve();
-    }
-  });
-}
-
 function createSplashWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 420,
@@ -666,10 +637,6 @@ function killBackendProcessTreeSync(): void {
 
 async function prepareForCleanShutdown(reason: "exit" | "update"): Promise<void> {
   stopAutoUpdaterTimers();
-  await httpPostBestEffort(
-    `${activeBackendUrl}/api/v1/sync/save?reason=${reason}&if_auto=true`,
-    3000,
-  );
   killBackendProcessTreeSync();
   if (reason === "update") {
     // Brief pause so Windows releases file locks inside resources/backend before NSIS overwrites files
