@@ -302,12 +302,17 @@ BUILTIN_FILTER_SPECS: list[tuple[str, str, str, Callable[[float, float, float], 
 
 
 def ensure_sample_reference_image(previews_dir: Path) -> Path:
-    """Create a rich synthetic studio portrait/scenery reference photo for cover & preview fallback."""
+    """Create or copy the photorealistic studio portrait reference photo for cover & preview fallback."""
     ref_path = previews_dir / "_studio_reference.jpg"
     if ref_path.is_file() and ref_path.stat().st_size > 1000:
         return ref_path
 
     previews_dir.mkdir(parents=True, exist_ok=True)
+    bundled_ref = Path(__file__).resolve().parent / "bundled_assets" / "reference_photo.jpg"
+    if bundled_ref.is_file() and bundled_ref.stat().st_size > 1000:
+        ref_path.write_bytes(bundled_ref.read_bytes())
+        return ref_path
+
     w, h = 480, 640
     img = Image.new("RGB", (w, h))
     px = img.load()

@@ -209,7 +209,7 @@ def ensure_bundled_studio_defaults(db: Session) -> None:
     ensure_builtin_filters(db)
     settings = get_settings()
     studio_dir = settings.resolved_studio_dir
-    marker = studio_dir / ".studio_defaults_v1_seeded"
+    marker = studio_dir / ".studio_defaults_v2_seeded"
     if marker.is_file():
         return
 
@@ -217,6 +217,31 @@ def ensure_bundled_studio_defaults(db: Session) -> None:
     manifest_path = bundle_dir / "manifest.json"
     if not manifest_path.is_file():
         return
+
+    # Upgrade local reference photo and builtin filter covers once for v2
+    bundled_ref = bundle_dir / "reference_photo.jpg"
+    if bundled_ref.is_file() and bundled_ref.stat().st_size > 1000:
+        previews_root = settings.resolved_studio_previews_dir
+        previews_root.mkdir(parents=True, exist_ok=True)
+        ref_dst = previews_root / "_studio_reference.jpg"
+        try:
+            shutil.copy2(bundled_ref, ref_dst)
+            for row_b in (
+                db.execute(
+                    select(StudioColorFilter).where(StudioColorFilter.slug.like("builtin-%"))
+                )
+                .scalars()
+                .all()
+            ):
+                cube_p = Path(row_b.lut_cube_path)
+                if cube_p.is_file():
+                    cov_p = Path(row_b.cover_local_path) if row_b.cover_local_path else (cube_p.parent / "cover.jpg")
+                    try:
+                        apply_lut_to_image_ffmpeg(settings.ffmpeg_path, ref_dst, cube_p, cov_p, intensity=100.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -387,7 +412,7 @@ def ensure_bundled_studio_defaults(db: Session) -> None:
     if changed:
         db.commit()
     try:
-        marker.write_text("v1\n", encoding="utf-8")
+        marker.write_text("v2\n", encoding="utf-8")
     except Exception:
         pass
 
