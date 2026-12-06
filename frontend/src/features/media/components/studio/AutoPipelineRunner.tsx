@@ -72,6 +72,9 @@ function shortenUrl(url: string, maxLen = 46): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
+// Bản Lite: chỉ ẩn UI Kiểu 2, giữ nguyên toàn bộ logic để mở lại khi cần.
+const SHOW_PIPELINE_TYPE2: boolean = false;
+
 export function AutoPipelineRunner({
   onOpenContentTab,
   onOpenPresetEditor,
@@ -253,7 +256,9 @@ export function AutoPipelineRunner({
         text:
           pipelineMode === "caption_only_wait_video"
             ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (tải Video mẫu + cào truyện + tạo Caption chờ gắn video)!`
-            : `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
+            : SHOW_PIPELINE_TYPE2
+              ? `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`
+              : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
     },
@@ -413,14 +418,20 @@ export function AutoPipelineRunner({
         <div>
           <div className="flex items-center gap-2">
             <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
-              Auto Pipeline · Kiểu 1 &amp; Kiểu 2
+              {SHOW_PIPELINE_TYPE2 ? "Auto Pipeline · Kiểu 1 & Kiểu 2" : "Auto Pipeline"}
             </span>
             <h2 className="text-lg font-semibold text-white">
               Tự động hóa từ Link Reels → Video mẫu đối chiếu → Cào Truyện → Tab Content
             </h2>
           </div>
           <p className="mt-1 text-xs text-zinc-400">
-            Chọn <strong>Kiểu 1</strong> để render ngay qua 1..N Preset, hoặc <strong>Kiểu 2</strong> để chỉ tải Video mẫu đối chiếu + cào truyện + tạo Caption rồi lưu Gói Nguồn chờ bạn gắn nhiều video vào sau.
+            {SHOW_PIPELINE_TYPE2 ? (
+              <>
+                Chọn <strong>Kiểu 1</strong> để render ngay qua 1..N Preset, hoặc <strong>Kiểu 2</strong> để chỉ tải Video mẫu đối chiếu + cào truyện + tạo Caption rồi lưu Gói Nguồn chờ bạn gắn nhiều video vào sau.
+              </>
+            ) : (
+              "Tự động tải Video mẫu đối chiếu, đăng truyện và render ngay qua 1..N Preset để đẩy sang Tab Content."
+            )}
           </p>
         </div>
 
@@ -467,7 +478,7 @@ export function AutoPipelineRunner({
       </div>
 
       {/* Mode Switcher: Kiểu 1 vs Kiểu 2 */}
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className={SHOW_PIPELINE_TYPE2 ? "grid gap-3 md:grid-cols-2" : "grid grid-cols-1 gap-3"}>
         <button
           type="button"
           onClick={() => setPipelineMode("render_with_presets")}
@@ -478,11 +489,13 @@ export function AutoPipelineRunner({
           }`}
         >
           <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-xs font-bold text-amber-300">
-            1
+            {SHOW_PIPELINE_TYPE2 ? "1" : <Wand2 className="h-4 w-4" />}
           </div>
           <div>
             <div className="text-xs font-semibold text-white">
-              Kiểu 1 · Chọn 1 hoặc nhiều Preset (Trả ra Video luôn)
+              {SHOW_PIPELINE_TYPE2
+                ? "Kiểu 1 · Chọn 1 hoặc nhiều Preset (Trả ra Video luôn)"
+                : "Auto Render Video theo Preset (Trả ra Video luôn)"}
             </div>
             <div className="mt-0.5 text-[11px] text-zinc-400">
               Tải video gốc làm Video mẫu đối chiếu + cào truyện + render FFmpeg ra M video sẵn sàng đăng ngay.
@@ -490,27 +503,29 @@ export function AutoPipelineRunner({
           </div>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setPipelineMode("caption_only_wait_video")}
-          className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition ${
-            isType2
-              ? "border-emerald-500/70 bg-emerald-500/10"
-              : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
-          }`}
-        >
-          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-xs font-bold text-emerald-300">
-            2
-          </div>
-          <div>
-            <div className="text-xs font-semibold text-white">
-              Kiểu 2 · Chỉ Cào truyện &amp; Tạo Caption (Chờ gắn nhiều Video sau)
+        {SHOW_PIPELINE_TYPE2 && (
+          <button
+            type="button"
+            onClick={() => setPipelineMode("caption_only_wait_video")}
+            className={`flex items-start gap-3 rounded-2xl border p-3.5 text-left transition ${
+              isType2
+                ? "border-emerald-500/70 bg-emerald-500/10"
+                : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
+            }`}
+          >
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/20 text-xs font-bold text-emerald-300">
+              2
             </div>
-            <div className="mt-0.5 text-[11px] text-zinc-400">
-              Không cần chọn Preset. Tải kèm Video mẫu đối chiếu + cào truyện + ghép Caption &amp; Link Ch1 → lưu vào <strong>Tab Content → Gói Nguồn</strong> để bạn gắn 1 hoặc nhiều video tự dựng.
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Kiểu 2 · Chỉ Cào truyện &amp; Tạo Caption (Chờ gắn nhiều Video sau)
+              </div>
+              <div className="mt-0.5 text-[11px] text-zinc-400">
+                Không cần chọn Preset. Tải kèm Video mẫu đối chiếu + cào truyện + ghép Caption &amp; Link Ch1 → lưu vào <strong>Tab Content → Gói Nguồn</strong> để bạn gắn 1 hoặc nhiều video tự dựng.
+              </div>
             </div>
-          </div>
-        </button>
+          </button>
+        )}
       </div>
 
       {banner && (

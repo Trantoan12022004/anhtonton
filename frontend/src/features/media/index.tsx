@@ -42,6 +42,15 @@ type StudioSection =
   | { kind: "auto_option2" }
   | { kind: "api_docs" };
 
+// Bản Lite: chỉ ẩn UI tab Option 1 và API Media, giữ nguyên toàn bộ logic để mở lại khi cần.
+const MEDIA_TOOL_VISIBILITY: {
+  batchOption1: boolean;
+  apiDocs: boolean;
+} = {
+  batchOption1: false,
+  apiDocs: false,
+};
+
 interface MediaStudioModuleProps {
   onOpenContentTab?: () => void;
   onOpenSettingsTab?: () => void;
@@ -175,14 +184,16 @@ export function MediaStudioModule({
             <Sliders className="h-4 w-4" />
             Canvas &amp; Preset
           </button>
-          <button
-            type="button"
-            onClick={() => setSection({ kind: "batch_option1" })}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-pink-500"
-          >
-            <Layers className="h-4 w-4" />
-            Option 1 · Render Hàng Loạt
-          </button>
+          {MEDIA_TOOL_VISIBILITY.batchOption1 && (
+            <button
+              type="button"
+              onClick={() => setSection({ kind: "batch_option1" })}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-pink-500"
+            >
+              <Layers className="h-4 w-4" />
+              Option 1 · Render Hàng Loạt
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSection({ kind: "auto_option2" })}
@@ -205,7 +216,7 @@ export function MediaStudioModule({
             className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-violet-500"
           >
             <BookOpen className="h-4 w-4" />
-            Cào &amp; Đăng Truyện
+            Đăng Truyện
           </button>
           <button
             type="button"
@@ -215,14 +226,16 @@ export function MediaStudioModule({
             <Download className="h-4 w-4" />
             Tải Reels Facebook
           </button>
-          <button
-            type="button"
-            onClick={() => setSection({ kind: "api_docs" })}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500"
-          >
-            <Code2 className="h-4 w-4" />
-            API Media
-          </button>
+          {MEDIA_TOOL_VISIBILITY.apiDocs && (
+            <button
+              type="button"
+              onClick={() => setSection({ kind: "api_docs" })}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500"
+            >
+              <Code2 className="h-4 w-4" />
+              API Media
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handlePickReelsDir()}
@@ -355,7 +368,7 @@ export function MediaStudioModule({
               >
                 <span className="flex items-center gap-2">
                   <BookOpen className="h-4 w-4 text-violet-400" />
-                  <span>Cào &amp; Đăng Truyện</span>
+                  <span>Đăng Truyện</span>
                 </span>
               </button>
               <button
@@ -372,20 +385,22 @@ export function MediaStudioModule({
                   <span>Canvas &amp; Preset Editor</span>
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => setSection({ kind: "batch_option1" })}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
-                  section?.kind === "batch_option1"
-                    ? "bg-pink-600/20 text-pink-200"
-                    : "text-zinc-300 hover:bg-zinc-800/70"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-pink-400" />
-                  <span>Option 1 · Render Hàng Loạt</span>
-                </span>
-              </button>
+              {MEDIA_TOOL_VISIBILITY.batchOption1 && (
+                <button
+                  type="button"
+                  onClick={() => setSection({ kind: "batch_option1" })}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                    section?.kind === "batch_option1"
+                      ? "bg-pink-600/20 text-pink-200"
+                      : "text-zinc-300 hover:bg-zinc-800/70"
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-pink-400" />
+                    <span>Option 1 · Render Hàng Loạt</span>
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSection({ kind: "auto_option2" })}
@@ -414,20 +429,22 @@ export function MediaStudioModule({
                   <span>Kho Filter Màu CapCut</span>
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={() => setSection({ kind: "api_docs" })}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
-                  section?.kind === "api_docs"
-                    ? "bg-sky-600/20 text-sky-200"
-                    : "text-zinc-300 hover:bg-zinc-800/70"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Code2 className="h-4 w-4 text-sky-400" />
-                  <span>API &amp; Hướng dẫn</span>
-                </span>
-              </button>
+              {MEDIA_TOOL_VISIBILITY.apiDocs && (
+                <button
+                  type="button"
+                  onClick={() => setSection({ kind: "api_docs" })}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
+                    section?.kind === "api_docs"
+                      ? "bg-sky-600/20 text-sky-200"
+                      : "text-zinc-300 hover:bg-zinc-800/70"
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Code2 className="h-4 w-4 text-sky-400" />
+                    <span>API &amp; Hướng dẫn</span>
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </div>

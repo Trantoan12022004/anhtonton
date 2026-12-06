@@ -152,7 +152,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
     onSuccess: () => {
       setConfigModalOpen(false);
       setCmsMeta(null);
-      setBanner({ tone: "ok", text: "Đã lưu cấu hình Cào & Đăng truyện." });
+      setBanner({ tone: "ok", text: "Đã lưu cấu hình Đăng truyện." });
       invalidateStories();
     },
   });
@@ -283,7 +283,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">
-            Cào &amp; Đăng Truyện
+            Đăng Truyện
           </h2>
           <p className="mt-0.5 text-xs text-zinc-400">
             Nhập link 1 chương bất kỳ → tự tìm về Chương 1 → cào trọn bộ lưu vào{" "}
