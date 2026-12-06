@@ -1,4 +1,5 @@
 export type CmsProvider = "feji" | "ttc_cms" | "ttc_studio";
+export type FejiAuthMode = "token" | "login";
 export type CmsPublishStatus = "published" | "draft";
 export type CmsStudioChapterMode = "per_chapter_linked" | "single_post";
 
@@ -17,9 +18,9 @@ export const CMS_PROVIDER_OPTIONS: Array<{
 }> = [
   {
     id: "feji",
-    label: "API Feji CMS",
+    label: "Site Feji CMS",
     shortTag: "API Feji",
-    siteNote: "Site chạy API Token (*.feji.io — VD: vmteasyaz.feji.io)",
+    siteNote: "Site *.feji.io — API Token hoặc Đăng nhập /admin (VD: vmteasyaz.feji.io)",
     defaultUrl: "https://vmteasyaz.feji.io/api",
   },
   {
@@ -40,6 +41,7 @@ export const CMS_PROVIDER_OPTIONS: Array<{
 
 export interface StoryConfig {
   cms_provider: CmsProvider;
+  feji_auth_mode: FejiAuthMode;
   api_base_url: string;
   website_domain: string | null;
   has_api_token: boolean;
@@ -74,6 +76,9 @@ export function isStoryCmsConfigured(config?: StoryConfig | null): boolean {
         config.cms_target_site_id,
     );
   }
+  if (config.feji_auth_mode === "login") {
+    return Boolean(config.api_base_url && config.cms_login_email && config.has_cms_password);
+  }
   return Boolean(config.has_api_token);
 }
 
@@ -86,11 +91,15 @@ export function formatCmsTargetBadge(config?: StoryConfig | null): string {
     if (config.cms_target_site_id) return `${opt.shortTag} · Site #${config.cms_target_site_id}`;
     return `${opt.shortTag} · Chưa chọn site đích`;
   }
+  if (config.cms_provider === "feji" && config.feji_auth_mode === "login") {
+    return host ? `Feji /admin · ${host}` : "Feji /admin";
+  }
   return host ? `${opt.shortTag} · ${host}` : opt.label;
 }
 
 export interface StoryConfigUpdatePayload {
   cms_provider?: CmsProvider;
+  feji_auth_mode?: FejiAuthMode;
   api_base_url?: string;
   website_domain?: string | null;
   api_token?: string;
@@ -132,6 +141,7 @@ export interface CmsSeries {
 
 export interface CmsMetadata {
   cms_provider: CmsProvider;
+  feji_auth_mode?: FejiAuthMode | null;
   api_base_url: string;
   categories: CmsCategory[];
   tags: CmsTag[];

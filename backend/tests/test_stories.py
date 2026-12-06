@@ -13,6 +13,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.core.database import Base, get_db
 from app.main import app
 from app.modules.stories.cms_client import CmsApiError, get_cms_client
+from app.modules.stories.feji_admin_client import get_feji_admin_client
 from app.modules.stories.models import StoryCmsConfig, StorySiteProfile
 from app.modules.stories.scraper import StoryFetchError, get_story_fetcher
 from app.modules.stories.sheets_issues_client import (
@@ -283,12 +284,69 @@ class FakeTtcStudioClient:
         return len(article_ids)
 
 
+class FakeFejiAdminClient:
+    def __init__(self) -> None:
+        self.published_calls: list[dict[str, Any]] = []
+        self.verify_calls: list[dict[str, Any]] = []
+        self.deleted_batches: list[list[int]] = []
+
+    async def fetch_metadata(self, site_url: str, username: str, password: str):
+        return {
+            "categories": [{"id": 14, "name": "Fighter"}, {"id": 13, "name": "Drama"}],
+            "tags": [{"id": 111, "name": "Bollywood"}, {"id": 110, "name": "Story"}],
+            "series": [],
+            "sites": [],
+        }
+
+    async def publish_story(self, site_url: str, username: str, password: str, **kwargs: Any):
+        self.published_calls.append({"site_url": site_url, "username": username, **kwargs})
+        chapters = kwargs.get("chapters") or []
+        origin = site_url.rstrip("/")
+        posts = []
+        for idx, _ch in enumerate(chapters, start=1):
+            pid = 9100 + idx
+            slug = f"chapter-{idx}-feji-login-novel"
+            posts.append(
+                {
+                    "postId": pid,
+                    "title": f"Chapter {idx} — {kwargs.get('story_title')}",
+                    "slug": slug,
+                    "link": f"{origin}/blog/{slug}",
+                }
+            )
+        return {
+            "posts": posts,
+            "first_chapter_url": posts[0]["link"] if posts else None,
+            "cover_image_url": kwargs.get("cover_image_url"),
+            "uploaded_images_count": 1 if kwargs.get("upload_images_to_cdn") and kwargs.get("cover_local_path") else 0,
+            "linked_chapters": True,
+            "link_warning": None,
+        }
+
+    async def verify_posts(
+        self,
+        site_url: str,
+        username: str,
+        password: str,
+        *,
+        posts: list[dict[str, Any]],
+        expect_published: bool = True,
+    ):
+        self.verify_calls.append({"site_url": site_url, "posts": posts, "expect_published": expect_published})
+        return True, []
+
+    async def delete_posts(self, site_url: str, username: str, password: str, post_ids: list[int]) -> int:
+        self.deleted_batches.append(post_ids)
+        return len(post_ids)
+
+
 def _build_test_client(
     fetcher: FakeFetcher,
     cms: FakeCmsClient,
     sheet_client: FakeIssueSheetClient | None = None,
     ttc_cms_client: FakeTtcCmsClient | None = None,
     ttc_studio_client: FakeTtcStudioClient | None = None,
+    feji_admin_client: FakeFejiAdminClient | None = None,
 ):
     engine = create_engine(
         "sqlite://",
@@ -308,12 +366,14 @@ def _build_test_client(
     sheet = sheet_client or FakeIssueSheetClient()
     ttc_cms = ttc_cms_client or FakeTtcCmsClient()
     ttc_studio = ttc_studio_client or FakeTtcStudioClient()
+    feji_admin = feji_admin_client or FakeFejiAdminClient()
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_story_fetcher] = lambda: fetcher
     app.dependency_overrides[get_cms_client] = lambda: cms
     app.dependency_overrides[get_issue_sheet_client] = lambda: sheet
     app.dependency_overrides[get_ttc_cms_client] = lambda: ttc_cms
     app.dependency_overrides[get_ttc_studio_client] = lambda: ttc_studio
+    app.dependency_overrides[get_feji_admin_client] = lambda: feji_admin
     return TestClient(app), TestingSessionLocal
 
 
@@ -2318,3 +2378,277 @@ def test_publish_unexpected_exception_resets_status_and_marks_cms_error(tmp_path
             assert (detail["error_message"] or "").startswith("[Lỗi đăng CMS]")
     finally:
         app.dependency_overrides.clear()
+
+
+def test_feji_admin_login_mode_config_connect_publish_verify_unpublish(tmp_path: Path) -> None:
+    base = "https://feji-login-src.example/book"
+    pages = {
+        f"{base}/ch-1": """
+            <html><head><title>Midnight Promise</title>
+            <meta property="og:image" content="https://img.example/cover.jpg" /></head>
+            <body><article><h1>Midnight Promise</h1>
+            <p>Chapter 1</p><p>Opening paragraph for chapter one with plenty of readable content.</p>
+            <p>Chapter 2</p><p>Second chapter paragraph continuing the dramatic story cleanly.</p>
+            <p>Chapter 3</p><p>Third chapter finale paragraph wrapping up the arc nicely.</p>
+            </article></body></html>
+        """
+    }
+
+    fetcher = FakeFetcher(pages)
+    cms = FakeCmsClient()
+    feji_admin = FakeFejiAdminClient()
+    client, _ = _build_test_client(fetcher, cms, feji_admin_client=feji_admin)
+
+    try:
+        with client:
+            cfg_res = client.patch(
+                "/api/v1/stories/config",
+                json={
+                    "cms_provider": "feji",
+                    "feji_auth_mode": "login",
+                    "api_base_url": "https://vmteasyaz.feji.io/admin",
+                    "cms_login_email": "admin",
+                    "cms_password": "FejiPassword123!",
+                    "cms_publish_status": "published",
+                    "story_output_dir": str(tmp_path / "story"),
+                    "auto_translate_en": False,
+                    "auto_download_images": True,
+                },
+            )
+            assert cfg_res.status_code == 200, cfg_res.text
+            cfg_data = cfg_res.json()
+            assert cfg_data["cms_provider"] == "feji"
+            assert cfg_data["feji_auth_mode"] == "login"
+            assert cfg_data["api_base_url"] == "https://vmteasyaz.feji.io"
+            assert cfg_data["website_domain"] == "vmteasyaz.feji.io"
+            assert cfg_data["has_api_token"] is False
+            assert cfg_data["has_cms_password"] is True
+
+            meta_res = client.post("/api/v1/stories/cms/connect")
+            assert meta_res.status_code == 200, meta_res.text
+            meta_data = meta_res.json()
+            assert meta_data["cms_provider"] == "feji"
+            assert meta_data["feji_auth_mode"] == "login"
+            assert len(meta_data["categories"]) == 2
+            assert len(meta_data["tags"]) == 2
+
+            scrape_res = client.post(
+                "/api/v1/stories/scrape?inline=true",
+                json={"url": f"{base}/ch-1", "delay_seconds": 0.0},
+            )
+            assert scrape_res.status_code == 202, scrape_res.text
+            story_id = scrape_res.json()["id"]
+            assert scrape_res.json()["total_chapters"] == 3
+
+            pub_res = client.post(
+                f"/api/v1/stories/{story_id}/publish",
+                json={"category_id": 14, "tag_ids": [111], "apply_image_to_all": True, "upload_images_to_cdn": True},
+            )
+            assert pub_res.status_code == 200, pub_res.text
+            pub_data = pub_res.json()
+            assert pub_data["verified"] is True
+            assert pub_data["published_post_count"] == 3
+            assert pub_data["first_chapter_url"] == "https://vmteasyaz.feji.io/blog/chapter-1-feji-login-novel"
+            assert pub_data["story"]["status"] == "published"
+            assert len(feji_admin.published_calls) == 1
+            assert feji_admin.published_calls[0]["username"] == "admin"
+            assert feji_admin.published_calls[0]["category_id"] == 14
+            assert feji_admin.published_calls[0]["tag_ids"] == [111]
+            assert len(cms.created_series_calls) == 0  # Token API must NOT be called
+
+            ver_res = client.post(f"/api/v1/stories/{story_id}/verify")
+            assert ver_res.status_code == 200, ver_res.text
+            assert ver_res.json()["verified"] is True
+
+            unpub_res = client.post(f"/api/v1/stories/{story_id}/unpublish")
+            assert unpub_res.status_code == 200, unpub_res.text
+            assert unpub_res.json()["deleted_posts_count"] == 3
+            assert feji_admin.deleted_batches == [[9101, 9102, 9103]]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_real_feji_admin_client_async_flow_and_put_fallback(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import json as _json
+    import httpx
+    from app.modules.stories import feji_admin_client as feji_mod
+
+    posts_store: dict[int, dict[str, Any]] = {}
+    slug_to_id: dict[str, int] = {}
+    next_post_id = 5000
+    put_updates: list[tuple[int, dict[str, Any]]] = []
+    deleted_ids: list[int] = []
+    uploaded_put_count = 0
+    fail_first_slug_once = True
+    auto_sync_reciprocal = False  # Exercise PUT fallback!
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_post_id, uploaded_put_count, fail_first_slug_once
+        path = request.url.path
+
+        if request.url.host == "storage-put.example":
+            uploaded_put_count += 1
+            return httpx.Response(200)
+
+        if request.method == "GET" and path == "/login":
+            return httpx.Response(200, text='<form><input type="hidden" name="_token" value="login-tok-1" /></form>')
+        if request.method == "POST" and path == "/login":
+            return httpx.Response(
+                302,
+                headers={"Location": "/admin/dashboard", "Set-Cookie": "feji_sess=abc; Path=/"},
+            )
+        if request.method == "GET" and path == "/admin/dashboard":
+            return httpx.Response(200, text='<html><head><meta name="csrf-token" content="spa-csrf-1" /></head></html>')
+        if request.method == "GET" and path == "/admin/api/v1/me":
+            assert request.headers.get("X-CSRF-TOKEN") == "spa-csrf-1"
+            return httpx.Response(200, json={"ok": True, "data": {"user": {"id": 4, "username": "admin"}}})
+        if request.method == "GET" and path == "/admin/api/v1/taxonomies/categories":
+            return httpx.Response(
+                200,
+                json={"ok": True, "data": {"current_page": 1, "last_page": 1, "data": [{"id": 14, "title": "Fighter"}]}},
+            )
+        if request.method == "GET" and path == "/admin/api/v1/taxonomies/tags":
+            return httpx.Response(
+                200,
+                json={"ok": True, "data": {"current_page": 1, "last_page": 1, "data": [{"id": 111, "title": "Drama"}]}},
+            )
+        if request.method == "POST" and path == "/admin/api/v1/uploads/presigned-image-url":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": {
+                        "upload": {
+                            "method": "PUT",
+                            "url": "https://storage-put.example/upload/cover.jpg",
+                            "headers": {"Content-Type": "image/jpeg", "Content-Length": "12"},
+                        },
+                        "fileUrl": "https://storage-1.igallery.blog/assets/hosted-cover.jpg",
+                    },
+                },
+            )
+        if request.method == "POST" and path == "/admin/api/v1/posts":
+            body = _json.loads(request.content.decode("utf-8"))
+            if fail_first_slug_once:
+                fail_first_slug_once = False
+                return httpx.Response(
+                    422,
+                    json={"message": "The slug has already been taken.", "errors": {"slug": ["The slug has already been taken."]}},
+                )
+            next_post_id += 1
+            pid = next_post_id
+            slug = body["slug"]
+            rec = {
+                "id": pid,
+                "title": body["title"],
+                "slug": slug,
+                "image": body.get("image") or "",
+                "permalink": f"https://vmteasyaz.feji.io/blog/{slug}",
+                "description": body["description"],
+                "seo_title": body.get("seo_title") or "",
+                "seo_description": body.get("seo_description") or "",
+                "seo_keywords": body.get("seo_keywords") or "",
+                "selected_categories": body.get("selected_categories") or [],
+                "selected_tags": body.get("selected_tags") or [],
+                "is_active": body.get("is_active", True),
+                "is_home": body.get("is_home", True),
+                "is_top": body.get("is_top", True),
+                "series_id": body.get("series_id"),
+                "prev_chapter": body.get("prev_chapter"),
+                "next_chapter": body.get("next_chapter"),
+                "version": "1",
+            }
+            posts_store[pid] = rec
+            slug_to_id[slug] = pid
+            if auto_sync_reciprocal and rec["prev_chapter"] and rec["prev_chapter"] in slug_to_id:
+                posts_store[slug_to_id[rec["prev_chapter"]]]["next_chapter"] = slug
+            return httpx.Response(201, json={"ok": True, "message": "Post created.", "data": rec})
+        if request.method == "GET" and path.startswith("/admin/api/v1/posts/"):
+            pid = int(path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={"ok": True, "data": posts_store[pid]})
+        if request.method == "PUT" and path.startswith("/admin/api/v1/posts/"):
+            pid = int(path.rsplit("/", 1)[-1])
+            body = _json.loads(request.content.decode("utf-8"))
+            put_updates.append((pid, body))
+            posts_store[pid].update(
+                {
+                    "prev_chapter": body.get("prev_chapter"),
+                    "next_chapter": body.get("next_chapter"),
+                    "version": "2",
+                }
+            )
+            return httpx.Response(200, json={"ok": True, "data": posts_store[pid]})
+        if request.method == "DELETE" and path.startswith("/admin/api/v1/posts/"):
+            pid = int(path.rsplit("/", 1)[-1])
+            deleted_ids.append(pid)
+            posts_store.pop(pid, None)
+            return httpx.Response(200, json={"ok": True, "message": "Post deleted."})
+        if request.method == "GET" and path.startswith("/blog/"):
+            return httpx.Response(200, text="<html><body>Public chapter</body></html>")
+        raise AssertionError(f"Unexpected Feji Admin request: {request.method} {request.url}")
+
+    real_async_client = httpx.AsyncClient
+
+    class MockFejiAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(feji_mod.httpx, "AsyncClient", MockFejiAsyncClient)
+
+    cover_file = tmp_path / "cover.jpg"
+    cover_file.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+
+    async def _run():
+        c = feji_mod.FejiAdminClient()
+        meta = await c.fetch_metadata("https://vmteasyaz.feji.io/admin", "admin", "Vnpt@123")
+        pub = await c.publish_story(
+            "https://vmteasyaz.feji.io/admin",
+            "admin",
+            "Vnpt@123",
+            story_title="The Silver Key",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "text", "text": "Chapter 1 text."}]},
+                {"chapter_number": 2, "title": "Ch 2", "elements": [{"type": "text", "text": "Chapter 2 text."}]},
+                {"chapter_number": 3, "title": "Ch 3", "elements": [{"type": "text", "text": "Chapter 3 text."}]},
+            ],
+            category_id=14,
+            tag_ids=[111],
+            status_value="published",
+            apply_image_to_all=True,
+            upload_images_to_cdn=True,
+            cover_local_path=str(cover_file),
+            cover_image_url="https://orig.example/cover.jpg",
+        )
+        ok, errs = await c.verify_posts(
+            "https://vmteasyaz.feji.io",
+            "admin",
+            "Vnpt@123",
+            posts=pub["posts"],
+            expect_published=True,
+        )
+        deleted = await c.delete_posts(
+            "https://vmteasyaz.feji.io",
+            "admin",
+            "Vnpt@123",
+            [p["postId"] for p in pub["posts"]],
+        )
+        return meta, pub, ok, errs, deleted
+
+    meta, pub, ok, errs, deleted = asyncio.run(_run())
+    assert meta["categories"] == [{"id": 14, "name": "Fighter"}]
+    assert meta["tags"] == [{"id": 111, "name": "Drama"}]
+    assert uploaded_put_count == 1
+    assert pub["uploaded_images_count"] == 1
+    assert pub["cover_image_url"] == "https://storage-1.igallery.blog/assets/hosted-cover.jpg"
+    assert len(pub["posts"]) == 3
+    # First chapter retried slug collision with -2 suffix
+    assert pub["posts"][0]["slug"].endswith("-2")
+    # Fallback PUT linked ch1 -> ch2 and ch2 -> ch3
+    assert len(put_updates) == 2
+    assert put_updates[0][1]["next_chapter"] == pub["posts"][1]["slug"]
+    assert put_updates[1][1]["next_chapter"] == pub["posts"][2]["slug"]
+    assert ok is True, errs
+    assert deleted == 3
+    assert len(deleted_ids) == 3

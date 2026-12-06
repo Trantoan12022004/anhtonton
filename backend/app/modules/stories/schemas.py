@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 
 CmsProviderType = Literal["feji", "ttc_cms", "ttc_studio"]
+FejiAuthModeType = Literal["token", "login"]
 CmsPublishStatusType = Literal["published", "draft"]
 CmsStudioChapterMode = Literal["per_chapter_linked", "single_post"]
 
@@ -16,6 +17,7 @@ class CmsTargetSiteOut(BaseModel):
 
 class StoryConfigOut(BaseModel):
     cms_provider: CmsProviderType = "feji"
+    feji_auth_mode: FejiAuthModeType = "token"
     api_base_url: str
     website_domain: str | None = None
     has_api_token: bool
@@ -39,6 +41,7 @@ class StoryConfigOut(BaseModel):
 
 class StoryConfigUpdate(BaseModel):
     cms_provider: CmsProviderType | None = None
+    feji_auth_mode: FejiAuthModeType | None = None
     api_base_url: str | None = None
     website_domain: str | None = None
     api_token: str | None = None
@@ -80,6 +83,7 @@ class CmsSeriesOut(BaseModel):
 
 class CmsMetadataOut(BaseModel):
     cms_provider: CmsProviderType = "feji"
+    feji_auth_mode: FejiAuthModeType | None = None
     api_base_url: str
     categories: list[CmsCategoryOut] = Field(default_factory=list)
     tags: list[CmsTagOut] = Field(default_factory=list)
