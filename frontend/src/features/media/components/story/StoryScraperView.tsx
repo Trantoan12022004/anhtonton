@@ -490,7 +490,9 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                     <div className="flex items-center gap-2 font-semibold text-emerald-300">
                       <CheckCircle2 className="h-4 w-4" />
                       <span>
-                        Link Chương 1 đã đăng (Series: {detail.cms_series_name ?? detail.title})
+                        {detail.cms_series_name
+                          ? `Link Chương 1 đã đăng (Series: ${detail.cms_series_name})`
+                          : `Link Chương 1 đã đăng (${detail.total_chapters} bài độc lập · có nút Next chương)`}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -730,7 +732,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                                 ? "Đăng gộp 1 bài viết lên Website con TTC Studio."
                                 : "Mặc định đăng 1 bài / 1 chương lên Website con TTC Studio và tự nối Chapter Links."
                               : cfg?.feji_auth_mode === "login"
-                                ? "Đăng nhập Feji (/admin): đăng mỗi chương 1 bài riêng và tự nối Previous / Next Chapter (không cần API Token)."
+                                ? "Đăng nhập Feji (/admin): đăng mỗi chương 1 bài độc lập (không tạo Series) và tự gắn nút Previous / Next Chapter chuyển bài ở cuối mỗi chương."
                                 : "Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố (2), -2..."}
                         </p>
                       </div>
@@ -749,9 +751,11 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                     </div>
 
                     <div className="grid gap-3 sm:grid-cols-3">
-                      <div className="sm:col-span-2">
+                      <div className={cfg?.cms_provider === "feji" && cfg?.feji_auth_mode === "login" ? "sm:col-span-3" : "sm:col-span-2"}>
                         <label className="block text-[11px] font-medium text-zinc-300">
-                          Tên Series / Truyện đăng lên CMS
+                          {cfg?.cms_provider === "feji" && cfg?.feji_auth_mode === "login"
+                            ? "Tên truyện (dùng đặt tiêu đề từng bài chương)"
+                            : "Tên Series / Truyện đăng lên CMS"}
                         </label>
                         <input
                           type="text"
@@ -761,18 +765,20 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                         />
                       </div>
 
-                      <div>
-                        <label className="block text-[11px] font-medium text-zinc-300">
-                          Username tác giả (author)
-                        </label>
-                        <input
-                          type="text"
-                          value={publishAuthor}
-                          onChange={(e) => setPublishAuthor(e.target.value)}
-                          placeholder="Để trống = theo token"
-                          className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
+                      {!(cfg?.cms_provider === "feji" && cfg?.feji_auth_mode === "login") && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-zinc-300">
+                            Username tác giả (author)
+                          </label>
+                          <input
+                            type="text"
+                            value={publishAuthor}
+                            onChange={(e) => setPublishAuthor(e.target.value)}
+                            placeholder="Để trống = theo token"
+                            className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                      )}
                     </div>
 
                     {cmsMeta && (
