@@ -222,6 +222,10 @@ export function startBatchRenderJob(payload: {
   return apiPost<BatchRenderJob>("/studio/jobs/batch", payload);
 }
 
+export function cancelBatchRenderJob(jobId: number): Promise<BatchRenderJob> {
+  return apiPost<BatchRenderJob>(`/studio/jobs/batch/${jobId}/cancel`);
+}
+
 export function deleteBatchRenderJob(jobId: number): Promise<void> {
   return apiDelete(`/studio/jobs/batch/${jobId}`);
 }
