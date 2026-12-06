@@ -51,6 +51,7 @@ class StoryCmsConfig(Base):
     issue_sheet_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     issue_sheet_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
     cms_provider: Mapped[str] = mapped_column(String(32), default="feji", nullable=False)
+    feji_auth_mode: Mapped[str] = mapped_column(String(32), default="token", nullable=False)
     cms_login_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     encrypted_cms_password: Mapped[str | None] = mapped_column(Text, nullable=True)
     masked_cms_password: Mapped[str | None] = mapped_column(String(64), nullable=True)
