@@ -130,7 +130,7 @@ const ORIGIN_META: Record<ContentOriginMode, { label: string; badgeClass: string
 
 export function ContentWarehouseModule() {
   const queryClient = useQueryClient();
-  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
 
   const [statusFilter, setStatusFilter] = useState<UnifiedContentStatusFilter>("all");
   const [originFilter, setOriginFilter] = useState<ContentOriginMode | "all">("all");

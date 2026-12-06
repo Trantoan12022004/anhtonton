@@ -28,7 +28,7 @@ import type { ColorFilterItem } from "./types";
 
 export function CapcutFilterGallery() {
   const queryClient = useQueryClient();
-  const [backendUrl, setBackendUrl] = useState("http://127.0.0.1:8765");
+  const [backendUrl, setBackendUrl] = useState("http://127.0.0.1:8766");
   const [sourceTab, setSourceTab] = useState<"all" | "capcut_cache" | "custom" | "builtin">("all");
   const [search, setSearch] = useState("");
   const [selectedFilterId, setSelectedFilterId] = useState<number | null>(null);

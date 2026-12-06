@@ -1,4 +1,4 @@
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8765";
+export const DEFAULT_BACKEND_URL = "http://127.0.0.1:8766";
 
 export async function getBackendBaseUrl(): Promise<string> {
   if (window.desktopApi) {

@@ -51,7 +51,7 @@ const NAMING_MODES: Array<{ value: NamingMode; label: string; hint: string }> = 
 
 export function ReelsDownloaderView({ onOpenFolderList }: ReelsDownloaderViewProps) {
   const queryClient = useQueryClient();
-  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
   const [urlsText, setUrlsText] = useState("");
   const [namingMode, setNamingMode] = useState<NamingMode>("continue");
   const [customOutputDir, setCustomOutputDir] = useState<string | null>(null);

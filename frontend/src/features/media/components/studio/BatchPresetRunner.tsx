@@ -49,7 +49,7 @@ export function BatchPresetRunner({
   onOpenSettingsTab,
 }: BatchPresetRunnerProps) {
   const queryClient = useQueryClient();
-  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
 
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
   const [videoSearch, setVideoSearch] = useState("");

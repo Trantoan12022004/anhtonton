@@ -79,7 +79,7 @@ export function AutoPipelineRunner({
   onOpenSettingsTab,
 }: AutoPipelineRunnerProps) {
   const queryClient = useQueryClient();
-  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
 
   const [reelsText, setReelsText] = useState("");
   const [pipelineMode, setPipelineMode] = useState<"render_with_presets" | "caption_only_wait_video">(

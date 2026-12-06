@@ -5,8 +5,8 @@
   "description": "AutoReel Studio Lite - Windows Desktop App",
   "main": "dist-electron/main.js",
   "scripts": {
-    "dev:vite": "vite --host 127.0.0.1 --port 5173",
-    "dev:electron": "tsc -p tsconfig.electron.json && wait-on http://127.0.0.1:5173 && electron .",
+    "dev:vite": "vite --host 127.0.0.1 --port 5174",
+    "dev:electron": "tsc -p tsconfig.electron.json && wait-on http://127.0.0.1:5174 && electron .",
     "dev": "concurrently -k \"npm run dev:vite\" \"npm run dev:electron\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "build": "vite build && tsc -p tsconfig.electron.json"

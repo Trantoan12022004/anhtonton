@@ -40,7 +40,7 @@ export function VideoListBrowser({
   headerActions,
 }: VideoListBrowserProps) {
   const queryClient = useQueryClient();
-  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
+  const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("name");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");

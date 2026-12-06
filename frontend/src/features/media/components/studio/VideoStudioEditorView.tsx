@@ -234,7 +234,7 @@ export function VideoStudioEditorView() {
   const presetNameInputRef = useRef<HTMLInputElement | null>(null);
   const hasInitializedPresetRef = useRef(false);
 
-  const [backendUrl, setBackendUrl] = useState("http://127.0.0.1:8765");
+  const [backendUrl, setBackendUrl] = useState("http://127.0.0.1:8766");
   const [activeTab, setActiveTab] = useState<EditorPanelTab>("filter");
   const [editingPresetId, setEditingPresetId] = useState<number | null>(null);
   const [draft, setDraft] = useState<StudioPresetPayload>(() => makeEmptyDraft());

@@ -434,7 +434,7 @@ function buildCodeSnippet(apiBaseUrl: string, ep: EndpointDoc, lang: SnippetLang
 }
 
 export function MediaApiDocsView() {
-  const [backendOrigin, setBackendOrigin] = useState("http://127.0.0.1:8765");
+  const [backendOrigin, setBackendOrigin] = useState("http://127.0.0.1:8766");
   const [category, setCategory] = useState<ApiCategory>("all");
   const [expandedId, setExpandedId] = useState<string>("story-scrape-and-publish");
   const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");

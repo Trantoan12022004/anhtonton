@@ -6,8 +6,8 @@ import path from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, WebContentsView } from "electron";
 import { initAutoUpdater, stopAutoUpdaterTimers } from "./updater";
 
-const DEFAULT_BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8765";
-const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5173";
+const DEFAULT_BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8766";
+const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5174";
 const IN_APP_TOOLBAR_HEIGHT = 46;
 
 let activeBackendUrl = DEFAULT_BACKEND_URL;
@@ -482,7 +482,7 @@ function isPortAvailable(port: number): Promise<boolean> {
   });
 }
 
-async function findFreeBackendPort(preferred = 8765): Promise<number> {
+async function findFreeBackendPort(preferred = 8766): Promise<number> {
   if (await isPortAvailable(preferred)) {
     return preferred;
   }
@@ -642,6 +642,10 @@ async function prepareForCleanShutdown(reason: "exit" | "update"): Promise<void>
     // Brief pause so Windows releases file locks inside resources/backend before NSIS overwrites files
     await new Promise((r) => setTimeout(r, 500));
   }
+}
+
+if (!app.isPackaged) {
+  app.setName("AutoReel Studio Lite Dev");
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

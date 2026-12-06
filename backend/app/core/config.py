@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     app_version: str = "1.0.0-lite"
     app_env: str = "development"
     api_host: str = "127.0.0.1"
-    api_port: int = 8765
+    api_port: int = 8766
 
     app_data_dir: str | None = None
     tools_dir: str | None = None
