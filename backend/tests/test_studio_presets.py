@@ -429,8 +429,8 @@ def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
             icons = client.get("/api/v1/studio/icons").json()
             outros = client.get("/api/v1/studio/outros").json()
 
-            # 6 parametric builtins + 6 bundled filters = 12 filters total
-            assert len(filters) >= 12
+            # 6 parametric builtins + 51 bundled filters = 57 filters total
+            assert len(filters) >= 57
             flt_by_name = {f["name"]: f for f in filters}
             for expected_name in (
                 "Neon Tide",
@@ -439,6 +439,10 @@ def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
                 "Sunless Sky",
                 "Cloud Glow",
                 "Moody Blue City",
+                "Kodak 2383 Cinema",
+                "Fuji Pro Neg Hi",
+                "Cold Porcelain",
+                "Korean Glass Skin",
             ):
                 assert expected_name in flt_by_name
                 assert Path(flt_by_name[expected_name]["lut_cube_path"]).is_file()
@@ -455,10 +459,18 @@ def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
             assert Path(outros[0]["file_path"]).is_file()
             outro_id = outros[0]["id"]
 
-            # 3 presets with remapped filter_id, outro_id, and overlay icon_id
-            assert len(presets) == 3
+            # 6 presets with remapped filter_id, outro_id, and overlay icon_id
+            expected_presets = {
+                "Preset 2",
+                "Preset 3",
+                "Preset 2 (Copy)",
+                "Warm Film",
+                "Fuji Pro Neg Hi",
+                "Fuji Pro Neg Hi (Copy)",
+            }
+            assert len(presets) == len(expected_presets)
             preset_by_name = {p["name"]: p for p in presets}
-            assert set(preset_by_name.keys()) == {"Preset 2", "Preset 3", "Preset 2 (Copy)"}
+            assert set(preset_by_name.keys()) == expected_presets
 
             p2 = preset_by_name["Preset 2"]
             assert p2["filter_id"] == flt_by_name["Neon Tide"]["id"]
@@ -471,13 +483,21 @@ def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
             assert p3["outro_id"] == outro_id
 
             p2_copy = preset_by_name["Preset 2 (Copy)"]
-            assert p2_copy["filter_id"] == flt_by_name["Moody Blue City"]["id"]
+            assert p2_copy["filter_id"] == flt_by_name["Noir B&W"]["id"]
             assert p2_copy["outro_id"] == outro_id
+
+            p_warm = preset_by_name["Warm Film"]
+            assert p_warm["filter_id"] == flt_by_name["Warm Film"]["id"]
+            assert p_warm["outro_id"] == outro_id
+
+            p_fuji = preset_by_name["Fuji Pro Neg Hi"]
+            assert p_fuji["filter_id"] == flt_by_name["Fuji Pro Neg Hi"]["id"]
+            assert p_fuji["outro_id"] == outro_id
 
             # Idempotency check: deleting a bundled preset must NOT re-seed it on next API call
             del_res = client.delete(f"/api/v1/studio/presets/{p2_copy['id']}")
             assert del_res.status_code == 204
             after_del = client.get("/api/v1/studio/presets").json()
-            assert {p["name"] for p in after_del} == {"Preset 2", "Preset 3"}
+            assert {p["name"] for p in after_del} == expected_presets - {"Preset 2 (Copy)"}
     finally:
         app.dependency_overrides.clear()
