@@ -167,7 +167,9 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
         text:
           meta.cms_provider === "ttc_studio"
             ? `Kết nối TTC Studio thành công: ${meta.sites.length} website con, ${meta.categories.length} danh mục.`
-            : `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
+            : meta.cms_provider === "feji" && meta.feji_auth_mode === "login"
+              ? `Đăng nhập Feji (/admin) thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags.`
+              : `Kết nối CMS thành công: ${meta.categories.length} danh mục, ${meta.tags.length} tags, ${meta.series.length} series.`,
       });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
@@ -727,7 +729,9 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                               ? cfg.cms_studio_chapter_mode === "single_post"
                                 ? "Đăng gộp 1 bài viết lên Website con TTC Studio."
                                 : "Mặc định đăng 1 bài / 1 chương lên Website con TTC Studio và tự nối Chapter Links."
-                              : "Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố (2), -2..."}
+                              : cfg?.feji_auth_mode === "login"
+                                ? "Đăng nhập Feji (/admin): đăng mỗi chương 1 bài riêng và tự nối Previous / Next Chapter (không cần API Token)."
+                                : "Mặc định tạo Series mới hoàn toàn; nếu trùng tên/slug đã có sẽ tự thêm hậu tố (2), -2..."}
                         </p>
                       </div>
 
@@ -836,13 +840,20 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                               <input
                                 type="checkbox"
                                 checked={uploadImagesToCdn}
-                                disabled={!cfg?.has_upload_token}
+                                disabled={cfg?.feji_auth_mode !== "login" && !cfg?.has_upload_token}
                                 onChange={(e) => setUploadImagesToCdn(e.target.checked)}
                               />
                               <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
-                              <span className={!cfg?.has_upload_token ? "text-zinc-500" : ""}>
-                                Upload ảnh lên CDN blog{" "}
-                                {!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}
+                              <span
+                                className={
+                                  cfg?.feji_auth_mode !== "login" && !cfg?.has_upload_token
+                                    ? "text-zinc-500"
+                                    : ""
+                                }
+                              >
+                                {cfg?.feji_auth_mode === "login"
+                                  ? "Upload ảnh lên CDN qua phiên Feji (/admin)"
+                                  : `Upload ảnh lên CDN blog ${!cfg?.has_upload_token ? "(chưa nhập bsu_ token)" : ""}`}
                               </span>
                             </label>
                           </>

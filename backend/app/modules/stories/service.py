@@ -28,6 +28,11 @@ from app.modules.stories.cms_client import (
 )
 from app.modules.stories.parsers import slugify
 from app.modules.stories.sheets_issues_client import IssueSheetClient, IssueSheetError
+from app.modules.stories.feji_admin_client import (
+    FejiAdminClient,
+    get_feji_admin_client,
+    normalize_feji_origin,
+)
 from app.modules.stories.ttc_cms_client import (
     TtcCmsClient,
     build_ttc_cms_body,
@@ -107,6 +112,7 @@ def _loads_json(raw: str | None, fallback: Any) -> Any:
 def get_config_out(db: Session) -> StoryConfigOut:
     cfg = ensure_story_config(db)
     provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    feji_mode = cfg.feji_auth_mode if cfg.feji_auth_mode in ("token", "login") else "token"
     pub_status = cfg.cms_publish_status if cfg.cms_publish_status in ("published", "draft") else "published"
     ch_mode = (
         cfg.cms_studio_chapter_mode
@@ -115,6 +121,7 @@ def get_config_out(db: Session) -> StoryConfigOut:
     )
     return StoryConfigOut(
         cms_provider=provider,  # type: ignore[arg-type]
+        feji_auth_mode=feji_mode,  # type: ignore[arg-type]
         api_base_url=cfg.api_base_url,
         website_domain=cfg.website_domain,
         has_api_token=bool(cfg.encrypted_api_token),
@@ -141,27 +148,35 @@ def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
     cfg = ensure_story_config(db)
     if payload.cms_provider is not None:
         cfg.cms_provider = payload.cms_provider
+    if payload.feji_auth_mode is not None:
+        cfg.feji_auth_mode = payload.feji_auth_mode
 
     active_provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    active_feji_mode = cfg.feji_auth_mode if cfg.feji_auth_mode in ("token", "login") else "token"
+    uses_origin_url = active_provider in ("ttc_cms", "ttc_studio") or (
+        active_provider == "feji" and active_feji_mode == "login"
+    )
     if payload.api_base_url is not None:
         try:
-            normalized = (
-                normalize_site_origin(payload.api_base_url)
-                if active_provider in ("ttc_cms", "ttc_studio")
-                else normalize_api_base_url(payload.api_base_url)
-            )
+            if active_provider == "feji" and active_feji_mode == "login":
+                normalized = normalize_feji_origin(payload.api_base_url)
+            elif active_provider in ("ttc_cms", "ttc_studio"):
+                normalized = normalize_site_origin(payload.api_base_url)
+            else:
+                normalized = normalize_api_base_url(payload.api_base_url)
         except CmsApiError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
         cfg.api_base_url = normalized
         if payload.website_domain is None and active_provider != "ttc_studio":
             cfg.website_domain = urlparse(normalized).netloc
-    elif payload.cms_provider is not None and cfg.api_base_url:
+    elif (payload.cms_provider is not None or payload.feji_auth_mode is not None) and cfg.api_base_url:
         try:
-            cfg.api_base_url = (
-                normalize_site_origin(cfg.api_base_url)
-                if active_provider in ("ttc_cms", "ttc_studio")
-                else normalize_api_base_url(cfg.api_base_url)
-            )
+            if active_provider == "feji" and active_feji_mode == "login":
+                cfg.api_base_url = normalize_feji_origin(cfg.api_base_url)
+            elif uses_origin_url:
+                cfg.api_base_url = normalize_site_origin(cfg.api_base_url)
+            else:
+                cfg.api_base_url = normalize_api_base_url(cfg.api_base_url)
         except CmsApiError:
             pass
 
@@ -236,9 +251,11 @@ async def connect_cms_metadata(
     cms_client: CmsApiClient,
     ttc_cms_client: TtcCmsClient | None = None,
     ttc_studio_client: TtcStudioClient | None = None,
+    feji_admin_client: FejiAdminClient | None = None,
 ) -> CmsMetadataOut:
     cfg = ensure_story_config(db)
     provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    feji_mode = cfg.feji_auth_mode if cfg.feji_auth_mode in ("token", "login") else "token"
 
     if provider == "ttc_cms":
         if not cfg.cms_login_email or not cfg.encrypted_cms_password:
@@ -310,6 +327,34 @@ async def connect_cms_metadata(
             selected_site_id=str(selected_site_id) if selected_site_id else None,
         )
 
+    if provider == "feji" and feji_mode == "login":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa nhập Tài khoản/Email hoặc Mật khẩu đăng nhập Site Feji (/admin).",
+            )
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_feji = feji_admin_client or get_feji_admin_client()
+        try:
+            meta = await client_feji.fetch_metadata(cfg.api_base_url, cfg.cms_login_email, password)
+        except CmsApiError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+        return CmsMetadataOut(
+            cms_provider="feji",
+            feji_auth_mode="login",
+            api_base_url=cfg.api_base_url,
+            categories=[
+                CmsCategoryOut(id=int(c["id"]), name=str(c.get("name") or f"Cat {c['id']}"))
+                for c in meta.get("categories") or []
+                if c.get("id") is not None
+            ],
+            tags=[
+                CmsTagOut(id=int(t["id"]), name=str(t.get("name") or f"Tag {t['id']}"))
+                for t in meta.get("tags") or []
+                if t.get("id") is not None
+            ],
+        )
+
     if not cfg.encrypted_api_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -323,6 +368,7 @@ async def connect_cms_metadata(
 
     return CmsMetadataOut(
         cms_provider="feji",
+        feji_auth_mode="token",
         api_base_url=cfg.api_base_url,
         categories=[
             CmsCategoryOut(id=int(c["id"]), name=str(c.get("name") or f"Cat {c['id']}"))
@@ -1442,6 +1488,143 @@ async def _publish_via_ttc_studio(
     )
 
 
+async def _publish_via_feji_admin(
+    db: Session,
+    story: ScrapedStory,
+    cfg: StoryCmsConfig,
+    payload: StoryPublishRequest,
+    chapters_dicts: list[dict[str, Any]],
+    feji_admin_client: FejiAdminClient,
+) -> StoryPublishResultOut:
+    if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chưa cấu hình Tài khoản/Email hoặc Mật khẩu đăng nhập Site Feji (/admin).",
+        )
+
+    password = decrypt_secret(cfg.encrypted_cms_password)
+    desired_title = (payload.title or story.title).strip() or story.title
+    category_id = payload.category_id if payload.category_id is not None else cfg.default_category_id
+    tag_ids = (
+        payload.tag_ids
+        if payload.tag_ids is not None
+        else [int(x) for x in _loads_json(cfg.default_tag_ids_json, []) if str(x).isdigit()]
+    )
+    pub_status = payload.publish_status or cfg.cms_publish_status or "published"
+
+    story.status = "publishing"
+    story.error_message = None
+    story.progress_message = f"Đang đăng {len(chapters_dicts)} chương (1 bài / 1 chương + Next chương) lên Feji (/admin)..."
+    db.commit()
+
+    try:
+        res = await feji_admin_client.publish_story(
+            cfg.api_base_url,
+            cfg.cms_login_email,
+            password,
+            story_title=desired_title,
+            chapters=chapters_dicts,
+            category_id=category_id,
+            tag_ids=tag_ids,
+            status_value=pub_status,
+            apply_image_to_all=payload.apply_image_to_all,
+            upload_images_to_cdn=payload.upload_images_to_cdn,
+            cover_local_path=story.cover_local_path,
+            cover_image_url=story.cover_image_url,
+        )
+    except CmsApiError as exc:
+        story.status = "uncertain" if exc.uncertain else "ready"
+        story.error_message = exc.message
+        story.progress_message = "Đăng bài lên Feji (/admin) gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from exc
+    except Exception as exc:
+        err_msg = f"[Lỗi đăng CMS] {exc}"
+        story.status = "ready"
+        story.error_message = err_msg
+        story.progress_message = "Đăng bài lên Feji (/admin) gặp lỗi."
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err_msg) from exc
+
+    created_posts = res.get("posts") or []
+    first_url = res.get("first_chapter_url")
+    first_id = int(created_posts[0]["postId"]) if created_posts and created_posts[0].get("postId") else None
+    first_slug = str(created_posts[0].get("slug") or "") if created_posts else ""
+    uploaded_count = int(res.get("uploaded_images_count") or 0)
+    final_cover = res.get("cover_image_url") or story.cover_image_url
+
+    pub_record: dict[str, Any] = {
+        "provider": "feji_admin",
+        "feji_auth_mode": "login",
+        "api_base_url": cfg.api_base_url,
+        "publish_status": pub_status,
+        "linked_chapters": bool(res.get("linked_chapters")),
+        "link_warning": res.get("link_warning"),
+        "series_id": first_id,
+        "series_name": desired_title,
+        "series_slug": first_slug,
+        "first_chapter_url": first_url,
+        "cover_image_url": final_cover,
+        "uploaded_images_count": uploaded_count,
+        "posts": created_posts,
+        "verified": False,
+        "verify_errors": [],
+    }
+    story.cms_series_id = first_id
+    story.cms_series_name = desired_title
+    story.cms_series_slug = first_slug
+    story.first_chapter_url = first_url
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    story.status = "verifying"
+    story.progress_message = "Đang xác minh các chương & liên kết Next Chapter trên Feji (/admin)..."
+    db.commit()
+
+    ok, v_errors = await feji_admin_client.verify_posts(
+        cfg.api_base_url,
+        cfg.cms_login_email,
+        password,
+        posts=created_posts,
+        expect_published=(pub_status != "draft"),
+    )
+    if res.get("link_warning"):
+        v_errors.append(str(res["link_warning"]))
+    pub_record["verified"] = ok
+    pub_record["verify_errors"] = v_errors
+    story.publication_json = json.dumps(pub_record, ensure_ascii=False)
+    if ok:
+        story.status = "published"
+        story.progress_message = f"Đã đăng & xác minh {len(created_posts)} bài (có Next Chapter) lên Feji (/admin)."
+        story.error_message = None
+    else:
+        story.status = "verifying"
+        story.error_message = " | ".join(v_errors[:4])
+        story.progress_message = "Đã đăng lên Feji (/admin) nhưng xác minh có cảnh báo."
+    db.commit()
+
+    if story.output_dir and Path(story.output_dir).is_dir():
+        (Path(story.output_dir) / "api-publication.json").write_text(
+            json.dumps(pub_record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    detail = get_story_detail(db, story.id)
+    return StoryPublishResultOut(
+        story=detail,
+        series_id=first_id,
+        series_name=desired_title,
+        series_slug=first_slug,
+        first_chapter_url=first_url,
+        published_post_count=len(created_posts),
+        uploaded_images_count=uploaded_count,
+        verified=ok,
+        message=(
+            f"Đăng {len(created_posts)} chương (1 bài / 1 chương + Next Chapter) lên Feji (/admin) thành công."
+            if ok
+            else f"Đã tạo {len(created_posts)} bài trên Feji (/admin) nhưng xác minh có cảnh báo: {story.error_message}"
+        ),
+    )
+
+
 async def publish_story(
     db: Session,
     story_id: int,
@@ -1449,10 +1632,12 @@ async def publish_story(
     cms_client: CmsApiClient,
     ttc_cms_client: TtcCmsClient | None = None,
     ttc_studio_client: TtcStudioClient | None = None,
+    feji_admin_client: FejiAdminClient | None = None,
 ) -> StoryPublishResultOut:
     cfg = ensure_story_config(db)
     provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
-    if provider == "feji" and not cfg.encrypted_api_token:
+    feji_mode = cfg.feji_auth_mode if cfg.feji_auth_mode in ("token", "login") else "token"
+    if provider == "feji" and feji_mode != "login" and not cfg.encrypted_api_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Chưa cấu hình CMS API Token. Hãy mở Cài đặt CMS để nhập Token trước.",
@@ -1481,11 +1666,11 @@ async def publish_story(
     existing_pub = _loads_json(story.publication_json, None)
     if isinstance(existing_pub, dict) and existing_pub.get("posts") and not existing_pub.get("verified"):
         return await verify_story_publication(
-            db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+            db, story_id, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
         )
 
-    if provider in ("ttc_cms", "ttc_studio"):
-        ttc_chapters = [
+    if provider in ("ttc_cms", "ttc_studio") or (provider == "feji" and feji_mode == "login"):
+        chapters_for_session = [
             {
                 "chapter_number": ch.chapter_number,
                 "title": ch.title,
@@ -1493,12 +1678,16 @@ async def publish_story(
             }
             for ch in story.chapters
         ]
+        if provider == "feji" and feji_mode == "login":
+            return await _publish_via_feji_admin(
+                db, story, cfg, payload, chapters_for_session, feji_admin_client or get_feji_admin_client()
+            )
         if provider == "ttc_cms":
             return await _publish_via_ttc_cms(
-                db, story, cfg, payload, ttc_chapters, ttc_cms_client or get_ttc_cms_client()
+                db, story, cfg, payload, chapters_for_session, ttc_cms_client or get_ttc_cms_client()
             )
         return await _publish_via_ttc_studio(
-            db, story, cfg, payload, ttc_chapters, ttc_studio_client or get_ttc_studio_client()
+            db, story, cfg, payload, chapters_for_session, ttc_studio_client or get_ttc_studio_client()
         )
 
     api_token = decrypt_secret(cfg.encrypted_api_token)
@@ -1746,6 +1935,7 @@ async def verify_story_publication(
     cms_client: CmsApiClient,
     ttc_cms_client: TtcCmsClient | None = None,
     ttc_studio_client: TtcStudioClient | None = None,
+    feji_admin_client: FejiAdminClient | None = None,
 ) -> StoryPublishResultOut:
     cfg = ensure_story_config(db)
     story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
@@ -1761,7 +1951,19 @@ async def verify_story_publication(
     provider = str(pub.get("provider") or cfg.cms_provider or "feji")
     target_url = str(pub.get("api_base_url") or cfg.api_base_url)
 
-    if provider == "ttc_cms":
+    if provider == "feji_admin":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản đăng nhập Feji (/admin).")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_feji = feji_admin_client or get_feji_admin_client()
+        ok, v_errors = await client_feji.verify_posts(
+            target_url,
+            cfg.cms_login_email,
+            password,
+            posts=pub["posts"],
+            expect_published=(pub.get("publish_status") != "draft"),
+        )
+    elif provider == "ttc_cms":
         if not cfg.cms_login_email or not cfg.encrypted_cms_password:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC CMS.")
         password = decrypt_secret(cfg.encrypted_cms_password)
@@ -1849,6 +2051,7 @@ async def unpublish_story(
     cms_client: CmsApiClient,
     ttc_cms_client: TtcCmsClient | None = None,
     ttc_studio_client: TtcStudioClient | None = None,
+    feji_admin_client: FejiAdminClient | None = None,
 ) -> StoryUnpublishOut:
     cfg = ensure_story_config(db)
     story = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
@@ -1866,7 +2069,15 @@ async def unpublish_story(
     target_url = str((pub.get("api_base_url") if isinstance(pub, dict) else None) or cfg.api_base_url)
     deleted = 0
 
-    if provider == "ttc_cms":
+    if provider == "feji_admin":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản đăng nhập Feji (/admin).")
+        password = decrypt_secret(cfg.encrypted_cms_password)
+        client_feji = feji_admin_client or get_feji_admin_client()
+        post_ids = [int(p.get("postId") or p.get("id")) for p in posts if (p.get("postId") or p.get("id")) is not None]
+        if post_ids:
+            deleted = await client_feji.delete_posts(target_url, cfg.cms_login_email, password, post_ids)
+    elif provider == "ttc_cms":
         if not cfg.cms_login_email or not cfg.encrypted_cms_password:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Chưa cấu hình tài khoản TTC CMS.")
         password = decrypt_secret(cfg.encrypted_cms_password)
@@ -1956,6 +2167,14 @@ def get_story_compact_result(db: Session, story_id: int) -> StoryScrapeAndPublis
 def require_cms_token_configured(db: Session) -> None:
     cfg = ensure_story_config(db)
     provider = cfg.cms_provider if cfg.cms_provider in ("feji", "ttc_cms", "ttc_studio") else "feji"
+    feji_mode = cfg.feji_auth_mode if cfg.feji_auth_mode in ("token", "login") else "token"
+    if provider == "feji" and feji_mode == "login":
+        if not cfg.cms_login_email or not cfg.encrypted_cms_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa cấu hình Tài khoản/Email hoặc Mật khẩu đăng nhập Site Feji (/admin). Hãy mở Cài đặt CMS trước.",
+            )
+        return
     if provider == "ttc_cms":
         if not cfg.cms_login_email or not cfg.encrypted_cms_password:
             raise HTTPException(
@@ -1985,6 +2204,7 @@ async def run_scrape_and_publish_job_by_id(
     *,
     ttc_cms_client: TtcCmsClient | None = None,
     ttc_studio_client: TtcStudioClient | None = None,
+    feji_admin_client: FejiAdminClient | None = None,
     session_factory: sessionmaker | None = None,
     raise_on_error: bool = False,
     source_mode: str = "manual",
@@ -2034,6 +2254,7 @@ async def run_scrape_and_publish_job_by_id(
                 cms_client,
                 ttc_cms_client,
                 ttc_studio_client,
+                feji_admin_client,
             )
         except HTTPException as exc:
             if raise_on_error:
