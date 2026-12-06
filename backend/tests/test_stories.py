@@ -2448,6 +2448,8 @@ def test_feji_admin_login_mode_config_connect_publish_verify_unpublish(tmp_path:
             pub_data = pub_res.json()
             assert pub_data["verified"] is True
             assert pub_data["published_post_count"] == 3
+            assert pub_data["series_id"] is None
+            assert pub_data["series_name"] is None
             assert pub_data["first_chapter_url"] == "https://vmteasyaz.feji.io/blog/chapter-1-feji-login-novel"
             assert pub_data["story"]["status"] == "published"
             assert len(feji_admin.published_calls) == 1
@@ -2573,6 +2575,8 @@ def test_real_feji_admin_client_async_flow_and_put_fallback(tmp_path: Path, monk
             put_updates.append((pid, body))
             posts_store[pid].update(
                 {
+                    "description": body.get("description", posts_store[pid]["description"]),
+                    "series_id": body.get("series_id"),
                     "prev_chapter": body.get("prev_chapter"),
                     "next_chapter": body.get("next_chapter"),
                     "version": "2",
@@ -2585,7 +2589,10 @@ def test_real_feji_admin_client_async_flow_and_put_fallback(tmp_path: Path, monk
             posts_store.pop(pid, None)
             return httpx.Response(200, json={"ok": True, "message": "Post deleted."})
         if request.method == "GET" and path.startswith("/blog/"):
-            return httpx.Response(200, text="<html><body>Public chapter</body></html>")
+            slug_req = path.split("/blog/", 1)[-1].strip("/")
+            pid_req = slug_to_id.get(slug_req)
+            body_html = posts_store[pid_req]["description"] if pid_req in posts_store else "Public chapter"
+            return httpx.Response(200, text=f"<html><body><article>{body_html}</article></body></html>")
         raise AssertionError(f"Unexpected Feji Admin request: {request.method} {request.url}")
 
     real_async_client = httpx.AsyncClient
@@ -2645,10 +2652,47 @@ def test_real_feji_admin_client_async_flow_and_put_fallback(tmp_path: Path, monk
     assert len(pub["posts"]) == 3
     # First chapter retried slug collision with -2 suffix
     assert pub["posts"][0]["slug"].endswith("-2")
-    # Fallback PUT linked ch1 -> ch2 and ch2 -> ch3
+    # Every chapter published standalone (series_id=None) with clickable Next/Prev buttons in description HTML
     assert len(put_updates) == 2
+    assert put_updates[0][1]["series_id"] is None
     assert put_updates[0][1]["next_chapter"] == pub["posts"][1]["slug"]
+    assert pub["posts"][1]["link"] in put_updates[0][1]["description"]
+    assert "Next Chapter (Chapter 2)" in put_updates[0][1]["description"]
+    assert "Previous Chapter" not in put_updates[0][1]["description"]
+
+    assert put_updates[1][1]["series_id"] is None
+    assert put_updates[1][1]["prev_chapter"] == pub["posts"][0]["slug"]
     assert put_updates[1][1]["next_chapter"] == pub["posts"][2]["slug"]
+    assert pub["posts"][0]["link"] in put_updates[1][1]["description"]
+    assert pub["posts"][2]["link"] in put_updates[1][1]["description"]
+    assert "Previous Chapter (Chapter 1)" in put_updates[1][1]["description"]
+    assert "Next Chapter (Chapter 3)" in put_updates[1][1]["description"]
+
+    # Even if Feji auto-synced reciprocal next_chapter on POST, Chapter 1 & 2 MUST still get inline Next buttons
+    auto_sync_reciprocal = True
+    fail_first_slug_once = False
+    put_updates.clear()
+    pub2 = asyncio.run(
+        feji_mod.FejiAdminClient().publish_story(
+            "https://vmteasyaz.feji.io/admin",
+            "admin",
+            "Vnpt@123",
+            story_title="Standalone Inkitt Theme Test",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "text", "text": "Part 1"}]},
+                {"chapter_number": 2, "title": "Ch 2", "elements": [{"type": "text", "text": "Part 2"}]},
+            ],
+            upload_images_to_cdn=False,
+        )
+    )
+    assert len(put_updates) == 1
+    assert pub2["posts"][1]["link"] in put_updates[0][1]["description"]
+    assert put_updates[0][1]["series_id"] is None
+    ch2_stored = posts_store[pub2["posts"][1]["postId"]]
+    assert ch2_stored["series_id"] is None
+    assert pub2["posts"][0]["link"] in ch2_stored["description"]
+    assert "Previous Chapter (Chapter 1)" in ch2_stored["description"]
+
     assert ok is True, errs
     assert deleted == 3
     assert len(deleted_ids) == 3

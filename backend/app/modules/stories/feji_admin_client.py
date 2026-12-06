@@ -149,6 +149,57 @@ def render_single_chapter_html(
     return "\n".join(html_parts).strip(), "\n\n".join(text_parts).strip()
 
 
+def build_chapter_navigation_html(
+    *,
+    prev_url: str | None = None,
+    prev_label: str = "Previous Chapter",
+    next_url: str | None = None,
+    next_label: str = "Next Chapter",
+) -> str:
+    """Build an inline-styled Previous / Next chapter navigation bar preserved by Feji's HTML sanitizer.
+
+    Required because Feji themes like Inkitt Editorial ignore `prev_chapter` / `next_chapter`
+    when posts are published standalone without a Series (`series_id = null`).
+    """
+    if not prev_url and not next_url:
+        return ""
+
+    buttons: list[str] = []
+    if prev_url:
+        safe_prev = html.escape(prev_url, quote=True)
+        safe_plabel = html.escape(prev_label, quote=True)
+        buttons.append(
+            f'<a href="{safe_prev}" '
+            f'style="display:inline-flex;align-items:center;gap:8px;padding:12px 20px;'
+            f"background:#f3f4f6;color:#1f2937;border:1px solid #d1d5db;font-weight:600;"
+            f'font-size:15px;border-radius:10px;text-decoration:none;line-height:1.2;">'
+            f"&larr; {safe_plabel}</a>"
+        )
+
+    if next_url:
+        safe_next = html.escape(next_url, quote=True)
+        safe_nlabel = html.escape(next_label, quote=True)
+        buttons.append(
+            f'<a href="{safe_next}" '
+            f'style="display:inline-flex;align-items:center;gap:8px;padding:12px 24px;'
+            f"background:#178e82;color:#ffffff;font-weight:700;font-size:15px;"
+            f'border-radius:10px;text-decoration:none;line-height:1.2;margin-left:auto;">'
+            f"{safe_nlabel} &rarr;</a>"
+        )
+
+    justify = (
+        "space-between"
+        if (prev_url and next_url)
+        else ("flex-end" if next_url else "flex-start")
+    )
+    return (
+        f'<div style="margin-top:32px;padding-top:20px;border-top:1px solid #e5e7eb;'
+        f'display:flex;flex-wrap:wrap;justify-content:{justify};align-items:center;gap:12px;">'
+        + "".join(buttons)
+        + "</div>"
+    )
+
+
 def _build_chapter_title_and_slug(
     story_title: str,
     base_story_slug: str,
@@ -540,52 +591,74 @@ class FejiAdminClient:
         csrf: str,
         created_posts: list[dict[str, Any]],
     ) -> tuple[bool, str | None]:
-        """Verify reciprocal next_chapter linking; fall back to PUT /admin/api/v1/posts/{id} if needed."""
+        """Inject clickable Previous/Next Chapter buttons into each chapter's HTML and sync Feji's
+        prev_chapter / next_chapter metadata (with series_id=None for standalone per-chapter posts).
+        """
         if len(created_posts) < 2:
             return True, None
 
         active_csrf = csrf
-        # Quick probe on Chapter 1: Feji normally auto-populates next_chapter when Chapter 2 sets prev_chapter
-        first = created_posts[0]
-        second_slug = str(created_posts[1].get("slug") or "")
-        try:
-            chk = await client.get(
-                f"{origin}/admin/api/v1/posts/{first['postId']}",
-                headers=self._api_headers(origin, active_csrf),
-            )
-            if chk.status_code == 200:
-                c_data = (chk.json() or {}).get("data") or {}
-                if str(c_data.get("next_chapter") or "").strip() == second_slug:
-                    return True, None
-        except Exception:
-            pass
-
-        # Fallback: explicitly update each post 0..N-2 with next_chapter = posts[i+1].slug
         warnings: list[str] = []
+
+        # Chapters 0..N-2 need Next Chapter button (and Previous Chapter for 1..N-2) + next_chapter metadata.
+        # Last chapter (N-1) already receives its Previous Chapter button and prev_chapter during creation.
         for idx in range(len(created_posts) - 1):
             cur = created_posts[idx]
-            nxt_slug = str(created_posts[idx + 1].get("slug") or "").strip()
-            prv_slug = str(created_posts[idx - 1].get("slug") or "").strip() if idx > 0 else None
-            if not nxt_slug:
+            nxt = created_posts[idx + 1]
+            prv = created_posts[idx - 1] if idx > 0 else None
+
+            nxt_slug = str(nxt.get("slug") or "").strip()
+            nxt_url = str(nxt.get("link") or "").strip() or (f"{origin}/blog/{nxt_slug}" if nxt_slug else "")
+            prv_slug = str(prv.get("slug") or "").strip() if prv else None
+            prv_url = (
+                str(prv.get("link") or "").strip() or (f"{origin}/blog/{prv_slug}" if prv_slug else None)
+                if prv
+                else None
+            )
+            if not nxt_slug or not nxt_url:
                 continue
+
+            nxt_ch_num = int(nxt.get("chapter_number") or (idx + 2))
+            prv_ch_num = int(prv.get("chapter_number") or idx) if prv else None
+            nav_html = build_chapter_navigation_html(
+                prev_url=prv_url,
+                prev_label=f"Previous Chapter (Chapter {prv_ch_num})" if prv_ch_num else "Previous Chapter",
+                next_url=nxt_url,
+                next_label=f"Next Chapter (Chapter {nxt_ch_num})",
+            )
+
             try:
                 get_resp = await client.get(
                     f"{origin}/admin/api/v1/posts/{cur['postId']}",
                     headers=self._api_headers(origin, active_csrf),
                 )
                 if get_resp.status_code != 200:
-                    warnings.append(f"Không đọc được bài #{cur['postId']} để nối next_chapter.")
+                    warnings.append(f"Không đọc được bài #{cur['postId']} để gắn nút Next Chapter.")
                     continue
                 cur_data = (get_resp.json() or {}).get("data") or {}
-                if str(cur_data.get("next_chapter") or "").strip() == nxt_slug:
+                snap = dict(cur.get("payload_snapshot") or {})
+
+                base_html = str(
+                    cur.get("base_description_html")
+                    or cur_data.get("description")
+                    or snap.get("description")
+                    or ""
+                ).strip()
+                if nxt_url in base_html:
+                    updated_desc = base_html
+                else:
+                    updated_desc = f"{base_html}\n{nav_html}".strip() if base_html else nav_html
+
+                cur_next_meta = str(cur_data.get("next_chapter") or "").strip()
+                cur_desc_remote = str(cur_data.get("description") or "")
+                if cur_next_meta == nxt_slug and nxt_url in cur_desc_remote:
                     continue
 
-                snap = dict(cur.get("payload_snapshot") or {})
                 put_payload: dict[str, Any] = {
                     "title": cur_data.get("title") or snap.get("title") or cur["title"],
                     "slug": cur_data.get("slug") or cur["slug"],
                     "image": cur_data.get("image") or snap.get("image") or "",
-                    "description": cur_data.get("description") or snap.get("description") or "",
+                    "description": updated_desc,
                     "seo_title": cur_data.get("seo_title") or snap.get("seo_title") or "",
                     "seo_description": cur_data.get("seo_description") or snap.get("seo_description") or "",
                     "seo_keywords": cur_data.get("seo_keywords") or snap.get("seo_keywords") or "",
@@ -617,10 +690,10 @@ class FejiAdminClient:
                     )
                 if put_resp.status_code >= 400:
                     warnings.append(
-                        f"Không cập nhật được next_chapter cho bài #{cur['postId']} (HTTP {put_resp.status_code})."
+                        f"Không gắn được nút Next Chapter cho bài #{cur['postId']} (HTTP {put_resp.status_code})."
                     )
             except Exception as exc:
-                warnings.append(f"Lỗi nối next_chapter cho bài #{cur['postId']}: {exc}")
+                warnings.append(f"Lỗi gắn nút Next Chapter cho bài #{cur['postId']}: {exc}")
 
         if warnings:
             return False, " | ".join(warnings[:3])
@@ -696,9 +769,12 @@ class FejiAdminClient:
                                 except CmsApiError:
                                     pass
 
-            # 2. Publish each chapter as its own post sequentially, passing prev_chapter = previous slug
+            # 2. Publish each chapter as its own standalone post (no Series), passing prev_chapter = previous slug
             created_posts_raw: list[dict[str, Any]] = []
             prev_slug: str | None = None
+            prev_link: str | None = None
+            prev_ch_num: int | None = None
+            total_chapters = len(chapters)
 
             for idx, ch in enumerate(chapters, start=1):
                 ch_num = int(ch.get("chapter_number") or idx)
@@ -711,13 +787,22 @@ class FejiAdminClient:
                 seo = build_seo_metadata(ch_title, [ch])
                 ch_cover = final_cover_url if (idx == 1 or apply_image_to_all) else None
 
+                # For the final chapter of a multi-chapter story, attach Previous Chapter button immediately
+                initial_desc_html = ch_html
+                if is_multi and idx == total_chapters and prev_link:
+                    tail_nav = build_chapter_navigation_html(
+                        prev_url=prev_link,
+                        prev_label=f"Previous Chapter (Chapter {prev_ch_num})" if prev_ch_num else "Previous Chapter",
+                    )
+                    initial_desc_html = f"{ch_html}\n{tail_nav}".strip() if ch_html else tail_nav
+
                 rec, csrf = await self._create_single_post(
                     client,
                     origin,
                     csrf,
                     title=ch_title,
                     base_slug=ch_slug,
-                    description_html=ch_html,
+                    description_html=initial_desc_html,
                     image_url=ch_cover,
                     category_id=category_id,
                     tag_ids=safe_tag_ids,
@@ -727,8 +812,12 @@ class FejiAdminClient:
                     is_published=is_published,
                     prev_chapter_slug=prev_slug,
                 )
+                rec["chapter_number"] = ch_num
+                rec["base_description_html"] = ch_html
                 created_posts_raw.append(rec)
                 prev_slug = rec["slug"]
+                prev_link = rec["link"]
+                prev_ch_num = ch_num
 
             # 3. Guarantee reciprocal next_chapter links across all consecutive chapters
             linked_ok, link_warning = await self._ensure_chapter_links(
@@ -814,17 +903,22 @@ class FejiAdminClient:
                 if not desc_html:
                     errors.append(f"Bài #{data.get('id')} ({data.get('slug')}) có nội dung rỗng trên Feji.")
 
-            # Verify next_chapter / prev_chapter chain across consecutive checked chapters
+            # Verify next_chapter / prev_chapter chain + inline Next Chapter button across checked chapters
             for idx in check_indices:
                 if idx not in fetched_by_idx:
                     continue
                 cur_data = fetched_by_idx[idx]
+                desc_html = str(cur_data.get("description") or "")
                 if idx + 1 < len(posts):
                     expected_next_slug = str(posts[idx + 1].get("slug") or "").strip()
                     actual_next = str(cur_data.get("next_chapter") or "").strip()
                     if expected_next_slug and expected_next_slug not in actual_next:
                         errors.append(
                             f"Chương {idx + 1} chưa có liên kết Next Chapter trỏ tới '{expected_next_slug}'."
+                        )
+                    if expected_next_slug and expected_next_slug not in desc_html:
+                        errors.append(
+                            f"Chương {idx + 1} chưa có nút Next Chapter trỏ tới '{expected_next_slug}' trong nội dung bài."
                         )
                 if idx > 0:
                     expected_prev_slug = str(posts[idx - 1].get("slug") or "").strip()
@@ -840,6 +934,12 @@ class FejiAdminClient:
                     pub_resp = await client.get(first_link)
                     if pub_resp.status_code != 200:
                         errors.append(f"Link công khai {first_link} trả HTTP {pub_resp.status_code}.")
+                    elif len(posts) >= 2:
+                        ch2_slug = str(posts[1].get("slug") or "").strip()
+                        if ch2_slug and ch2_slug not in pub_resp.text:
+                            errors.append(
+                                f"Trang công khai Chương 1 ({first_link}) chưa hiển thị nút Next sang Chương 2 ('{ch2_slug}')."
+                            )
                 except httpx.HTTPError as exc:
                     errors.append(f"Không kiểm tra được link công khai {first_link}: {exc}")
 
