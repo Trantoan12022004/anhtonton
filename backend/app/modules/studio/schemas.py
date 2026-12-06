@@ -270,7 +270,7 @@ class BatchRenderItemOut(BaseModel):
     source_video_name: str
     preset_id: int | None = None
     preset_name: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
     progress_percent: float = 0.0
     progress_message: str = ""
     output_video_path: str | None = None
@@ -291,7 +291,7 @@ class BatchRenderItemOut(BaseModel):
 class BatchRenderJobOut(BaseModel):
     id: int
     batch_slug: str
-    status: Literal["queued", "running", "completed", "partial", "failed"]
+    status: Literal["queued", "running", "completed", "partial", "failed", "cancelled"]
     total_items: int
     completed_items: int
     failed_items: int

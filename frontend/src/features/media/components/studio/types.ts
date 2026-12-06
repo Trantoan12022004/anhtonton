@@ -207,7 +207,7 @@ export interface BatchRenderItem {
   source_video_name: string;
   preset_id: number | null;
   preset_name: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "completed" | "failed" | "cancelled";
   progress_percent: number;
   progress_message: string;
   output_video_path: string | null;
@@ -228,7 +228,7 @@ export interface BatchRenderItem {
 export interface BatchRenderJob {
   id: number;
   batch_slug: string;
-  status: "queued" | "running" | "completed" | "partial" | "failed";
+  status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
   total_items: number;
   completed_items: number;
   failed_items: number;

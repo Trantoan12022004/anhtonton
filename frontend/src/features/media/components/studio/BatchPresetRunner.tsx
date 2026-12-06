@@ -15,8 +15,10 @@ import {
   Search,
   Settings,
   Sparkles,
+  Square,
   Trash2,
   X,
+  XCircle,
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import {
@@ -28,6 +30,7 @@ import {
   type VideoFileItem,
 } from "../../../../shared/components/media";
 import {
+  cancelBatchRenderJob,
   deleteBatchRenderJob,
   fetchBatchRenderJobDetail,
   fetchBatchRenderJobs,
@@ -136,13 +139,14 @@ export function BatchPresetRunner({
   const activeJob: BatchRenderJob | null =
     activeJobQuery.data ?? jobs.find((j) => j.id === activeJobId) ?? null;
 
-  // Refresh job list & Content warehouse when active job finishes
+  // Refresh job list & Content warehouse when active job finishes or is cancelled
   useEffect(() => {
     if (
       activeJob &&
       (activeJob.status === "completed" ||
         activeJob.status === "partial" ||
-        activeJob.status === "failed")
+        activeJob.status === "failed" ||
+        activeJob.status === "cancelled")
     ) {
       void queryClient.invalidateQueries({ queryKey: ["studio-batch-jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["content-items"] });
@@ -166,6 +170,21 @@ export function BatchPresetRunner({
     onError: (err: Error) => {
       setBanner({ tone: "error", text: err.message });
     },
+  });
+
+  const cancelJobMutation = useMutation({
+    mutationFn: cancelBatchRenderJob,
+    onSuccess: (cancelled) => {
+      setBanner({
+        tone: "ok",
+        text: `Đã hủy tiến trình '${cancelled.batch_slug}'. Các video chưa chạy đã dừng và giữ nguyên ${cancelled.completed_items} video đã hoàn thành.`,
+      });
+      queryClient.setQueryData(["studio-batch-job", cancelled.id], cancelled);
+      void queryClient.invalidateQueries({ queryKey: ["studio-batch-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-batch-job", cancelled.id] });
+      void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
 
   const deleteJobMutation = useMutation({
@@ -750,6 +769,8 @@ export function BatchPresetRunner({
                           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />
                         ) : job.status === "completed" ? (
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        ) : job.status === "cancelled" ? (
+                          <XCircle className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                         ) : (
                           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                         )}
@@ -766,7 +787,20 @@ export function BatchPresetRunner({
                       </div>
                     </div>
 
-                    {!isRunning && (
+                    {isRunning ? (
+                      <button
+                        type="button"
+                        disabled={cancelJobMutation.isPending}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          cancelJobMutation.mutate(job.id);
+                        }}
+                        title="Hủy tiến trình đang chạy"
+                        className="rounded p-1 text-rose-400 hover:bg-rose-500/20 hover:text-rose-200 disabled:opacity-50"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                      </button>
+                    ) : (
                       <button
                         type="button"
                         onClick={(e) => {
@@ -815,6 +849,21 @@ export function BatchPresetRunner({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {(activeJob.status === "queued" || activeJob.status === "running") && (
+                    <button
+                      type="button"
+                      disabled={cancelJobMutation.isPending}
+                      onClick={() => cancelJobMutation.mutate(activeJob.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {cancelJobMutation.isPending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Square className="h-3 w-3 fill-current" />
+                      )}
+                      {cancelJobMutation.isPending ? "Đang hủy..." : "Hủy tiến trình"}
+                    </button>
+                  )}
                   {window.desktopApi && (
                     <button
                       type="button"
@@ -853,7 +902,9 @@ export function BatchPresetRunner({
                         ? "bg-rose-500"
                         : activeJob.status === "completed"
                           ? "bg-emerald-500"
-                          : "bg-gradient-to-r from-indigo-500 to-fuchsia-500"
+                          : activeJob.status === "cancelled"
+                            ? "bg-zinc-500"
+                            : "bg-gradient-to-r from-indigo-500 to-fuchsia-500"
                     }`}
                     style={{ width: `${Math.min(100, Math.max(0, activeJob.overall_progress_percent))}%` }}
                   />
@@ -922,7 +973,9 @@ export function BatchPresetRunner({
                                 ? "bg-rose-500"
                                 : item.status === "completed"
                                   ? "bg-emerald-500"
-                                  : "bg-indigo-500"
+                                  : item.status === "cancelled"
+                                    ? "bg-zinc-600"
+                                    : "bg-indigo-500"
                             }`}
                             style={{ width: `${Math.min(100, Math.max(0, item.progress_percent))}%` }}
                           />
@@ -939,7 +992,9 @@ export function BatchPresetRunner({
                               ? "text-rose-300"
                               : item.status === "completed"
                                 ? "text-emerald-300"
-                                : "text-zinc-400"
+                                : item.status === "cancelled"
+                                  ? "text-amber-300/90"
+                                  : "text-zinc-400"
                           }
                         >
                           {item.error_message || item.progress_message || item.status}
@@ -1009,6 +1064,7 @@ function JobStatusBadge({ status }: { status: BatchRenderJob["status"] }) {
     completed: { label: "Hoàn thành", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
     partial: { label: "Hoàn thành 1 phần", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" },
     failed: { label: "Thất bại", cls: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+    cancelled: { label: "Đã hủy", cls: "border-zinc-600 bg-zinc-800 text-zinc-300" },
   };
   const info = styles[status];
   return (

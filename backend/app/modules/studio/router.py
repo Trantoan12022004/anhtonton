@@ -314,6 +314,14 @@ def get_batch_job_detail(
     return pipeline.get_batch_job(db, job_id)
 
 
+@router.post("/jobs/batch/{job_id}/cancel", response_model=BatchRenderJobOut)
+def post_cancel_batch_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> BatchRenderJobOut:
+    return pipeline.cancel_batch_render_job(db, job_id)
+
+
 @router.delete("/jobs/batch/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_batch_job(
     job_id: int,

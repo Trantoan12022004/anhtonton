@@ -1,6 +1,9 @@
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+import subprocess
+import threading
+from typing import Any
 from urllib.parse import quote
 import uuid
 from fastapi import HTTPException, status
@@ -19,15 +22,20 @@ from app.modules.studio import service as studio_service
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import slugify_filter
 from app.modules.studio.models import StudioBatchItem, StudioBatchJob, StudioPreset
-from app.modules.studio.render_engine import render_video_with_preset
+from app.modules.studio.render_engine import RenderCancelledError, render_video_with_preset
 from app.modules.studio.schemas import (
     BatchRenderCreateRequest,
     BatchRenderItemOut,
     BatchRenderJobOut,
 )
 from app.modules.studio.subtitle_engine import WordTiming, transcribe_video_to_words
+from app.modules.studio.upscale_engine import terminate_subprocess_safely
 
-_batch_tasks: set[asyncio.Task] = set()
+_batch_tasks: set[asyncio.Task[Any]] = set()
+_batch_tasks_by_id: dict[int, asyncio.Task[Any]] = {}
+_batch_cancel_events: dict[int, threading.Event] = {}
+_batch_active_procs: dict[int, set[subprocess.Popen[Any]]] = {}
+_batch_procs_lock = threading.Lock()
 # Live volatile progress for active items: item_id -> (progress_percent, progress_message)
 _live_item_progress: dict[int, tuple[float, str]] = {}
 
@@ -114,7 +122,7 @@ def _serialize_batch_job(db: Session, job: StudioBatchJob) -> BatchRenderJobOut:
         )
         overall = round(total_pct / len(serialized_items), 1)
     else:
-        overall = 100.0 if job.status in ("completed", "partial", "failed") else 0.0
+        overall = 100.0 if job.status in ("completed", "partial", "failed", "cancelled") else 0.0
 
     return BatchRenderJobOut(
         id=job.id,
@@ -134,7 +142,42 @@ def _serialize_batch_job(db: Session, job: StudioBatchJob) -> BatchRenderJobOut:
     )
 
 
+def recover_orphaned_batch_jobs(db: Session, *, force_all: bool = False) -> int:
+    """Recover queued/running batch jobs whose worker task no longer exists (e.g., after app restart)."""
+    stuck_jobs = (
+        db.execute(
+            select(StudioBatchJob).where(StudioBatchJob.status.in_(("queued", "running")))
+        )
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    now = _utcnow()
+    for job in stuck_jobs:
+        task = _batch_tasks_by_id.get(job.id)
+        if not force_all and task is not None and not task.done():
+            continue
+        items = (
+            db.execute(select(StudioBatchItem).where(StudioBatchItem.job_id == job.id))
+            .scalars()
+            .all()
+        )
+        for it in items:
+            if it.status in ("pending", "running"):
+                it.status = "cancelled"
+                it.progress_message = "Tiến trình bị gián đoạn trước đó (đã dừng)."
+                it.updated_at = now
+        job.status = "cancelled"
+        job.finished_at = now
+        job.updated_at = now
+        recovered += 1
+    if recovered:
+        db.commit()
+    return recovered
+
+
 def list_batch_jobs(db: Session, *, limit: int = 20) -> list[BatchRenderJobOut]:
+    recover_orphaned_batch_jobs(db, force_all=False)
     jobs = (
         db.execute(
             select(StudioBatchJob)
@@ -148,6 +191,7 @@ def list_batch_jobs(db: Session, *, limit: int = 20) -> list[BatchRenderJobOut]:
 
 
 def get_batch_job(db: Session, job_id: int) -> BatchRenderJobOut:
+    recover_orphaned_batch_jobs(db, force_all=False)
     job = db.get(StudioBatchJob, job_id)
     if job is None:
         raise HTTPException(
@@ -157,7 +201,54 @@ def get_batch_job(db: Session, job_id: int) -> BatchRenderJobOut:
     return _serialize_batch_job(db, job)
 
 
+def cancel_batch_render_job(db: Session, job_id: int) -> BatchRenderJobOut:
+    """Immediately signal cancellation, terminate live FFmpeg/AI subprocesses, and mark job cancelled."""
+    job = db.get(StudioBatchJob, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình render hàng loạt.",
+        )
+
+    if job.status not in ("queued", "running"):
+        return _serialize_batch_job(db, job)
+
+    cancel_ev = _batch_cancel_events.get(job_id)
+    if cancel_ev is not None:
+        cancel_ev.set()
+
+    # Kill any active FFmpeg / Real-ESRGAN child processes immediately to free CPU/GPU
+    with _batch_procs_lock:
+        procs = list(_batch_active_procs.get(job_id, set()))
+    for proc in procs:
+        terminate_subprocess_safely(proc)
+
+    now = _utcnow()
+    items = (
+        db.execute(select(StudioBatchItem).where(StudioBatchItem.job_id == job_id))
+        .scalars()
+        .all()
+    )
+    for it in items:
+        if it.status in ("pending", "running"):
+            cur_pct = _live_item_progress.get(it.id, (it.progress_percent, ""))[0]
+            it.status = "cancelled"
+            it.progress_percent = cur_pct
+            it.progress_message = "Đã hủy bởi người dùng."
+            it.error_message = None
+            it.updated_at = now
+            _live_item_progress.pop(it.id, None)
+
+    job.status = "cancelled"
+    job.finished_at = now
+    job.updated_at = now
+    db.commit()
+    db.refresh(job)
+    return _serialize_batch_job(db, job)
+
+
 def delete_batch_job(db: Session, job_id: int) -> None:
+    recover_orphaned_batch_jobs(db, force_all=False)
     job = db.get(StudioBatchJob, job_id)
     if job is None:
         raise HTTPException(
@@ -167,7 +258,7 @@ def delete_batch_job(db: Session, job_id: int) -> None:
     if job.status in ("queued", "running"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không thể xóa lịch sử của tiến trình đang chạy.",
+            detail="Tiến trình đang chạy. Hãy bấm Hủy tiến trình trước khi xóa khỏi lịch sử.",
         )
     db.delete(job)
     db.commit()
@@ -191,187 +282,286 @@ async def _run_batch_job(
 ) -> None:
     factory = session_factory or SessionLocal
     cfg = get_settings()
+    cancel_ev = _batch_cancel_events.setdefault(job_id, threading.Event())
+    with _batch_procs_lock:
+        _batch_active_procs.setdefault(job_id, set())
 
-    with factory() as db:
-        job = db.get(StudioBatchJob, job_id)
-        if job is None:
-            return
-        job.status = "running"
-        job.started_at = _utcnow()
-        job.updated_at = _utcnow()
-        db.commit()
+    try:
+        with factory() as db:
+            job = db.get(StudioBatchJob, job_id)
+            if job is None or job.status == "cancelled" or cancel_ev.is_set():
+                return
+            job.status = "running"
+            job.started_at = _utcnow()
+            job.updated_at = _utcnow()
+            db.commit()
 
-        batch_slug = job.batch_slug
-        out_dir = Path(job.output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        max_conc = max(1, min(job.max_concurrency, 4))
-        item_ids = (
-            db.execute(
-                select(StudioBatchItem.id)
-                .where(StudioBatchItem.job_id == job_id)
-                .order_by(StudioBatchItem.id.asc())
-            )
-            .scalars()
-            .all()
-        )
-
-    semaphore = asyncio.Semaphore(max_conc)
-    reserved_paths: set[str] = set()
-    reserved_lock = asyncio.Lock()
-
-    # Reuse Whisper transcription when multiple presets share the same (source_video, model)
-    subtitle_cache: dict[tuple[str, str], list[WordTiming]] = {}
-    subtitle_locks: dict[tuple[str, str], asyncio.Lock] = {}
-
-    async def _process_item(item_id: int) -> None:
-        async with semaphore:
-            _live_item_progress[item_id] = (2.0, "Đang chuẩn bị cấu hình Preset...")
-            try:
-                with factory() as db:
-                    item = db.get(StudioBatchItem, item_id)
-                    if item is None:
-                        return
-                    item.status = "running"
-                    item.progress_percent = 2.0
-                    item.progress_message = "Đang chuẩn bị cấu hình Preset..."
-                    item.updated_at = _utcnow()
-                    db.commit()
-
-                    src_path = Path(item.source_video_path)
-                    if not src_path.is_file():
-                        raise RuntimeError(f"Không tìm thấy video nguồn: {src_path}")
-
-                    if item.preset_id is None:
-                        raise RuntimeError("Thiếu preset_id cho mục render.")
-                    preset = studio_service.get_preset_or_404(db, item.preset_id)
-                    preset_name = preset.name
-                    spec = studio_service.build_render_spec_from_preset(db, preset)
-
-                async with reserved_lock:
-                    out_stem = generate_dated_random_video_stem(
-                        out_dir, ext=".mp4", reserved=reserved_paths
-                    )
-                    out_path = (out_dir / f"{out_stem}.mp4").resolve()
-
-                # Shared Whisper transcription cache per (source_video, model) at speed=1.0, scaled per preset speed
-                precomputed_words: list[WordTiming] | None = None
-                if spec.subtitle_enabled:
-                    cache_key = (str(src_path.resolve()), spec.subtitle_model)
-                    lock = subtitle_locks.setdefault(cache_key, asyncio.Lock())
-                    async with lock:
-                        if cache_key not in subtitle_cache:
-                            def _run_whisper_queued(
-                                vp=src_path,
-                                msize=spec.subtitle_model,
-                                iid=item_id,
-                            ) -> list[WordTiming]:
-                                with acquire_heavy_ai_slot(
-                                    on_wait=lambda: _live_item_progress.__setitem__(
-                                        iid,
-                                        (8.0, "Đang chờ lượt tạo phụ đề AI (Whisper)..."),
-                                    )
-                                ):
-                                    _live_item_progress[iid] = (
-                                        10.0,
-                                        f"Đang nhận diện phụ đề EN ({msize})...",
-                                    )
-                                    return transcribe_video_to_words(
-                                        vp,
-                                        model_size=msize,
-                                        speed=1.0,
-                                    )
-
-                            subtitle_cache[cache_key] = await asyncio.to_thread(
-                                _run_whisper_queued
-                            )
-                        spd = max(0.25, float(spec.speed or 1.0))
-                        precomputed_words = [
-                            WordTiming(word=w.word, start=w.start / spd, end=w.end / spd)
-                            for w in subtitle_cache[cache_key]
-                        ]
-
-                def _on_progress(pct: float, msg: str) -> None:
-                    _live_item_progress[item_id] = (pct, msg)
-
-                render_res = await asyncio.to_thread(
-                    render_video_with_preset,
-                    ffmpeg_path=cfg.ffmpeg_path,
-                    ffprobe_path=cfg.ffprobe_path,
-                    input_video=src_path,
-                    output_video=out_path,
-                    spec=spec,
-                    precomputed_words=precomputed_words,
-                    on_progress=_on_progress,
+            batch_slug = job.batch_slug
+            out_dir = Path(job.output_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            max_conc = max(1, min(job.max_concurrency, 4))
+            item_ids = (
+                db.execute(
+                    select(StudioBatchItem.id)
+                    .where(StudioBatchItem.job_id == job_id)
+                    .order_by(StudioBatchItem.id.asc())
                 )
+                .scalars()
+                .all()
+            )
 
-                # Save finished video as an independent row in Tab Content (empty caption & link per Option 1 spec)
-                with factory() as db_done:
-                    content_row = content_service.create_content_record(
-                        db_done,
-                        ContentItemCreate(
-                            title=out_stem,
-                            video_path=str(render_res.output_path.resolve()),
-                            original_video_path=str(src_path.resolve()),
-                            caption="",
-                            first_chapter_url="",
-                            preset_id=item.preset_id,
-                            preset_name=preset_name,
-                            batch_id=batch_slug,
-                            origin_mode="option1_batch",
-                            status="ready",
-                        ),
-                        commit=False,
+        semaphore = asyncio.Semaphore(max_conc)
+        reserved_paths: set[str] = set()
+        reserved_lock = asyncio.Lock()
+
+        # Reuse Whisper transcription when multiple presets share the same (source_video, model)
+        subtitle_cache: dict[tuple[str, str], list[WordTiming]] = {}
+        subtitle_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+        def _mark_item_cancelled(iid: int, partial_out: Path | None = None) -> None:
+            if partial_out is not None:
+                try:
+                    if partial_out.is_file():
+                        partial_out.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            with factory() as db_c:
+                db_item = db_c.get(StudioBatchItem, iid)
+                if db_item is not None and db_item.status != "completed":
+                    cur_pct = _live_item_progress.get(iid, (db_item.progress_percent, ""))[0]
+                    db_item.status = "cancelled"
+                    db_item.progress_percent = cur_pct
+                    db_item.progress_message = "Đã hủy bởi người dùng."
+                    db_item.error_message = None
+                    db_item.updated_at = _utcnow()
+                    db_c.commit()
+
+        async def _process_item(item_id: int) -> None:
+            out_path: Path | None = None
+            if cancel_ev.is_set():
+                _mark_item_cancelled(item_id)
+                return
+
+            async with semaphore:
+                if cancel_ev.is_set():
+                    _mark_item_cancelled(item_id)
+                    return
+
+                _live_item_progress[item_id] = (2.0, "Đang chuẩn bị cấu hình Preset...")
+                try:
+                    with factory() as db:
+                        item = db.get(StudioBatchItem, item_id)
+                        if item is None or item.status == "cancelled":
+                            return
+                        if cancel_ev.is_set():
+                            item.status = "cancelled"
+                            item.progress_message = "Đã hủy bởi người dùng."
+                            item.error_message = None
+                            item.updated_at = _utcnow()
+                            db.commit()
+                            return
+                        item.status = "running"
+                        item.progress_percent = 2.0
+                        item.progress_message = "Đang chuẩn bị cấu hình Preset..."
+                        item.updated_at = _utcnow()
+                        db.commit()
+
+                        src_path = Path(item.source_video_path)
+                        if not src_path.is_file():
+                            raise RuntimeError(f"Không tìm thấy video nguồn: {src_path}")
+
+                        if item.preset_id is None:
+                            raise RuntimeError("Thiếu preset_id cho mục render.")
+                        preset = studio_service.get_preset_or_404(db, item.preset_id)
+                        preset_name = preset.name
+                        spec = studio_service.build_render_spec_from_preset(db, preset)
+
+                    if cancel_ev.is_set():
+                        raise RenderCancelledError("Tiến trình render đã bị hủy.")
+
+                    async with reserved_lock:
+                        out_stem = generate_dated_random_video_stem(
+                            out_dir, ext=".mp4", reserved=reserved_paths
+                        )
+                        out_path = (out_dir / f"{out_stem}.mp4").resolve()
+
+                    # Shared Whisper transcription cache per (source_video, model) at speed=1.0, scaled per preset speed
+                    precomputed_words: list[WordTiming] | None = None
+                    if spec.subtitle_enabled:
+                        cache_key = (str(src_path.resolve()), spec.subtitle_model)
+                        lock = subtitle_locks.setdefault(cache_key, asyncio.Lock())
+                        async with lock:
+                            if cancel_ev.is_set():
+                                raise RenderCancelledError("Tiến trình render đã bị hủy.")
+                            if cache_key not in subtitle_cache:
+                                def _run_whisper_queued(
+                                    vp=src_path,
+                                    msize=spec.subtitle_model,
+                                    iid=item_id,
+                                ) -> list[WordTiming]:
+                                    if cancel_ev.is_set():
+                                        raise RenderCancelledError("Tiến trình render đã bị hủy.")
+                                    with acquire_heavy_ai_slot(
+                                        on_wait=lambda: _live_item_progress.__setitem__(
+                                            iid,
+                                            (8.0, "Đang chờ lượt tạo phụ đề AI (Whisper)..."),
+                                        )
+                                    ):
+                                        if cancel_ev.is_set():
+                                            raise RenderCancelledError("Tiến trình render đã bị hủy.")
+                                        _live_item_progress[iid] = (
+                                            10.0,
+                                            f"Đang nhận diện phụ đề EN ({msize})...",
+                                        )
+                                        return transcribe_video_to_words(
+                                            vp,
+                                            model_size=msize,
+                                            speed=1.0,
+                                        )
+
+                                subtitle_cache[cache_key] = await asyncio.to_thread(
+                                    _run_whisper_queued
+                                )
+                            spd = max(0.25, float(spec.speed or 1.0))
+                            precomputed_words = [
+                                WordTiming(word=w.word, start=w.start / spd, end=w.end / spd)
+                                for w in subtitle_cache[cache_key]
+                            ]
+
+                    if cancel_ev.is_set():
+                        raise RenderCancelledError("Tiến trình render đã bị hủy.")
+
+                    def _on_progress(pct: float, msg: str) -> None:
+                        if not cancel_ev.is_set():
+                            _live_item_progress[item_id] = (pct, msg)
+
+                    current_proc_ref: list[subprocess.Popen[Any] | None] = [None]
+
+                    def _on_proc_change(proc: subprocess.Popen[Any] | None) -> None:
+                        with _batch_procs_lock:
+                            bucket = _batch_active_procs.setdefault(job_id, set())
+                            prev = current_proc_ref[0]
+                            if prev is not None:
+                                bucket.discard(prev)
+                            current_proc_ref[0] = proc
+                            if proc is not None:
+                                if cancel_ev.is_set():
+                                    terminate_subprocess_safely(proc)
+                                else:
+                                    bucket.add(proc)
+
+                    render_res = await asyncio.to_thread(
+                        render_video_with_preset,
+                        ffmpeg_path=cfg.ffmpeg_path,
+                        ffprobe_path=cfg.ffprobe_path,
+                        input_video=src_path,
+                        output_video=out_path,
+                        spec=spec,
+                        precomputed_words=precomputed_words,
+                        on_progress=_on_progress,
+                        cancel_event=cancel_ev,
+                        on_process_change=_on_proc_change,
                     )
 
-                    db_item = db_done.get(StudioBatchItem, item_id)
-                    db_job = db_done.get(StudioBatchJob, job_id)
-                    if db_item is not None:
-                        db_item.status = "completed"
-                        db_item.progress_percent = 100.0
-                        db_item.progress_message = "Hoàn thành & đã lưu vào Tab Content"
-                        db_item.output_video_path = str(render_res.output_path.resolve())
-                        db_item.content_item_id = content_row.id
-                        db_item.encoder_used = render_res.encoder_used
-                        db_item.error_message = None
-                        db_item.updated_at = _utcnow()
-                    if db_job is not None:
-                        db_job.completed_items += 1
-                        db_job.updated_at = _utcnow()
-                    db_done.commit()
+                    if cancel_ev.is_set():
+                        raise RenderCancelledError("Tiến trình render đã bị hủy.")
 
-            except Exception as exc:
-                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                with factory() as db_err:
-                    db_item = db_err.get(StudioBatchItem, item_id)
-                    db_job = db_err.get(StudioBatchJob, job_id)
-                    if db_item is not None:
-                        cur_pct = _live_item_progress.get(item_id, (db_item.progress_percent, ""))[0]
-                        db_item.status = "failed"
-                        db_item.progress_percent = cur_pct
-                        db_item.progress_message = "Render thất bại"
-                        db_item.error_message = str(detail)
-                        db_item.updated_at = _utcnow()
-                    if db_job is not None:
-                        db_job.failed_items += 1
-                        db_job.updated_at = _utcnow()
-                    db_err.commit()
-            finally:
-                _live_item_progress.pop(item_id, None)
+                    # Save finished video as an independent row in Tab Content (empty caption & link per Option 1 spec)
+                    with factory() as db_done:
+                        db_job = db_done.get(StudioBatchJob, job_id)
+                        if db_job is not None and db_job.status == "cancelled":
+                            raise RenderCancelledError("Tiến trình render đã bị hủy.")
 
-    await asyncio.gather(*(_process_item(iid) for iid in item_ids))
+                        content_row = content_service.create_content_record(
+                            db_done,
+                            ContentItemCreate(
+                                title=out_stem,
+                                video_path=str(render_res.output_path.resolve()),
+                                original_video_path=str(src_path.resolve()),
+                                caption="",
+                                first_chapter_url="",
+                                preset_id=item.preset_id,
+                                preset_name=preset_name,
+                                batch_id=batch_slug,
+                                origin_mode="option1_batch",
+                                status="ready",
+                            ),
+                            commit=False,
+                        )
 
-    with factory() as db_fin:
-        db_job = db_fin.get(StudioBatchJob, job_id)
-        if db_job is not None:
-            if db_job.failed_items == 0:
-                db_job.status = "completed"
-            elif db_job.completed_items > 0:
-                db_job.status = "partial"
-            else:
-                db_job.status = "failed"
-            db_job.finished_at = _utcnow()
-            db_job.updated_at = _utcnow()
-            db_fin.commit()
+                        db_item = db_done.get(StudioBatchItem, item_id)
+                        if db_item is not None:
+                            db_item.status = "completed"
+                            db_item.progress_percent = 100.0
+                            db_item.progress_message = "Hoàn thành & đã lưu vào Tab Content"
+                            db_item.output_video_path = str(render_res.output_path.resolve())
+                            db_item.content_item_id = content_row.id
+                            db_item.encoder_used = render_res.encoder_used
+                            db_item.error_message = None
+                            db_item.updated_at = _utcnow()
+                        if db_job is not None:
+                            db_job.completed_items += 1
+                            db_job.updated_at = _utcnow()
+                        db_done.commit()
+
+                except (RenderCancelledError, asyncio.CancelledError):
+                    _mark_item_cancelled(item_id, partial_out=out_path)
+                except Exception as exc:
+                    if cancel_ev.is_set():
+                        _mark_item_cancelled(item_id, partial_out=out_path)
+                    else:
+                        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                        with factory() as db_err:
+                            db_item = db_err.get(StudioBatchItem, item_id)
+                            db_job = db_err.get(StudioBatchJob, job_id)
+                            if db_item is not None:
+                                cur_pct = _live_item_progress.get(item_id, (db_item.progress_percent, ""))[0]
+                                db_item.status = "failed"
+                                db_item.progress_percent = cur_pct
+                                db_item.progress_message = "Render thất bại"
+                                db_item.error_message = str(detail)
+                                db_item.updated_at = _utcnow()
+                            if db_job is not None:
+                                db_job.failed_items += 1
+                                db_job.updated_at = _utcnow()
+                            db_err.commit()
+                finally:
+                    _live_item_progress.pop(item_id, None)
+
+        await asyncio.gather(*(_process_item(iid) for iid in item_ids))
+
+        with factory() as db_fin:
+            db_job = db_fin.get(StudioBatchJob, job_id)
+            if db_job is not None:
+                if cancel_ev.is_set() or db_job.status == "cancelled":
+                    db_job.status = "cancelled"
+                    leftovers = (
+                        db_fin.execute(
+                            select(StudioBatchItem).where(
+                                StudioBatchItem.job_id == job_id,
+                                StudioBatchItem.status.in_(("pending", "running")),
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for it in leftovers:
+                        it.status = "cancelled"
+                        it.progress_message = "Đã hủy bởi người dùng."
+                        it.updated_at = _utcnow()
+                elif db_job.failed_items == 0:
+                    db_job.status = "completed"
+                elif db_job.completed_items > 0:
+                    db_job.status = "partial"
+                else:
+                    db_job.status = "failed"
+                db_job.finished_at = _utcnow()
+                db_job.updated_at = _utcnow()
+                db_fin.commit()
+    finally:
+        _batch_cancel_events.pop(job_id, None)
+        with _batch_procs_lock:
+            _batch_active_procs.pop(job_id, None)
 
 
 async def start_batch_render_job(
@@ -465,7 +655,16 @@ async def start_batch_render_job(
         db.expire_all()
         return get_batch_job(db, job_id)
 
-    task = asyncio.create_task(_run_batch_job(job_id))
+    _batch_cancel_events[job_id] = threading.Event()
+    bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    task = asyncio.create_task(_run_batch_job(job_id, session_factory=bg_factory))
     _batch_tasks.add(task)
-    task.add_done_callback(_batch_tasks.discard)
+    _batch_tasks_by_id[job_id] = task
+
+    def _cleanup_task(t: asyncio.Task[Any]) -> None:
+        _batch_tasks.discard(t)
+        if _batch_tasks_by_id.get(job_id) is t:
+            _batch_tasks_by_id.pop(job_id, None)
+
+    task.add_done_callback(_cleanup_task)
     return _serialize_batch_job(db, job)
