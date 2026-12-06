@@ -176,6 +176,7 @@ jobs:
           $psi.EnvironmentVariables["TOOLS_DIR"] = "$tmpApp\tools"
           $psi.EnvironmentVariables["FFMPEG_PATH"] = $ffmpeg
           $psi.EnvironmentVariables["FFPROBE_PATH"] = $ffprobe
+          $psi.EnvironmentVariables["LICENSE_ENFORCEMENT_ENABLED"] = "false"
 
           $proc = [System.Diagnostics.Process]::Start($psi)
           try {
@@ -202,6 +203,14 @@ jobs:
             }
 
             try {
+              $lic = Invoke-RestMethod -Uri "http://127.0.0.1:18766/api/v1/license/status" -TimeoutSec 10
+              if (-not $lic.machine_id) {
+                throw "Missing machine_id from /api/v1/license/status"
+              }
+              $plans = Invoke-RestMethod -Uri "http://127.0.0.1:18766/api/v1/license/plans" -TimeoutSec 10
+              if (-not $plans.plans -or $plans.plans.Count -lt 1) {
+                throw "Expected >= 1 license plan from /api/v1/license/plans"
+              }
               $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:18766/api/v1/stories/config" -TimeoutSec 10
               if (-not $cfg.cms_provider) {
                 throw "Missing cms_provider from /api/v1/stories/config"

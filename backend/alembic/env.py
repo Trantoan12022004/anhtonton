@@ -8,6 +8,7 @@ from app.modules.analytics import models as _analytics_models  # noqa: F401
 from app.modules.autopost import models as _autopost_models  # noqa: F401
 from app.modules.content import models as _content_models  # noqa: F401
 from app.modules.facebook import models as _facebook_models  # noqa: F401
+from app.modules.license import models as _license_models  # noqa: F401
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.stories import models as _stories_models  # noqa: F401
 from app.modules.studio import models as _studio_models  # noqa: F401
