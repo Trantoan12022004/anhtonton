@@ -1548,8 +1548,6 @@ async def _publish_via_feji_admin(
 
     created_posts = res.get("posts") or []
     first_url = res.get("first_chapter_url")
-    first_id = int(created_posts[0]["postId"]) if created_posts and created_posts[0].get("postId") else None
-    first_slug = str(created_posts[0].get("slug") or "") if created_posts else ""
     uploaded_count = int(res.get("uploaded_images_count") or 0)
     final_cover = res.get("cover_image_url") or story.cover_image_url
 
@@ -1560,9 +1558,9 @@ async def _publish_via_feji_admin(
         "publish_status": pub_status,
         "linked_chapters": bool(res.get("linked_chapters")),
         "link_warning": res.get("link_warning"),
-        "series_id": first_id,
-        "series_name": desired_title,
-        "series_slug": first_slug,
+        "series_id": None,
+        "series_name": None,
+        "series_slug": None,
         "first_chapter_url": first_url,
         "cover_image_url": final_cover,
         "uploaded_images_count": uploaded_count,
@@ -1570,13 +1568,13 @@ async def _publish_via_feji_admin(
         "verified": False,
         "verify_errors": [],
     }
-    story.cms_series_id = first_id
-    story.cms_series_name = desired_title
-    story.cms_series_slug = first_slug
+    story.cms_series_id = None
+    story.cms_series_name = None
+    story.cms_series_slug = None
     story.first_chapter_url = first_url
     story.publication_json = json.dumps(pub_record, ensure_ascii=False)
     story.status = "verifying"
-    story.progress_message = "Đang xác minh các chương & liên kết Next Chapter trên Feji (/admin)..."
+    story.progress_message = "Đang xác minh các bài chương & nút Next Chapter trên Feji (/admin)..."
     db.commit()
 
     ok, v_errors = await feji_admin_client.verify_posts(
@@ -1593,7 +1591,7 @@ async def _publish_via_feji_admin(
     story.publication_json = json.dumps(pub_record, ensure_ascii=False)
     if ok:
         story.status = "published"
-        story.progress_message = f"Đã đăng & xác minh {len(created_posts)} bài (có Next Chapter) lên Feji (/admin)."
+        story.progress_message = f"Đã đăng & xác minh {len(created_posts)} bài độc lập (có nút Next Chapter) lên Feji (/admin)."
         story.error_message = None
     else:
         story.status = "verifying"
@@ -1610,15 +1608,15 @@ async def _publish_via_feji_admin(
     detail = get_story_detail(db, story.id)
     return StoryPublishResultOut(
         story=detail,
-        series_id=first_id,
-        series_name=desired_title,
-        series_slug=first_slug,
+        series_id=None,
+        series_name=None,
+        series_slug=None,
         first_chapter_url=first_url,
         published_post_count=len(created_posts),
         uploaded_images_count=uploaded_count,
         verified=ok,
         message=(
-            f"Đăng {len(created_posts)} chương (1 bài / 1 chương + Next Chapter) lên Feji (/admin) thành công."
+            f"Đăng {len(created_posts)} chương (1 bài / 1 chương · không Series · có nút Next Chapter) lên Feji (/admin) thành công."
             if ok
             else f"Đã tạo {len(created_posts)} bài trên Feji (/admin) nhưng xác minh có cảnh báo: {story.error_message}"
         ),
