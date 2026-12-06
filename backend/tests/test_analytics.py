@@ -624,3 +624,228 @@ def test_analytics_sync_aborts_immediately_on_auth_or_rate_limit_error() -> None
             assert "dừng đồng bộ khẩn cấp" in (job["error_summary"] or "").lower()
     finally:
         app.dependency_overrides.clear()
+
+
+def test_detach_pages_local_only_exclusion_blocks_resync_and_purges_orphan() -> None:
+    fake_setup = FakeGraphForSetup()
+    fake_analytics = FakeAnalyticsClient()
+    client, _ = _build_client(fake_setup, fake_analytics)
+
+    try:
+        with client:
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok 1", "access_token": "EAA_DETACH_LOCAL_0001"},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok 2", "access_token": "EAA_DETACH_LOCAL_0002"},
+            ).json()["token"]
+
+            pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            assert len(pages) == 2
+            p1 = next(p for p in pages if p["fb_page_id"] == "1001")
+            p2 = next(p for p in pages if p["fb_page_id"] == "1002")
+            assert len(p1["linked_tokens"]) == 2
+
+            # Preview returns both pages and 2 tokens (4 total pairs)
+            prev = client.post(
+                "/api/v1/analytics/pages/detach/preview",
+                json={"page_ids": [p1["id"], p2["id"]]},
+            )
+            assert prev.status_code == 200, prev.text
+            prev_data = prev.json()
+            assert prev_data["total_pairs"] == 4
+            assert len(prev_data["tokens"]) == 2
+
+            # 1. Detach p1 from t1 ONLY (local_only) -> p1 stays on t2 with priority normalized to 1
+            job1 = client.post(
+                "/api/v1/analytics/pages/detach?inline=true",
+                json={
+                    "page_ids": [p1["id"]],
+                    "token_ids": [t1["id"]],
+                    "mode": "local_only",
+                    "purge_orphan_pages": True,
+                    "reason": "Tách thử local",
+                },
+            )
+            assert job1.status_code == 202, job1.text
+            j1 = job1.json()
+            assert j1["status"] == "completed"
+            assert j1["succeeded_items"] == 1
+            assert j1["results"][0]["page_purged"] is False
+
+            # Re-syncing Token 1 must NOT re-attach excluded Page 1001
+            sync_t1 = client.post(f"/api/v1/facebook/tokens/{t1['id']}/sync")
+            assert sync_t1.status_code == 200, sync_t1.text
+            pages_after_sync = client.get("/api/v1/analytics/pages").json()["pages"]
+            p1_after = next(p for p in pages_after_sync if p["fb_page_id"] == "1001")
+            assert [lt["token_id"] for lt in p1_after["linked_tokens"]] == [t2["id"]]
+            assert p1_after["linked_tokens"][0]["priority"] == 1
+
+            # 2. Detach p2 from ALL tokens (local_only + purge_orphan_pages=True) -> p2 purged cleanly
+            job2 = client.post(
+                "/api/v1/analytics/pages/detach?inline=true",
+                json={
+                    "page_ids": [p2["id"]],
+                    "token_ids": None,
+                    "mode": "local_only",
+                    "purge_orphan_pages": True,
+                },
+            )
+            assert job2.status_code == 202, job2.text
+            j2 = job2.json()
+            assert j2["succeeded_items"] == 2
+            assert any(r["page_purged"] is True for r in j2["results"])
+
+            remaining_pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            assert [p["fb_page_id"] for p in remaining_pages] == ["1001"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_detach_pages_meta_and_local_with_bm_admin_and_circuit_breaker() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import get_bm_client
+    from app.modules.facebook.graph_client import MetaGraphError
+    from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
+
+    reset_guard_state()
+
+    class FourPageGraphSetup(FakeGraphForSetup):
+        def __init__(self) -> None:
+            self.pages = [
+                MetaManagedPage(
+                    fb_page_id=f"300{i}",
+                    name=f"Page BM {i}",
+                    access_token=f"ptok_300{i}",
+                    followers_count=1000 * i,
+                    fan_count=900 * i,
+                    tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+                )
+                for i in range(1, 5)
+            ]
+
+    class FakeBmUnassignClient:
+        def __init__(self, fail_on_page_id: str | None = None) -> None:
+            self.calls: list[tuple[str, str, str, str | None]] = []
+            self.fail_on_page_id = fail_on_page_id
+
+        async def remove_page_assigned_user(
+            self,
+            admin_token: str,
+            fb_page_id: str,
+            system_user_id: str,
+            *,
+            business_id: str | None = None,
+        ):
+            self.calls.append((admin_token, fb_page_id, system_user_id, business_id))
+            if self.fail_on_page_id and fb_page_id == self.fail_on_page_id:
+                raise MetaGraphError(
+                    "It looks like you were misusing this feature by going too fast. Temporarily blocked.",
+                    code=368,
+                    status_code=400,
+                )
+            return True, UsageSnapshot(max_pct=12.0, call_count=12.0)
+
+    fake_setup = FourPageGraphSetup()
+    fake_analytics = FakeAnalyticsClient()
+    fake_bm = FakeBmUnassignClient(fail_on_page_id="3002")
+    client, SessionLocal = _build_client(fake_setup, fake_analytics)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+
+    try:
+        with client:
+            tok = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok BM SU", "access_token": "EAA_BM_SU_TOKEN_9901"},
+            ).json()["token"]
+            su_id = tok["fb_user_id"]
+            assert su_id == "su_9901"
+
+            # Seed BM Admin connection owning this System User and all 4 pages
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Chính Test",
+                    business_id="999000111",
+                    business_name="BM Chính Test",
+                    admin_fb_user_id="admin_su_1",
+                    admin_fb_user_name="Admin SU",
+                    admin_role="ADMIN",
+                    token_hash=hash_secret("EAA_ADMIN_BM_SECRET_TOKEN"),
+                    encrypted_token=encrypt_secret("EAA_ADMIN_BM_SECRET_TOKEN"),
+                    masked_token="EAA_...OKEN",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id=su_id,
+                        name="SU 9901",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json=_json.dumps(["3001", "3002", "3003", "3004"]),
+                    )
+                )
+                for i in range(1, 5):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"300{i}",
+                            name=f"Page BM {i}",
+                            assigned_users_json=_json.dumps([{"user_id": su_id, "tasks": ["MANAGE"]}]),
+                        )
+                    )
+                db.commit()
+
+            pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            assert len(pages) == 4
+            assert pages[0]["linked_tokens"][0]["can_remote_unassign"] is True
+            assert "BM Admin: BM Chính Test" in (pages[0]["linked_tokens"][0]["remote_unassign_via"] or "")
+
+            # Preview confirms all 4 pairs support Meta remote unassign via BM Admin
+            prev = client.post(
+                "/api/v1/analytics/pages/detach/preview",
+                json={"page_ids": [p["id"] for p in pages]},
+            ).json()
+            assert prev["remote_supported_pairs"] == 4
+            assert prev["local_only_pairs"] == 0
+            assert prev["estimated_seconds_safe"] > 0
+
+            # Run detach across all 4 pages: 3001 OK, 3002 hits #368 -> Circuit Breaker skips 3003 & 3004!
+            res = client.post(
+                "/api/v1/analytics/pages/detach?inline=true",
+                json={
+                    "page_ids": [p["id"] for p in pages],
+                    "mode": "meta_and_local",
+                    "pace_preset": "safe",
+                    "purge_orphan_pages": True,
+                },
+            )
+            assert res.status_code == 202, res.text
+            job = res.json()
+            assert job["succeeded_items"] == 1
+            assert job["failed_items"] == 1
+            assert job["skipped_items"] == 2
+            assert len(fake_bm.calls) == 2
+            assert fake_bm.calls[0] == ("EAA_ADMIN_BM_SECRET_TOKEN", "3001", su_id, "999000111")
+            assert fake_bm.calls[1] == ("EAA_ADMIN_BM_SECRET_TOKEN", "3002", su_id, "999000111")
+            assert "circuit breaker" in (job["error_summary"] or "").lower()
+
+            # Page 3001 was detached & purged; 3002/3003/3004 remain intact
+            after_pages = client.get("/api/v1/analytics/pages").json()["pages"]
+            assert sorted(p["fb_page_id"] for p in after_pages) == ["3002", "3003", "3004"]
+
+            # Local BM cache also removed 3001 from su_9901 without needing another Meta scan
+            with SessionLocal() as db:
+                bsu = db.execute(select(FbBmSystemUser).where(FbBmSystemUser.fb_system_user_id == su_id)).scalar_one()
+                assert "3001" not in _json.loads(bsu.assigned_page_ids_json)
+                assert "3002" in _json.loads(bsu.assigned_page_ids_json)
+    finally:
+        app.dependency_overrides.clear()
+        reset_guard_state()

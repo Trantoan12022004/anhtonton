@@ -20,6 +20,7 @@ SYNCED_TABLE_NAMES: list[str] = [
     "fb_tokens",
     "fb_pages",
     "fb_token_pages",
+    "fb_token_page_exclusions",
     "fb_bm_connections",
     "fb_bm_apps",
     "fb_bm_system_users",

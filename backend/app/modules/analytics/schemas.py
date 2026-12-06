@@ -109,6 +109,19 @@ class PageVerifyUnlockResponse(BaseModel):
 # --- Analytics Page Summaries & Reels ---
 
 
+class PageLinkedTokenOut(BaseModel):
+    token_id: int
+    token_name: str
+    group_name: str | None = None
+    group_color: str | None = None
+    priority: int = 1
+    is_enabled: bool = True
+    is_locked: bool = False
+    fb_user_id: str | None = None
+    can_remote_unassign: bool = False
+    remote_unassign_via: str | None = None
+
+
 class AnalyticsPageSummaryOut(BaseModel):
     id: int
     fb_page_id: str
@@ -129,6 +142,7 @@ class AnalyticsPageSummaryOut(BaseModel):
     last_synced_at: datetime | None = None
     last_error: str | None = None
     effective_status: PageEffectiveStatusOut
+    linked_tokens: list[PageLinkedTokenOut] = Field(default_factory=list)
 
 
 class AnalyticsPagesListResponse(BaseModel):
@@ -235,6 +249,92 @@ class SyncJobOut(BaseModel):
     failed_pages: int
     skipped_pages: int
     current_page_name: str | None = None
+    error_summary: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+
+
+# --- Safe Page Detach from Token ---
+
+
+PageDetachMode = Literal["meta_and_local", "local_only"]
+PageDetachPace = Literal["safe", "ultra_safe"]
+
+
+class PageDetachPreviewRequest(BaseModel):
+    page_ids: list[int] = Field(..., min_length=1)
+
+
+class PageDetachPreviewPageOut(BaseModel):
+    page_id: int
+    fb_page_id: str
+    page_name: str
+    avatar_url: str | None = None
+    has_active_autopost: bool = False
+    linked_tokens: list[PageLinkedTokenOut] = Field(default_factory=list)
+
+
+class PageDetachPreviewTokenOut(BaseModel):
+    token_id: int
+    token_name: str
+    group_name: str | None = None
+    group_color: str | None = None
+    is_locked: bool = False
+    fb_user_id: str | None = None
+    page_count_in_selection: int = 0
+    remote_supported_count: int = 0
+    remote_unassign_via: str | None = None
+
+
+class PageDetachPreviewResponse(BaseModel):
+    pages: list[PageDetachPreviewPageOut] = Field(default_factory=list)
+    tokens: list[PageDetachPreviewTokenOut] = Field(default_factory=list)
+    total_pairs: int = 0
+    remote_supported_pairs: int = 0
+    local_only_pairs: int = 0
+    max_pairs_per_job: int = 50
+    exceeds_batch_limit: bool = False
+    estimated_seconds_safe: int = 0
+    estimated_seconds_ultra_safe: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PageDetachExecuteRequest(BaseModel):
+    page_ids: list[int] = Field(..., min_length=1)
+    token_ids: list[int] | None = None
+    mode: PageDetachMode = "meta_and_local"
+    pace_preset: PageDetachPace = "safe"
+    purge_orphan_pages: bool = True
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class PageDetachItemResultOut(BaseModel):
+    page_id: int
+    fb_page_id: str
+    page_name: str
+    token_id: int
+    token_name: str
+    status: Literal["succeeded", "failed", "skipped"]
+    remote_removed: bool = False
+    page_purged: bool = False
+    via: str | None = None
+    message: str
+
+
+class PageDetachJobOut(BaseModel):
+    id: int
+    mode: str
+    pace_preset: str
+    status: str
+    total_items: int
+    processed_items: int
+    succeeded_items: int
+    failed_items: int
+    skipped_items: int
+    current_page_name: str | None = None
+    current_token_name: str | None = None
+    results: list[PageDetachItemResultOut] = Field(default_factory=list)
     error_summary: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None

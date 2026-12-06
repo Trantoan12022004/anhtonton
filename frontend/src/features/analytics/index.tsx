@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Trash2,
   Trophy,
+  Unlink2,
   Unlock,
   XCircle,
 } from "lucide-react";
@@ -23,13 +24,16 @@ import {
   bulkLockPages,
   bulkUnlockPages,
   cancelAnalyticsSyncJob,
+  cancelDetachPagesJob,
   createPageGroup,
   deletePageGroup,
   fetchAnalyticsPages,
   fetchAnalyticsSettings,
+  fetchLatestDetachJob,
   fetchLatestSyncJob,
   fetchPageGroups,
   lockPageManual,
+  startDetachPagesJob,
   triggerAnalyticsSync,
   unlockPage,
   updateAnalyticsSettings,
@@ -37,6 +41,7 @@ import {
   verifyUnlockPage,
 } from "./api";
 import { AutoSyncSettingsModal } from "./components/AutoSyncSettingsModal";
+import { PageDetachModal } from "./components/PageDetachModal";
 import { PageDetailView } from "./components/PageDetailView";
 import { PageGroupModal } from "./components/PageGroupModal";
 import { PageLockModal } from "./components/PageLockModal";
@@ -87,6 +92,9 @@ export function FanpageAnalyticsModule({
     | { kind: "bulk"; pageIds: number[] }
     | null
   >(null);
+  const [detachModalPageIds, setDetachModalPageIds] = useState<number[] | null>(null);
+  const [dismissedDetachJobId, setDismissedDetachJobId] = useState<number | null>(null);
+  const [showDetachDetails, setShowDetachDetails] = useState(false);
 
   const pageGroupsQuery = useQuery({
     queryKey: ["analytics-page-groups"],
@@ -101,6 +109,15 @@ export function FanpageAnalyticsModule({
   const latestJobQuery = useQuery({
     queryKey: ["analytics-latest-job"],
     queryFn: fetchLatestSyncJob,
+    refetchInterval: (query) => {
+      const job = query.state.data;
+      return job && (job.status === "pending" || job.status === "running") ? 1500 : 15000;
+    },
+  });
+
+  const latestDetachJobQuery = useQuery({
+    queryKey: ["analytics-latest-detach-job"],
+    queryFn: fetchLatestDetachJob,
     refetchInterval: (query) => {
       const job = query.state.data;
       return job && (job.status === "pending" || job.status === "running") ? 1500 : 15000;
@@ -125,7 +142,11 @@ export function FanpageAnalyticsModule({
     void queryClient.invalidateQueries({ queryKey: ["analytics-page-growth"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-settings"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-bm-connections"] });
   };
 
   // Refresh data automatically when a background sync job finishes
@@ -141,6 +162,55 @@ export function FanpageAnalyticsModule({
     }
     prevJobStatusRef.current = cur;
   }, [latestJobQuery.data?.status]);
+
+  // Refresh data automatically when a background detach job finishes
+  const prevDetachStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const job = latestDetachJobQuery.data;
+    const cur = job?.status ?? null;
+    if (
+      prevDetachStatusRef.current &&
+      (prevDetachStatusRef.current === "running" || prevDetachStatusRef.current === "pending") &&
+      (cur === "completed" || cur === "failed" || cur === "cancelled")
+    ) {
+      setCheckedPageIds([]);
+      if (
+        selectedPageId !== null &&
+        job?.results.some((r) => r.page_id === selectedPageId && r.page_purged)
+      ) {
+        setSelectedPageId(null);
+      }
+      invalidateAnalytics();
+    }
+    prevDetachStatusRef.current = cur;
+  }, [latestDetachJobQuery.data?.status, latestDetachJobQuery.data?.id]);
+
+  const detachMutation = useMutation({
+    mutationFn: startDetachPagesJob,
+    onSuccess: (job) => {
+      setDetachModalPageIds(null);
+      setDismissedDetachJobId(null);
+      setShowDetachDetails(false);
+      setBanner({
+        tone: "ok",
+        text:
+          job.mode === "meta_and_local"
+            ? `Đã bắt đầu gỡ ${job.total_items} lượt (Page–Token) trên Meta BM theo nhịp chống spam.`
+            : `Đã bắt đầu gỡ cục bộ ${job.total_items} lượt (Page–Token) trên App.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const cancelDetachMutation = useMutation({
+    mutationFn: cancelDetachPagesJob,
+    onSuccess: () => {
+      setBanner({ tone: "warn", text: "Đã gửi lệnh dừng khẩn cấp tiến trình gỡ Page khỏi Token." });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
 
   const groupMutation = useMutation({
     mutationFn: (payload: { name: string; description?: string | null; color?: string }) =>
@@ -258,6 +328,15 @@ export function FanpageAnalyticsModule({
   const isJobRunning = Boolean(
     latestJob && (latestJob.status === "pending" || latestJob.status === "running"),
   );
+  const latestDetachJob = latestDetachJobQuery.data;
+  const isDetachRunning = Boolean(
+    latestDetachJob && (latestDetachJob.status === "pending" || latestDetachJob.status === "running"),
+  );
+  const showDetachBanner = Boolean(
+    latestDetachJob &&
+      (isDetachRunning || latestDetachJob.id !== dismissedDetachJobId) &&
+      (isDetachRunning || latestDetachJob.processed_items > 0 || latestDetachJob.error_summary),
+  );
 
   const visibleIds = useMemo(() => pages.map((p) => p.id), [pages]);
   const allVisibleChecked =
@@ -291,11 +370,26 @@ export function FanpageAnalyticsModule({
           }
           onUnlockPage={(pid) => unlockOneMutation.mutate(pid)}
           onVerifyUnlockPage={(pid) => verifyUnlockMutation.mutate(pid)}
+          onOpenDetach={(pid) => {
+            detachMutation.reset();
+            setDetachModalPageIds([pid]);
+          }}
           onOpenTopViewRepost={onOpenTopViewRepost}
           onRepostReel={onRepostReel}
           isSyncing={isJobRunning || syncMutation.isPending}
           isVerifyingUnlock={verifyUnlockMutation.isPending}
         />
+
+        {detachModalPageIds && (
+          <PageDetachModal
+            pageIds={detachModalPageIds}
+            isSubmitting={detachMutation.isPending}
+            error={detachMutation.error?.message ?? null}
+            onClose={() => setDetachModalPageIds(null)}
+            onNavigateToTokens={onNavigateToTokens}
+            onConfirm={(payload) => detachMutation.mutate(payload)}
+          />
+        )}
 
         {lockModalTarget && (
           <PageLockModal
@@ -447,6 +541,124 @@ export function FanpageAnalyticsModule({
           )}
           {!isJobRunning && latestJob.error_summary && (
             <div className="mt-1 text-[11px] opacity-90">{latestJob.error_summary}</div>
+          )}
+        </div>
+      )}
+
+      {/* Live Detach Job Progress Bar */}
+      {showDetachBanner && latestDetachJob && (
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            isDetachRunning
+              ? "border-rose-500/40 bg-rose-500/10 text-rose-100"
+              : latestDetachJob.status === "completed" && latestDetachJob.failed_items === 0
+                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium">
+              <Unlink2 className="h-3.5 w-3.5" />
+              {isDetachRunning ? (
+                <span>
+                  Đang gỡ Page khỏi Token (
+                  {latestDetachJob.mode === "meta_and_local" ? "Meta BM + App" : "Chỉ App"}):{" "}
+                  <strong>
+                    {latestDetachJob.processed_items}/{latestDetachJob.total_items}
+                  </strong>
+                  {latestDetachJob.current_page_name
+                    ? ` · ${latestDetachJob.current_page_name}`
+                    : ""}
+                  {latestDetachJob.current_token_name
+                    ? ` (${latestDetachJob.current_token_name})`
+                    : ""}
+                </span>
+              ) : (
+                <span>
+                  Kết quả gỡ Page khỏi Token (
+                  {latestDetachJob.mode === "meta_and_local" ? "Meta BM + App" : "Chỉ App"}):{" "}
+                  <strong>{latestDetachJob.succeeded_items}</strong> OK ·{" "}
+                  <strong>{latestDetachJob.failed_items}</strong> lỗi ·{" "}
+                  <strong>{latestDetachJob.skipped_items}</strong> bỏ qua
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {latestDetachJob.results.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowDetachDetails((prev) => !prev)}
+                  className="rounded-md border border-current/25 bg-black/20 px-2 py-0.5 text-[11px] hover:bg-black/35"
+                >
+                  {showDetachDetails ? "Ẩn chi tiết" : `Chi tiết (${latestDetachJob.results.length})`}
+                </button>
+              )}
+              {isDetachRunning ? (
+                <button
+                  type="button"
+                  disabled={cancelDetachMutation.isPending}
+                  onClick={() => cancelDetachMutation.mutate(latestDetachJob.id)}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-600/80 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  {cancelDetachMutation.isPending ? "Đang dừng..." : "Dừng khẩn cấp"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDismissedDetachJobId(latestDetachJob.id)}
+                  className="opacity-75 hover:opacity-100"
+                >
+                  Đóng
+                </button>
+              )}
+            </div>
+          </div>
+
+          {isDetachRunning && latestDetachJob.total_items > 0 && (
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+              <div
+                className="h-full bg-rose-500 transition-all"
+                style={{
+                  width: `${Math.round(
+                    (latestDetachJob.processed_items / latestDetachJob.total_items) * 100,
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+
+          {!isDetachRunning && latestDetachJob.error_summary && (
+            <div className="mt-1 text-[11px] opacity-90">{latestDetachJob.error_summary}</div>
+          )}
+
+          {showDetachDetails && latestDetachJob.results.length > 0 && (
+            <div className="mt-2 max-h-40 space-y-1 overflow-y-auto rounded-lg bg-black/30 p-2 text-[11px]">
+              {latestDetachJob.results.map((r, idx) => (
+                <div
+                  key={`${r.page_id}-${r.token_id}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-1 last:border-b-0 last:pb-0"
+                >
+                  <span>
+                    <strong className="text-white">{r.page_name}</strong> ← {r.token_name}
+                    {r.via ? <span className="opacity-70"> ({r.via})</span> : null}
+                  </span>
+                  <span
+                    className={
+                      r.status === "succeeded"
+                        ? "text-emerald-300"
+                        : r.status === "skipped"
+                          ? "text-amber-300"
+                          : "text-rose-300"
+                    }
+                  >
+                    {r.status === "succeeded" ? "OK" : r.status === "skipped" ? "Bỏ qua" : "Lỗi"} —{" "}
+                    {r.message}
+                  </span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -761,6 +973,19 @@ export function FanpageAnalyticsModule({
                       <RefreshCw className="h-3 w-3" />
                       Làm mới đã chọn
                     </button>
+
+                    <button
+                      type="button"
+                      disabled={isDetachRunning}
+                      onClick={() => {
+                        detachMutation.reset();
+                        setDetachModalPageIds(checkedPageIds);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/50 bg-rose-600/90 px-2.5 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      <Unlink2 className="h-3 w-3" />
+                      Gỡ khỏi Token ({checkedPageIds.length})
+                    </button>
                   </div>
                 </div>
               )}
@@ -847,6 +1072,16 @@ export function FanpageAnalyticsModule({
                                     </div>
                                     <div className="font-mono text-[10px] text-zinc-500">
                                       {p.fb_page_id}
+                                      {p.linked_tokens && p.linked_tokens.length > 0 && (
+                                        <span
+                                          className="ml-1 font-sans text-zinc-400"
+                                          title={p.linked_tokens
+                                            .map((t) => `${t.token_name}${t.remote_unassign_via ? ` (${t.remote_unassign_via})` : ""}`)
+                                            .join(", ")}
+                                        >
+                                          · {p.linked_tokens.length} Token
+                                        </span>
+                                      )}
                                       {p.last_synced_at
                                         ? ` · Sync: ${new Date(p.last_synced_at).toLocaleTimeString("vi-VN")}`
                                         : " · Chưa sync Reels"}
@@ -979,6 +1214,19 @@ export function FanpageAnalyticsModule({
                                       <Lock className="h-3.5 w-3.5" />
                                     </button>
                                   )}
+
+                                  <button
+                                    type="button"
+                                    disabled={isDetachRunning}
+                                    onClick={() => {
+                                      detachMutation.reset();
+                                      setDetachModalPageIds([p.id]);
+                                    }}
+                                    title="Gỡ Page này khỏi Token (chống spam)"
+                                    className="rounded-lg border border-zinc-800 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                                  >
+                                    <Unlink2 className="h-3.5 w-3.5" />
+                                  </button>
                                 </div>
                               </td>
                             </tr>
@@ -1029,6 +1277,17 @@ export function FanpageAnalyticsModule({
           error={lockMutation.error?.message ?? null}
           onClose={() => setLockModalTarget(null)}
           onSubmit={(durationHours, reason) => lockMutation.mutate({ durationHours, reason })}
+        />
+      )}
+
+      {detachModalPageIds && (
+        <PageDetachModal
+          pageIds={detachModalPageIds}
+          isSubmitting={detachMutation.isPending}
+          error={detachMutation.error?.message ?? null}
+          onClose={() => setDetachModalPageIds(null)}
+          onNavigateToTokens={onNavigateToTokens}
+          onConfirm={(payload) => detachMutation.mutate(payload)}
         />
       )}
     </div>

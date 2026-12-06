@@ -246,3 +246,45 @@ class FbBmPage(Base):
     )
 
     bm: Mapped["FbBmConnection"] = relationship("FbBmConnection", back_populates="pages")
+
+
+class FbTokenPageExclusion(Base):
+    """Local exclusion list preventing re-sync of a Token from re-attaching a locally detached Page."""
+
+    __tablename__ = "fb_token_page_exclusions"
+    __table_args__ = (UniqueConstraint("token_id", "fb_page_id", name="uq_fb_token_page_exclusion"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("fb_tokens.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fb_page_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    excluded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FbPageDetachJob(Base):
+    """Background job tracking safe sequential detachment of Pages from Tokens."""
+
+    __tablename__ = "fb_page_detach_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # "meta_and_local" | "local_only"
+    mode: Mapped[str] = mapped_column(String(24), default="meta_and_local", nullable=False)
+    # "safe" | "ultra_safe"
+    pace_preset: Mapped[str] = mapped_column(String(24), default="safe", nullable=False)
+    # "pending" | "running" | "completed" | "failed" | "cancelled"
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_token_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
