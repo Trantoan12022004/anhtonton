@@ -1,6 +1,6 @@
 {
   "name": "anhtonton-studio",
-  "version": "1.0.0",
+  "version": "1.0.0-lite",
   "private": true,
   "description": "Anhtonton Studio — Local Windows Desktop Super-App (Electron + React + FastAPI)",
   "scripts": {
@@ -8,6 +8,7 @@
     "dev:frontend": "npm --prefix frontend run dev",
     "test:backend": "backend\\.venv\\Scripts\\pytest.exe backend\\tests",
     "check:frontend": "npm --prefix frontend run typecheck && npm --prefix frontend run build",
-    "dist:win": "powershell -ExecutionPolicy Bypass -File scripts\\build-windows-exe.ps1"
+    "dist:win": "powershell -ExecutionPolicy Bypass -File scripts\\build-windows-exe.ps1",
+    "dist:win:lite": "powershell -ExecutionPolicy Bypass -File scripts\\build-windows-exe-lite.ps1"
   }
 }

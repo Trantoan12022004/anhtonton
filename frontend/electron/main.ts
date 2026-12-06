@@ -326,7 +326,7 @@ function createMainWindow(): void {
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: "#09090b",
-    title: "AutoReel Studio",
+    title: "AutoReel Studio Lite",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -353,7 +353,7 @@ function createMainWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle("app:get-info", () => ({
-    appName: "AutoReel Studio",
+    appName: "AutoReel Studio Lite",
     appVersion: app.getVersion(),
     platform: process.platform,
     electronVersion: process.versions.electron,
@@ -535,7 +535,7 @@ function createSplashWindow(): BrowserWindow {
     @keyframes s{to{transform:rotate(360deg)}}
     h1{font-size:16px;margin:14px 0 4px;font-weight:600;}
     p{font-size:12px;color:#a1a1aa;margin:0;}
-  </style></head><body><div class="spin"></div><h1>AutoReel Studio</h1><p>Đang khởi động dịch vụ nền &amp; đồng bộ dữ liệu...</p></body></html>`;
+  </style></head><body><div class="spin"></div><h1>AutoReel Studio Lite</h1><p>Đang khởi động dịch vụ nền &amp; đồng bộ dữ liệu...</p></body></html>`;
   void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
   return win;
 }
@@ -550,7 +550,7 @@ async function startPackagedBackend(): Promise<boolean> {
     return false;
   }
 
-  const port = await findFreeBackendPort(8765);
+  const port = await findFreeBackendPort(8766);
   activeBackendUrl = `http://127.0.0.1:${port}`;
 
   const userDataDir = app.getPath("userData");
@@ -605,7 +605,7 @@ async function startPackagedBackend(): Promise<boolean> {
   const res = await dialog.showMessageBox({
     type: "error",
     title: "Không khởi động được Backend",
-    message: "Dịch vụ nền AutoReel Studio không phản hồi sau 40 giây.",
+    message: "Dịch vụ nền AutoReel Studio Lite không phản hồi sau 40 giây.",
     detail: `Kiểm tra file log tại:\n${logPath}`,
     buttons: ["Mở file log", "Đóng"],
     defaultId: 0,

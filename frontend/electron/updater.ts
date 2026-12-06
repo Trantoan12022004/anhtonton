@@ -185,8 +185,8 @@ export function initAutoUpdater(hooks: UpdaterHooks): void {
     return;
   }
 
-  autoUpdater.channel = "latest";
-  autoUpdater.allowPrerelease = false;
+  autoUpdater.channel = "lite";
+  autoUpdater.allowPrerelease = true;
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.allowDowngrade = false;

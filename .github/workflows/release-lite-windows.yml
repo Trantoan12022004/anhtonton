@@ -1,0 +1,276 @@
+name: Build & Release Windows Installer (Lite)
+
+on:
+  push:
+    branches:
+      - "release/lite-v*"
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Loại tăng phiên bản khi chạy tay (patch / minor / major)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      explicit_version:
+        description: "Phiên bản chỉ định thủ công (VD: 1.0.0 hoặc 1.0.0-lite; để trống = tự lấy theo nhánh release/lite-v* hoặc tăng từ tag lite cũ)"
+        required: false
+        default: ""
+        type: string
+      release_mode:
+        description: "Chế độ phát hành GitHub Release (không ghi đè Latest của bản Full)"
+        required: false
+        default: "prerelease"
+        type: choice
+        options:
+          - prerelease
+          - draft
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-lite-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-lite:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10.11"
+          cache: "pip"
+          cache-dependency-path: "backend/requirements.txt"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Cache FFmpeg Windows binaries
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: build-assets/bin
+          key: ffmpeg-win64-btbn-v1
+
+      - name: Download FFmpeg & FFprobe (Windows x64)
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path "build-assets/bin" -Force | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw "Khong tim thay ffmpeg.exe hoac ffprobe.exe sau khi giai nen."
+          }
+          Copy-Item $ffmpeg.FullName "build-assets/bin/ffmpeg.exe" -Force
+          Copy-Item $ffprobe.FullName "build-assets/bin/ffprobe.exe" -Force
+          Remove-Item $zipPath, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Add bundled FFmpeg to PATH
+        shell: pwsh
+        run: |
+          $binDir = (Resolve-Path "build-assets/bin").Path
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+
+      - name: Install Python backend dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pyinstaller
+
+      - name: Install Frontend dependencies
+        shell: pwsh
+        run: npm --prefix frontend ci
+
+      - name: Verify Clean Alembic Migration (upgrade head)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpDb = Join-Path $env:RUNNER_TEMP "release-lite-alembic.db"
+          Remove-Item $tmpDb -ErrorAction SilentlyContinue
+          $env:DATABASE_URL = "sqlite:///" + ($tmpDb -replace "\\", "/")
+          Push-Location backend
+          try {
+            alembic upgrade head
+            if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+            Remove-Item $tmpDb -ErrorAction SilentlyContinue
+          }
+
+      - name: Run Backend Tests (pytest)
+        shell: pwsh
+        run: pytest backend/tests
+
+      - name: Compute & apply next Lite release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bump = "${{ github.event.inputs.bump_type }}"
+          if (-not $bump) { $bump = "patch" }
+          $explicit = "${{ github.event.inputs.explicit_version }}"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-lite-notes.md"
+
+          if ($explicit.Trim()) {
+            & ./scripts/compute-next-lite-version.ps1 -BumpType $bump -ExplicitVersion $explicit -Apply -NotesOutPath $notesFile
+          } else {
+            & ./scripts/compute-next-lite-version.ps1 -BumpType $bump -Apply -NotesOutPath $notesFile
+          }
+          if ($LASTEXITCODE -ne 0) { throw "compute-next-lite-version.ps1 failed" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "notes_file=$notesFile"
+
+      - name: Run Frontend Typecheck & Production Build
+        shell: pwsh
+        run: |
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run build
+
+      - name: Build Python Backend (.exe via PyInstaller)
+        shell: pwsh
+        working-directory: backend
+        run: python -m PyInstaller --noconfirm --clean anhtonton-backend.spec
+
+      - name: Smoke test packaged anhtonton-backend.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmpApp = Join-Path $env:RUNNER_TEMP "anhtonton-lite-ci-smoke"
+          New-Item -ItemType Directory -Path $tmpApp -Force | Out-Null
+          $exe = (Resolve-Path "backend/dist/anhtonton-backend/anhtonton-backend.exe").Path
+          $ffmpeg = (Resolve-Path "build-assets/bin/ffmpeg.exe").Path
+          $ffprobe = (Resolve-Path "build-assets/bin/ffprobe.exe").Path
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $exe
+          $psi.WorkingDirectory = Split-Path $exe -Parent
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.EnvironmentVariables["APP_ENV"] = "production"
+          $psi.EnvironmentVariables["API_HOST"] = "127.0.0.1"
+          $psi.EnvironmentVariables["API_PORT"] = "18766"
+          $psi.EnvironmentVariables["APP_DATA_DIR"] = $tmpApp
+          $psi.EnvironmentVariables["DATABASE_URL"] = "sqlite:///" + (($tmpApp + "\data\anhtonton.db") -replace "\\", "/")
+          $psi.EnvironmentVariables["MEDIA_DIR"] = "$tmpApp\data\media"
+          $psi.EnvironmentVariables["TOOLS_DIR"] = "$tmpApp\tools"
+          $psi.EnvironmentVariables["FFMPEG_PATH"] = $ffmpeg
+          $psi.EnvironmentVariables["FFPROBE_PATH"] = $ffprobe
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $healthy = $false
+            $lastHealthErr = ""
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $h = Invoke-RestMethod -Uri "http://127.0.0.1:18766/api/v1/health" -TimeoutSec 2
+                if ($h.status -eq "ok" -and $h.ffmpeg.available) {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                $lastHealthErr = $_.Exception.Message
+                if ($proc.HasExited) { break }
+              }
+            }
+            if (-not $healthy) {
+              $logFile = Join-Path $tmpApp "logs\backend.log"
+              if (Test-Path $logFile) { Get-Content $logFile -Tail 60 }
+              if ($lastHealthErr) { Write-Host "Last health error: $lastHealthErr" }
+              throw "Packaged anhtonton-backend.exe failed health smoke test."
+            }
+
+            try {
+              $cfg = Invoke-RestMethod -Uri "http://127.0.0.1:18766/api/v1/stories/config" -TimeoutSec 10
+              if (-not $cfg.cms_provider) {
+                throw "Missing cms_provider from /api/v1/stories/config"
+              }
+              $fltsJson = (Invoke-WebRequest -Uri "http://127.0.0.1:18766/api/v1/studio/filters" -TimeoutSec 30).Content
+              $prtsJson = (Invoke-WebRequest -Uri "http://127.0.0.1:18766/api/v1/studio/presets" -TimeoutSec 30).Content
+              $fltsCount = [System.Text.Json.JsonDocument]::Parse($fltsJson).RootElement.GetArrayLength()
+              $prtsCount = [System.Text.Json.JsonDocument]::Parse($prtsJson).RootElement.GetArrayLength()
+              if ($fltsCount -lt 12) {
+                throw "Expected >= 12 bundled+builtin studio filters, got $fltsCount"
+              }
+              if ($prtsCount -lt 3) {
+                throw "Expected >= 3 bundled studio presets, got $prtsCount"
+              }
+              Write-Host "CI Backend Smoke Test PASSED (Lite): v$($h.app_version), ffmpeg=OK, cms=$($cfg.cms_provider), filters=$fltsCount, presets=$prtsCount"
+            } catch {
+              $logFile = Join-Path $tmpApp "logs\backend.log"
+              if (Test-Path $logFile) { Get-Content $logFile -Tail 60 }
+              throw "Packaged smoke check failed: $($_.Exception.Message)"
+            }
+          } finally {
+            if (-not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+          }
+
+      - name: Build Windows Installer (Lite .exe + .blockmap + lite.yml)
+        shell: pwsh
+        working-directory: frontend
+        run: |
+          & ".\node_modules\.bin\electron-builder.cmd" --win --x64 --config electron-builder.lite.yml --publish never
+
+      - name: Publish GitHub Release (Lite) & Upload Assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.version.outputs.next_version }}"
+          $tag = "${{ steps.version.outputs.next_tag }}"
+          $notesFile = "${{ steps.version.outputs.notes_file }}"
+          $installer = "release/AutoReel-Studio-Lite-Setup-$ver.exe"
+          $blockmap = "release/AutoReel-Studio-Lite-Setup-$ver.exe.blockmap"
+          $liteYml = "release/lite.yml"
+
+          foreach ($asset in @($installer, $blockmap, $liteYml)) {
+            if (-not (Test-Path $asset)) {
+              throw "Thieu file release Lite bat buoc: $asset"
+            }
+          }
+
+          $mode = "${{ github.event.inputs.release_mode }}"
+          if (-not $mode) { $mode = "prerelease" }
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            $installer, $blockmap, $liteYml,
+            "--target", "$env:GITHUB_SHA",
+            "--title", "AutoReel Studio Lite $tag",
+            "--notes-file", $notesFile
+          )
+          if ($mode -eq "draft") {
+            $ghArgs += "--draft"
+          } else {
+            $ghArgs += "--prerelease"
+          }
+
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }

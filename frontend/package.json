@@ -1,8 +1,8 @@
 {
   "name": "anhtonton-frontend",
-  "version": "1.0.0",
+  "version": "1.0.0-lite",
   "private": true,
-  "description": "AutoReel Studio - Windows Desktop App",
+  "description": "AutoReel Studio Lite - Windows Desktop App",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:vite": "vite --host 127.0.0.1 --port 5173",

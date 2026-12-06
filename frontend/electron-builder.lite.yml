@@ -1,0 +1,48 @@
+appId: com.anhtonton.studio.lite
+productName: AutoReel Studio Lite
+copyright: Copyright © 2026 AutoReel Studio
+directories:
+  output: ../release
+  buildResources: ../build-assets
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+
+publish:
+  - provider: github
+    owner: Trantoan12022004
+    repo: anhtonton
+    releaseType: prerelease
+    channel: lite
+
+extraResources:
+  - from: ../backend/dist/anhtonton-backend
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../build-assets/bin
+    to: bin
+    filter:
+      - "ffmpeg.exe"
+      - "ffprobe.exe"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: AutoReel-Studio-Lite-Setup-${version}.exe
+  verifyUpdateCodeSignature: false
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AutoReel Studio Lite
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true

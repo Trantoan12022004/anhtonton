@@ -67,9 +67,16 @@ const NAV_ITEMS: NavItem[] = [
   },
 ];
 
+// Bản Lite chỉ hiển thị Content & Media Studio trên UI.
+// Toàn bộ logic/module của các tab khác vẫn giữ nguyên; muốn mở lại tab nào chỉ cần thêm id vào mảng này.
+const VISIBLE_NAV_IDS: readonly NavItemId[] = ["content", "media"];
+const VISIBLE_NAV_ITEMS = NAV_ITEMS.filter((item) => VISIBLE_NAV_IDS.includes(item.id));
+const DEFAULT_NAV_ID: NavItemId = VISIBLE_NAV_ITEMS[0]?.id ?? "content";
+
 export function App() {
   const updater = useAppUpdater();
-  const [activeNav, setActiveNav] = useState<NavItemId>("analytics");
+  const [activeNav, setActiveNav] = useState<NavItemId>(DEFAULT_NAV_ID);
+  const isTabVisible = (id: NavItemId) => VISIBLE_NAV_IDS.includes(id);
   const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
   const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
   const [globalRepostModal, setGlobalRepostModal] = useState<{
@@ -96,7 +103,7 @@ export function App() {
         </div>
 
         <nav className="mt-6 flex-1 space-y-1">
-          {NAV_ITEMS.map((item) => {
+          {VISIBLE_NAV_ITEMS.map((item) => {
             const selected = item.id === activeNav;
             return (
               <button
@@ -162,9 +169,9 @@ export function App() {
           <IssuesCenterModule />
         ) : (
           <MediaStudioModule
-            onOpenContentTab={() => setActiveNav("content")}
-            onOpenSettingsTab={() => setActiveNav("system")}
-            onOpenIssuesTab={() => setActiveNav("issues")}
+            onOpenContentTab={isTabVisible("content") ? () => setActiveNav("content") : undefined}
+            onOpenSettingsTab={isTabVisible("system") ? () => setActiveNav("system") : undefined}
+            onOpenIssuesTab={isTabVisible("issues") ? () => setActiveNav("issues") : undefined}
           />
         )}
       </main>
