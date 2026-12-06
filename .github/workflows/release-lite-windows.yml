@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - "release/lite-v*"
-    paths-ignore:
-      - "**.md"
-      - ".gitignore"
   workflow_dispatch:
     inputs:
       bump_type:
