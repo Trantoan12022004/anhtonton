@@ -14,8 +14,8 @@ DEFAULT_ISSUE_TRACKER_SHEET_URL: str | None = "https://script.google.com/macros/
 DEFAULT_ISSUE_TRACKER_SHEET_SECRET: str | None = None
 
 # Cấu hình Google Apps Script Web App cho hệ thống khóa bản quyền (chỉ cấu hình trong code / .env, không hiển thị secret ra UI).
-DEFAULT_LICENSE_SHEET_URL: str | None = ""
-DEFAULT_LICENSE_SIGNING_SECRET: str = ""
+DEFAULT_LICENSE_SHEET_URL: str | None = "https://script.google.com/macros/s/AKfycbwuI92tA2T0yGpKKMnL4K_zkvc00LkMVaxLTj8ZKFUT21Tq0C6wiSN_ZJgVq7OoEWyA/exec"
+DEFAULT_LICENSE_SIGNING_SECRET: str = "anhtonton"
 
 _active_sync_media_dir: Path | None = None
 
