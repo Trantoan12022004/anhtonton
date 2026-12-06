@@ -50,6 +50,8 @@ frontend/node_modules/
 frontend/dist/
 frontend/dist-electron/
 frontend/release/
+license-admin/node_modules/
+license-admin/dist/
 release/
 backend/build/
 backend/dist/

@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
@@ -17,6 +17,9 @@ from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router, system_router
+from app.modules.license import models as _license_models  # noqa: F401
+from app.modules.license.router import router as license_router
+from app.modules.license.service import require_valid_license
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
 from app.modules.stories import models as _stories_models  # noqa: F401
@@ -67,14 +70,17 @@ def create_app() -> FastAPI:
     )
 
     application.include_router(health_router, prefix="/api/v1")
+    application.include_router(license_router, prefix="/api/v1")
     application.include_router(system_router, prefix="/api/v1")
-    application.include_router(facebook_router, prefix="/api/v1")
-    application.include_router(analytics_router, prefix="/api/v1")
-    application.include_router(autopost_router, prefix="/api/v1")
-    application.include_router(content_router, prefix="/api/v1")
-    application.include_router(media_router, prefix="/api/v1")
-    application.include_router(stories_router, prefix="/api/v1")
-    application.include_router(studio_router, prefix="/api/v1")
+
+    license_guard = [Depends(require_valid_license)]
+    application.include_router(facebook_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(analytics_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(autopost_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(content_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(media_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(stories_router, prefix="/api/v1", dependencies=license_guard)
+    application.include_router(studio_router, prefix="/api/v1", dependencies=license_guard)
     return application
 
 

@@ -7,7 +7,10 @@ import {
   Flag,
   KeyRound,
   Layers,
+  Loader2,
+  Lock,
   Settings,
+  ShieldCheck,
 } from "lucide-react";
 import { APP_BRAND_NAME, APP_SUBTITLE } from "../shared/brand";
 import { SystemOverview } from "../features/system";
@@ -16,12 +19,22 @@ import { FanpageAnalyticsModule } from "../features/analytics";
 import { ContentWarehouseModule } from "../features/content";
 import { MediaStudioModule } from "../features/media";
 import { IssuesCenterModule } from "../features/issues";
+import { LicenseModule } from "../features/license";
+import { useLicenseGate } from "../features/license/useLicenseGate";
 import { AutoPostModule, BulkTopViewRepostModal, TopViewRepostModal } from "../features/autopost";
 import { useAppUpdater } from "../features/updater/useAppUpdater";
 import { UpdateNotificationBanner } from "../features/updater/components/UpdateNotificationBanner";
 import { UpdateSidebarFooter } from "../features/updater/components/UpdateSidebarFooter";
 
-type NavItemId = "analytics" | "facebook" | "content" | "autopost" | "media" | "issues" | "system";
+type NavItemId =
+  | "analytics"
+  | "facebook"
+  | "content"
+  | "autopost"
+  | "media"
+  | "issues"
+  | "system"
+  | "license";
 
 interface NavItem {
   id: NavItemId;
@@ -65,18 +78,25 @@ const NAV_ITEMS: NavItem[] = [
     label: "Cài đặt",
     icon: <Settings className="h-4 w-4" />,
   },
+  {
+    id: "license",
+    label: "Bản quyền",
+    icon: <ShieldCheck className="h-4 w-4" />,
+  },
 ];
 
-// Bản Lite chỉ hiển thị Content & Media Studio trên UI.
+// Bản Lite chỉ hiển thị Content, Media Studio & Bản quyền trên UI.
 // Toàn bộ logic/module của các tab khác vẫn giữ nguyên; muốn mở lại tab nào chỉ cần thêm id vào mảng này.
-const VISIBLE_NAV_IDS: readonly NavItemId[] = ["content", "media"];
+const VISIBLE_NAV_IDS: readonly NavItemId[] = ["content", "media", "license"];
 const VISIBLE_NAV_ITEMS = NAV_ITEMS.filter((item) => VISIBLE_NAV_IDS.includes(item.id));
 const DEFAULT_NAV_ID: NavItemId = VISIBLE_NAV_ITEMS[0]?.id ?? "content";
 
 export function App() {
   const updater = useAppUpdater();
+  const license = useLicenseGate();
   const [activeNav, setActiveNav] = useState<NavItemId>(DEFAULT_NAV_ID);
   const isTabVisible = (id: NavItemId) => VISIBLE_NAV_IDS.includes(id);
+  const effectiveNav: NavItemId = !license.isUnlocked ? "license" : activeNav;
   const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
   const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
   const [globalRepostModal, setGlobalRepostModal] = useState<{
@@ -104,12 +124,18 @@ export function App() {
 
         <nav className="mt-6 flex-1 space-y-1">
           {VISIBLE_NAV_ITEMS.map((item) => {
-            const selected = item.id === activeNav;
+            const lockedTab = !license.isUnlocked && item.id !== "license";
+            const selected = item.id === effectiveNav;
+            const daysLeft = license.statusData?.days_remaining ?? null;
+            const licStatus = license.statusData?.status ?? "unlicensed";
             return (
               <button
                 key={item.id}
                 type="button"
+                disabled={lockedTab}
+                title={lockedTab ? "Cần kích hoạt bản quyền để sử dụng" : undefined}
                 onClick={() => {
+                  if (lockedTab) return;
                   if (item.id === "autopost") {
                     setAutopostInitialTab("compose");
                     setAutopostHighlightId(null);
@@ -117,15 +143,40 @@ export function App() {
                   setActiveNav(item.id);
                 }}
                 className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm transition ${
-                  selected
-                    ? "bg-indigo-600/15 font-medium text-indigo-300"
-                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                  lockedTab
+                    ? "cursor-not-allowed text-zinc-600 opacity-60"
+                    : selected
+                      ? "bg-indigo-600/15 font-medium text-indigo-300"
+                      : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
                 }`}
               >
                 <span className="flex items-center gap-2.5">
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
+                {lockedTab ? (
+                  <Lock className="h-3.5 w-3.5 text-zinc-600" />
+                ) : item.id === "license" && license.statusData ? (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      license.isUnlocked
+                        ? daysLeft != null && daysLeft <= 3
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "bg-emerald-500/20 text-emerald-300"
+                        : licStatus === "pending"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "bg-rose-500/20 text-rose-300"
+                    }`}
+                  >
+                    {license.isUnlocked
+                      ? daysLeft != null
+                        ? `${daysLeft}d`
+                        : "OK"
+                      : licStatus === "pending"
+                        ? "Chờ duyệt"
+                        : "Khóa"}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -142,11 +193,36 @@ export function App() {
       </aside>
 
       <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-        {activeNav === "system" ? (
+        {license.isInitialLoading ? (
+          <div className="flex h-full min-h-[320px] flex-col items-center justify-center gap-3 text-zinc-400">
+            <Loader2 className="h-7 w-7 animate-spin text-indigo-400" />
+            <div className="text-sm font-medium text-zinc-200">
+              Đang kiểm tra trạng thái bản quyền...
+            </div>
+          </div>
+        ) : effectiveNav === "license" ? (
+          <LicenseModule
+            statusData={license.statusData}
+            isRefreshing={license.isRefreshing}
+            loadError={license.error}
+            onRefresh={license.refreshStatus}
+            onStatusUpdated={license.setLicenseData}
+            onOpenContentTab={
+              license.isUnlocked && isTabVisible("content")
+                ? () => setActiveNav("content")
+                : undefined
+            }
+            onOpenMediaTab={
+              license.isUnlocked && isTabVisible("media")
+                ? () => setActiveNav("media")
+                : undefined
+            }
+          />
+        ) : effectiveNav === "system" ? (
           <SystemOverview updater={updater} />
-        ) : activeNav === "facebook" ? (
+        ) : effectiveNav === "facebook" ? (
           <FacebookPagesModule />
-        ) : activeNav === "analytics" ? (
+        ) : effectiveNav === "analytics" ? (
           <FanpageAnalyticsModule
             onNavigateToTokens={() => setActiveNav("facebook")}
             onOpenTopViewRepost={(pageId, pageName) =>
@@ -157,15 +233,15 @@ export function App() {
             }
             onOpenBulkTopViewRepost={(opts) => setBulkTopViewModal(opts ?? {})}
           />
-        ) : activeNav === "content" ? (
+        ) : effectiveNav === "content" ? (
           <ContentWarehouseModule />
-        ) : activeNav === "autopost" ? (
+        ) : effectiveNav === "autopost" ? (
           <AutoPostModule
             key={`${autopostInitialTab}-${autopostHighlightId ?? "none"}`}
             initialTab={autopostInitialTab}
             initialHighlightCampaignId={autopostHighlightId}
           />
-        ) : activeNav === "issues" ? (
+        ) : effectiveNav === "issues" ? (
           <IssuesCenterModule />
         ) : (
           <MediaStudioModule

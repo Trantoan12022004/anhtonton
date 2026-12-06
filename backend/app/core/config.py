@@ -13,6 +13,10 @@ BACKEND_ROOT = (
 DEFAULT_ISSUE_TRACKER_SHEET_URL: str | None = "https://script.google.com/macros/s/AKfycbyh5rFHnHCGLUnBIw1m347Jb5e363IY8CyaDEukay3UT6IEtwaHjNGB46HYqSq3KT8e/exec"
 DEFAULT_ISSUE_TRACKER_SHEET_SECRET: str | None = None
 
+# Cấu hình Google Apps Script Web App cho hệ thống khóa bản quyền (chỉ cấu hình trong code / .env, không hiển thị secret ra UI).
+DEFAULT_LICENSE_SHEET_URL: str | None = "https://script.google.com/macros/s/AKfycbwuI92tA2T0yGpKKMnL4K_zkvc00LkMVaxLTj8ZKFUT21Tq0C6wiSN_ZJgVq7OoEWyA/exec"
+DEFAULT_LICENSE_SIGNING_SECRET: str = "anhtonton"
+
 _active_sync_media_dir: Path | None = None
 
 
@@ -40,6 +44,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AutoReel Studio"
+    app_edition: str = "lite"
     app_version: str = "1.0.0-lite"
     app_env: str = "development"
     api_host: str = "127.0.0.1"
@@ -58,6 +63,11 @@ class Settings(BaseSettings):
     story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     issue_tracker_sheet_url: str | None = DEFAULT_ISSUE_TRACKER_SHEET_URL
     issue_tracker_sheet_secret: str | None = DEFAULT_ISSUE_TRACKER_SHEET_SECRET
+    license_sheet_url: str | None = DEFAULT_LICENSE_SHEET_URL
+    license_signing_secret: str = DEFAULT_LICENSE_SIGNING_SECRET
+    license_enforcement_enabled: bool = True
+    license_offline_grace_hours: int = 24
+    license_check_cache_seconds: int = 120
     encryption_key: str | None = None
 
     def model_post_init(self, __context: object) -> None:
