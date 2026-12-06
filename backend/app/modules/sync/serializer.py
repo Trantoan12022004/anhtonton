@@ -52,7 +52,7 @@ SECRET_COLUMNS: dict[str, set[str]] = {
     "fb_token_pages": {"encrypted_page_access_token"},
     "fb_bm_connections": {"encrypted_token"},
     "fb_bm_apps": {"encrypted_app_secret"},
-    "story_cms_configs": {"encrypted_api_token", "encrypted_upload_token"},
+    "story_cms_configs": {"encrypted_api_token", "encrypted_upload_token", "encrypted_cms_password"},
 }
 
 FILE_PATH_COLUMNS: dict[str, set[str]] = {

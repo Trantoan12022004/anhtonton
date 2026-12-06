@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.database import get_db
 from app.modules.stories import service
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
+from app.modules.stories.feji_admin_client import FejiAdminClient, get_feji_admin_client
 from app.modules.stories.schemas import (
     CmsMetadataOut,
     SiteProfileOut,
@@ -52,9 +53,10 @@ async def post_cms_connect(
     cms_client: CmsApiClient = Depends(get_cms_client),
     ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
+    feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> CmsMetadataOut:
     return await service.connect_cms_metadata(
-        db, cms_client, ttc_cms_client, ttc_studio_client
+        db, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
     )
 
 
@@ -152,6 +154,7 @@ async def post_scrape_and_publish_story(
     cms_client: CmsApiClient = Depends(get_cms_client),
     ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
+    feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> StoryScrapeAndPublishOut:
     service.require_cms_token_configured(db)
     scrape_req = StoryScrapeRequest(
@@ -172,6 +175,7 @@ async def post_scrape_and_publish_story(
                 cms_client,
                 ttc_cms_client=ttc_cms_client,
                 ttc_studio_client=ttc_studio_client,
+                feji_admin_client=feji_admin_client,
                 raise_on_error=False,
             )
         )
@@ -187,6 +191,7 @@ async def post_scrape_and_publish_story(
         cms_client,
         ttc_cms_client=ttc_cms_client,
         ttc_studio_client=ttc_studio_client,
+        feji_admin_client=feji_admin_client,
         session_factory=inline_factory,
         raise_on_error=True,
     )
@@ -231,9 +236,10 @@ async def post_publish_story(
     cms_client: CmsApiClient = Depends(get_cms_client),
     ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
+    feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> StoryPublishResultOut:
     return await service.publish_story(
-        db, story_id, payload, cms_client, ttc_cms_client, ttc_studio_client
+        db, story_id, payload, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
     )
 
 
@@ -244,9 +250,10 @@ async def post_verify_story(
     cms_client: CmsApiClient = Depends(get_cms_client),
     ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
+    feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> StoryPublishResultOut:
     return await service.verify_story_publication(
-        db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+        db, story_id, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
     )
 
 
@@ -257,7 +264,8 @@ async def post_unpublish_story(
     cms_client: CmsApiClient = Depends(get_cms_client),
     ttc_cms_client: TtcCmsClient = Depends(get_ttc_cms_client),
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
+    feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> StoryUnpublishOut:
     return await service.unpublish_story(
-        db, story_id, cms_client, ttc_cms_client, ttc_studio_client
+        db, story_id, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
     )

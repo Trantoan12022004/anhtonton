@@ -19,6 +19,7 @@ import {
   type CmsPublishStatus,
   type CmsStudioChapterMode,
   type CmsTargetSite,
+  type FejiAuthMode,
   type StoryConfig,
   type StoryConfigUpdatePayload,
 } from "./types";
@@ -40,6 +41,7 @@ export function CmsConfigModal({
 }: CmsConfigModalProps) {
   const queryClient = useQueryClient();
   const [cmsProvider, setCmsProvider] = useState<CmsProvider>(config.cms_provider ?? "feji");
+  const [fejiAuthMode, setFejiAuthMode] = useState<FejiAuthMode>(config.feji_auth_mode ?? "token");
   const [apiBaseUrl, setApiBaseUrl] = useState(config.api_base_url);
   const [websiteDomain, setWebsiteDomain] = useState(config.website_domain ?? "");
   const [apiToken, setApiToken] = useState("");
@@ -93,15 +95,40 @@ export function CmsConfigModal({
     const trimmed = apiBaseUrl.trim();
     const targetDef = CMS_PROVIDER_OPTIONS.find((o) => o.id === next)?.defaultUrl ?? "";
     if (!trimmed || knownDefaults.some((d) => trimmed === d || trimmed === d.replace(/\/api$/, ""))) {
-      setApiBaseUrl(targetDef);
+      if (next === "feji" && fejiAuthMode === "login") {
+        setApiBaseUrl(targetDef.replace(/\/api$/, ""));
+      } else {
+        setApiBaseUrl(targetDef);
+      }
       if (next === "ttc_cms") setWebsiteDomain("vmstoryav.teasy.live");
       else if (next === "feji") setWebsiteDomain("vmteasyaz.feji.io");
       else if (next === "ttc_studio") setWebsiteDomain("");
     }
   };
 
+  const handleSelectFejiAuthMode = (nextMode: FejiAuthMode) => {
+    setFejiAuthMode(nextMode);
+    setTestStatusMsg(null);
+    const trimmed = apiBaseUrl.trim().replace(/\/+$/, "");
+    if (!trimmed) {
+      setApiBaseUrl(nextMode === "login" ? "https://vmteasyaz.feji.io" : "https://vmteasyaz.feji.io/api");
+      return;
+    }
+    if (nextMode === "login") {
+      setApiBaseUrl(trimmed.replace(/\/(api|admin|login)$/i, ""));
+    } else if (!/\/api$/i.test(trimmed)) {
+      setApiBaseUrl(`${trimmed.replace(/\/(admin|login)$/i, "")}/api`);
+    }
+  };
+
+  const usesLoginSession =
+    cmsProvider === "ttc_cms" ||
+    cmsProvider === "ttc_studio" ||
+    (cmsProvider === "feji" && fejiAuthMode === "login");
+
   const buildPayload = (): StoryConfigUpdatePayload => ({
     cms_provider: cmsProvider,
+    feji_auth_mode: fejiAuthMode,
     api_base_url: apiBaseUrl.trim(),
     website_domain: websiteDomain.trim() || null,
     api_token: clearApiToken ? undefined : apiToken.trim() || undefined,
@@ -141,7 +168,9 @@ export function CmsConfigModal({
         text:
           cmsProvider === "ttc_studio"
             ? `Đăng nhập TTC Studio OK · Tải được ${meta.sites.length} website con.`
-            : `Kết nối CMS OK · Tải được ${meta.categories.length} danh mục.`,
+            : cmsProvider === "feji" && fejiAuthMode === "login"
+              ? `Đăng nhập Feji (/admin) OK · Tải được ${meta.categories.length} danh mục, ${meta.tags.length} tags.`
+              : `Kết nối CMS OK · Tải được ${meta.categories.length} danh mục.`,
       });
     },
     onError: (err: Error) => {
@@ -204,11 +233,51 @@ export function CmsConfigModal({
               })}
             </div>
 
+            {cmsProvider === "feji" && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-zinc-300">
+                  Phương thức kết nối Site Feji
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectFejiAuthMode("token")}
+                    className={`flex flex-col rounded-lg border px-3 py-2 text-left transition ${
+                      fejiAuthMode === "token"
+                        ? "border-indigo-500 bg-indigo-500/15 text-white"
+                        : "border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <span className="text-xs font-semibold">Dùng API Token</span>
+                    <span className="mt-0.5 text-[10px] text-zinc-400">
+                      Đăng qua Bearer Token (/api) — tạo Series &amp; đẩy batch chương
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectFejiAuthMode("login")}
+                    className={`flex flex-col rounded-lg border px-3 py-2 text-left transition ${
+                      fejiAuthMode === "login"
+                        ? "border-indigo-500 bg-indigo-500/15 text-white"
+                        : "border-zinc-800 bg-zinc-900/60 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <span className="text-xs font-semibold">Đăng nhập tài khoản (/admin)</span>
+                    <span className="mt-0.5 text-[10px] text-zinc-400">
+                      Không cần token — đăng mỗi chương 1 bài &amp; tự nối Next chương
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-medium text-zinc-300">
                   {cmsProvider === "feji"
-                    ? "CMS API URL"
+                    ? fejiAuthMode === "login"
+                      ? "URL Site Feji"
+                      : "CMS API URL"
                     : cmsProvider === "ttc_studio"
                       ? "URL Cổng TTC Studio"
                       : "URL Site TTC CMS"}
@@ -219,7 +288,9 @@ export function CmsConfigModal({
                   onChange={(e) => setApiBaseUrl(e.target.value)}
                   required
                   placeholder={
-                    CMS_PROVIDER_OPTIONS.find((o) => o.id === cmsProvider)?.defaultUrl
+                    cmsProvider === "feji" && fejiAuthMode === "login"
+                      ? "https://vmteasyaz.feji.io"
+                      : CMS_PROVIDER_OPTIONS.find((o) => o.id === cmsProvider)?.defaultUrl
                   }
                   className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
                 />
@@ -246,7 +317,7 @@ export function CmsConfigModal({
               </div>
             </div>
 
-            {cmsProvider === "feji" ? (
+            {!usesLoginSession ? (
               <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -358,17 +429,22 @@ export function CmsConfigModal({
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label className="block text-xs font-medium text-zinc-300">
-                      Email đăng nhập{" "}
-                      {cmsProvider === "ttc_studio" ? "TTC Studio" : "TTC CMS (/admin)"}
+                      {cmsProvider === "feji"
+                        ? "Tài khoản / Email đăng nhập Feji (/admin)"
+                        : cmsProvider === "ttc_studio"
+                          ? "Email đăng nhập TTC Studio"
+                          : "Email đăng nhập TTC CMS (/admin)"}
                     </label>
                     <input
-                      type="email"
+                      type={cmsProvider === "feji" ? "text" : "email"}
                       value={cmsLoginEmail}
                       onChange={(e) => setCmsLoginEmail(e.target.value)}
                       placeholder={
-                        cmsProvider === "ttc_studio"
-                          ? "vd: nghiep6688@ttcnetwork.site"
-                          : "vd: vinhmai@teasy.live"
+                        cmsProvider === "feji"
+                          ? "vd: admin hoặc email@domain.com"
+                          : cmsProvider === "ttc_studio"
+                            ? "vd: nghiep6688@ttcnetwork.site"
+                            : "vd: vinhmai@teasy.live"
                       }
                       className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
                     />
@@ -455,6 +531,12 @@ export function CmsConfigModal({
                     )}
                   </div>
                 </div>
+
+                {cmsProvider === "feji" && fejiAuthMode === "login" && (
+                  <p className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[11px] text-indigo-200">
+                    Chế độ đăng nhập trực tiếp Feji: tự đăng nhập qua <code className="rounded bg-black/30 px-1">/login</code>, đăng <strong>mỗi chương 1 bài viết riêng</strong> và tự nối liên kết <strong>Previous / Next Chapter</strong> (upload ảnh trực tiếp không cần bsu_ token).
+                  </p>
+                )}
 
                 {cmsProvider === "ttc_studio" && (
                   <div className="grid gap-3 sm:grid-cols-2">
