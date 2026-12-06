@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.analytics import service
+from app.modules.analytics import detach_service, service
 from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
 from app.modules.analytics.scheduler import analytics_scheduler
 from app.modules.analytics.schemas import (
@@ -15,6 +15,10 @@ from app.modules.analytics.schemas import (
     BulkAssignPageGroupRequest,
     BulkPageLockRequest,
     BulkPageUnlockRequest,
+    PageDetachExecuteRequest,
+    PageDetachJobOut,
+    PageDetachPreviewRequest,
+    PageDetachPreviewResponse,
     PageDetailOut,
     PageGroupCreate,
     PageGroupOut,
@@ -26,6 +30,7 @@ from app.modules.analytics.schemas import (
     SyncTriggerRequest,
     TopReelItemOut,
 )
+from app.modules.facebook.bm_client import MetaBmClient, get_bm_client
 from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 
 router = APIRouter(prefix="/analytics", tags=["Fanpage Analytics"])
@@ -98,6 +103,76 @@ def post_bulk_unlock_pages(
     payload: BulkPageUnlockRequest, db: Session = Depends(get_db)
 ) -> BulkActionResponse:
     return service.bulk_unlock_pages(db, payload.page_ids)
+
+
+# --- Safe Detach Pages from Token ---
+
+
+@router.post("/pages/detach/preview", response_model=PageDetachPreviewResponse)
+def post_detach_pages_preview(
+    payload: PageDetachPreviewRequest, db: Session = Depends(get_db)
+) -> PageDetachPreviewResponse:
+    return detach_service.build_detach_preview(db, payload.page_ids)
+
+
+@router.post("/pages/detach", response_model=PageDetachJobOut, status_code=status.HTTP_202_ACCEPTED)
+async def post_detach_pages(
+    payload: PageDetachExecuteRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    bm_client: MetaBmClient = Depends(get_bm_client),
+) -> PageDetachJobOut:
+    job, target_pairs = detach_service.create_detach_job(db, payload)
+    job_id = job.id
+
+    if inline:
+        from sqlalchemy.orm import sessionmaker
+
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await detach_service.run_detach_job_by_id(
+            job_id,
+            target_pairs,
+            bm_client,
+            mode=payload.mode,
+            pace_preset=payload.pace_preset,
+            purge_orphan_pages=payload.purge_orphan_pages,
+            reason=payload.reason,
+            session_factory=inline_factory,
+            skip_delays=True,
+        )
+        db.expire_all()
+        return detach_service.get_detach_job(db, job_id)
+
+    task = asyncio.create_task(
+        detach_service.run_detach_job_by_id(
+            job_id,
+            target_pairs,
+            bm_client,
+            mode=payload.mode,
+            pace_preset=payload.pace_preset,
+            purge_orphan_pages=payload.purge_orphan_pages,
+            reason=payload.reason,
+        )
+    )
+    detach_service.register_detach_task(job_id, task)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return detach_service.get_detach_job(db, job_id)
+
+
+@router.get("/pages/detach/jobs/latest", response_model=PageDetachJobOut | None)
+def get_latest_detach_job(db: Session = Depends(get_db)) -> PageDetachJobOut | None:
+    return detach_service.get_latest_detach_job(db)
+
+
+@router.get("/pages/detach/jobs/{job_id}", response_model=PageDetachJobOut)
+def get_detach_job(job_id: int, db: Session = Depends(get_db)) -> PageDetachJobOut:
+    return detach_service.get_detach_job(db, job_id)
+
+
+@router.post("/pages/detach/jobs/{job_id}/cancel", response_model=PageDetachJobOut)
+def post_cancel_detach_job(job_id: int, db: Session = Depends(get_db)) -> PageDetachJobOut:
+    return detach_service.cancel_detach_job(db, job_id)
 
 
 @router.get("/pages/{page_id}", response_model=PageDetailOut)

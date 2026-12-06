@@ -7,6 +7,9 @@ import type {
   BulkActionResponse,
   GrowthMode,
   GrowthRange,
+  PageDetachExecutePayload,
+  PageDetachJob,
+  PageDetachPreviewResponse,
   PageDetailResponse,
   PageGroup,
   PageGroupPayload,
@@ -167,4 +170,22 @@ export function fetchLatestSyncJob(): Promise<SyncJob | null> {
 
 export function cancelAnalyticsSyncJob(jobId: number): Promise<SyncJob> {
   return apiPost<SyncJob>(`/analytics/sync/jobs/${jobId}/cancel`);
+}
+
+export function previewDetachPages(pageIds: number[]): Promise<PageDetachPreviewResponse> {
+  return apiPost<PageDetachPreviewResponse>("/analytics/pages/detach/preview", {
+    page_ids: pageIds,
+  });
+}
+
+export function startDetachPagesJob(payload: PageDetachExecutePayload): Promise<PageDetachJob> {
+  return apiPost<PageDetachJob>("/analytics/pages/detach", payload);
+}
+
+export function fetchLatestDetachJob(): Promise<PageDetachJob | null> {
+  return apiGet<PageDetachJob | null>("/analytics/pages/detach/jobs/latest");
+}
+
+export function cancelDetachPagesJob(jobId: number): Promise<PageDetachJob> {
+  return apiPost<PageDetachJob>(`/analytics/pages/detach/jobs/${jobId}/cancel`);
 }

@@ -100,4 +100,26 @@ def test_circuit_breaker_error_detection_and_trip():
     err_190 = MetaGraphError("Error validating application. Application has been deleted.", code=190)
     assert is_circuit_breaker_error(err_190) is False
     assert is_sync_abort_error(err_190) is True
+
+    # Meta BUC page rate limit code 80001 must also trip circuit breaker
+    err_80001 = MetaGraphError("There have been too many calls to this Page account.", code=80001)
+    assert is_circuit_breaker_error(err_80001) is True
+    assert is_sync_abort_error(err_80001) is True
+
+    # Write-threshold 50% cooldown triggers at 55% even though read threshold is 70%
+    write_tok = "EAAB_WRITE_THRESHOLD_TOKEN"
+    state_read = inspect_response_usage(
+        write_tok,
+        {"x-app-usage": '{"call_count": 55, "total_cputime": 10, "total_time": 10}'},
+        raise_on_cooldown=False,
+    )
+    assert state_read is None
+    with pytest.raises(MetaGraphError) as write_exc:
+        inspect_response_usage(
+            write_tok,
+            {"x-app-usage": '{"call_count": 55, "total_cputime": 10, "total_time": 10}'},
+            threshold_pct=50.0,
+            raise_on_cooldown=True,
+        )
+    assert write_exc.value.is_rate_limit is True
     reset_guard_state()

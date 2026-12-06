@@ -9,6 +9,10 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.database import SessionLocal
 from app.core.meta_rate_guard import is_sync_abort_error
 from app.core.security import decrypt_secret
+from app.modules.analytics.detach_service import (
+    build_bm_resolution_maps,
+    build_linked_tokens_for_page,
+)
 from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
 from app.modules.analytics.models import (
     AnalyticsSettings,
@@ -245,9 +249,13 @@ def _serialize_page_summary(
     db: Session,
     page: FbPage,
     state: FbPageState | None,
+    *,
+    bm_maps: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> AnalyticsPageSummaryOut:
     eff = compute_page_effective_status(db, page, state)
     group = state.page_group if state else None
+    bm_by_su_id, bm_by_page_id = bm_maps if bm_maps is not None else build_bm_resolution_maps(db)
+    linked_tokens = build_linked_tokens_for_page(page, bm_by_su_id, bm_by_page_id)
     return AnalyticsPageSummaryOut(
         id=page.id,
         fb_page_id=page.fb_page_id,
@@ -268,6 +276,7 @@ def _serialize_page_summary(
         last_synced_at=_ensure_utc(state.last_synced_at) if state else None,
         last_error=state.last_error if state else None,
         effective_status=eff,
+        linked_tokens=linked_tokens,
     )
 
 
@@ -330,7 +339,8 @@ def list_page_groups(db: Session) -> list[PageGroupOut]:
         .all()
     )
     pages, state_by_page = _load_all_pages_with_states(db)
-    summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id)) for p in pages]
+    bm_maps = build_bm_resolution_maps(db)
+    summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id), bm_maps=bm_maps) for p in pages]
     db.commit()
 
     out: list[PageGroupOut] = []
@@ -465,7 +475,8 @@ def list_analytics_pages(
     search: str | None = None,
 ) -> AnalyticsPagesListResponse:
     pages, state_by_page = _load_all_pages_with_states(db)
-    all_summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id)) for p in pages]
+    bm_maps = build_bm_resolution_maps(db)
+    all_summaries = [_serialize_page_summary(db, p, state_by_page.get(p.id), bm_maps=bm_maps) for p in pages]
     db.commit()
 
     ready_count = sum(1 for s in all_summaries if s.effective_status.status == "ready")

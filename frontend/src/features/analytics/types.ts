@@ -52,6 +52,19 @@ export interface PageEffectiveStatus {
   lock_reason: string | null;
 }
 
+export interface PageLinkedToken {
+  token_id: number;
+  token_name: string;
+  group_name: string | null;
+  group_color: string | null;
+  priority: number;
+  is_enabled: boolean;
+  is_locked: boolean;
+  fb_user_id: string | null;
+  can_remote_unassign: boolean;
+  remote_unassign_via: string | null;
+}
+
 export interface AnalyticsPageSummary {
   id: number;
   fb_page_id: string;
@@ -72,6 +85,7 @@ export interface AnalyticsPageSummary {
   last_synced_at: string | null;
   last_error: string | null;
   effective_status: PageEffectiveStatus;
+  linked_tokens?: PageLinkedToken[];
 }
 
 export interface AnalyticsPagesListResponse {
@@ -191,4 +205,82 @@ export interface BulkActionResponse {
   affected_count: number;
   skipped_count: number;
   message: string;
+}
+
+export type PageDetachMode = "meta_and_local" | "local_only";
+export type PageDetachPace = "safe" | "ultra_safe";
+
+export interface PageDetachPreviewPage {
+  page_id: number;
+  fb_page_id: string;
+  page_name: string;
+  avatar_url: string | null;
+  has_active_autopost: boolean;
+  linked_tokens: PageLinkedToken[];
+}
+
+export interface PageDetachPreviewToken {
+  token_id: number;
+  token_name: string;
+  group_name: string | null;
+  group_color: string | null;
+  is_locked: boolean;
+  fb_user_id: string | null;
+  page_count_in_selection: number;
+  remote_supported_count: number;
+  remote_unassign_via: string | null;
+}
+
+export interface PageDetachPreviewResponse {
+  pages: PageDetachPreviewPage[];
+  tokens: PageDetachPreviewToken[];
+  total_pairs: number;
+  remote_supported_pairs: number;
+  local_only_pairs: number;
+  max_pairs_per_job: number;
+  exceeds_batch_limit: boolean;
+  estimated_seconds_safe: number;
+  estimated_seconds_ultra_safe: number;
+  warnings: string[];
+}
+
+export interface PageDetachExecutePayload {
+  page_ids: number[];
+  token_ids?: number[] | null;
+  mode: PageDetachMode;
+  pace_preset: PageDetachPace;
+  purge_orphan_pages?: boolean;
+  reason?: string | null;
+}
+
+export interface PageDetachItemResult {
+  page_id: number;
+  fb_page_id: string;
+  page_name: string;
+  token_id: number;
+  token_name: string;
+  status: "succeeded" | "failed" | "skipped";
+  remote_removed: boolean;
+  page_purged: boolean;
+  via: string | null;
+  message: string;
+}
+
+export interface PageDetachJob {
+  id: number;
+  mode: PageDetachMode | string;
+  pace_preset: PageDetachPace | string;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled" | string;
+  total_items: number;
+  processed_items: number;
+  succeeded_items: number;
+  failed_items: number;
+  skipped_items: number;
+  current_page_name: string | null;
+  current_token_name: string | null;
+  results: PageDetachItemResult[];
+  error_summary: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
 }

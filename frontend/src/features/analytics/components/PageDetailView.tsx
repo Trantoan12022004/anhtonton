@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   TrendingUp,
   Trophy,
+  Unlink2,
   Unlock,
   Users,
 } from "lucide-react";
@@ -49,6 +50,7 @@ interface PageDetailViewProps {
   onOpenLock: (pageId: number, pageName: string) => void;
   onUnlockPage: (pageId: number) => void;
   onVerifyUnlockPage?: (pageId: number) => void;
+  onOpenDetach?: (pageId: number) => void;
   onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
   onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
   isSyncing: boolean;
@@ -65,6 +67,7 @@ export function PageDetailView({
   onOpenLock,
   onUnlockPage,
   onVerifyUnlockPage,
+  onOpenDetach,
   onOpenTopViewRepost,
   onRepostReel,
   isSyncing,
@@ -238,6 +241,17 @@ export function PageDetailView({
             >
               <Lock className="h-3.5 w-3.5" />
               Khóa Page (theo giờ)
+            </button>
+          )}
+
+          {onOpenDetach && (
+            <button
+              type="button"
+              onClick={() => onOpenDetach(page.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/20"
+            >
+              <Unlink2 className="h-3.5 w-3.5" />
+              Gỡ khỏi Token
             </button>
           )}
 
