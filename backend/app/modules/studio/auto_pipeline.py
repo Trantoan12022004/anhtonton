@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.modules.content import service as content_service
 from app.modules.content.schemas import ContentItemCreate, ContentSourceCreate
+from app.modules.license.service import schedule_autoreels_usage_report
 from app.modules.media.downloader import (
     VideoDownloadError,
     VideoDownloader,
@@ -1017,6 +1018,17 @@ async def start_auto_pipeline_job(
     db.commit()
     db.refresh(job)
     job_id = job.id
+
+    # Best-effort fire-and-forget log of AutoReels source links to daily Google Sheet (Lite)
+    try:
+        schedule_autoreels_usage_report(
+            db,
+            job_id=job.batch_slug,
+            pipeline_mode=payload.pipeline_mode,
+            reels_urls=cleaned_urls,
+        )
+    except Exception:
+        pass
 
     dl = downloader or get_video_downloader()
     ft = fetcher or get_story_fetcher()

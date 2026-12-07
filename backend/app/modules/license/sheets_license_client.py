@@ -66,6 +66,32 @@ def verify_license_hmac(
     return hmac.compare_digest(expected, str(signature).strip().lower())
 
 
+def compute_autoreels_log_hmac(
+    secret: str,
+    machine_id: str,
+    job_id: str,
+    pipeline_mode: str,
+    reels_urls: list[str],
+) -> str:
+    if not secret:
+        return ""
+    first_url = str(reels_urls[0]).strip() if reels_urls else ""
+    canonical = "|".join(
+        [
+            str(machine_id or "").strip().upper(),
+            str(job_id or "").strip(),
+            str(pipeline_mode or "").strip(),
+            str(len(reels_urls)),
+            first_url,
+        ]
+    )
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 class LicenseSheetClient:
     """Async HTTP client communicating with Google Apps Script backing the License system."""
 
@@ -153,6 +179,34 @@ class LicenseSheetClient:
         if not isinstance(data, dict) or data.get("ok") is not True:
             err = data.get("error") if isinstance(data, dict) else "Gửi yêu cầu thất bại."
             raise LicenseSheetError(str(err or "Gửi yêu cầu kích hoạt thất bại."))
+
+        return data
+
+    async def log_autoreels_usage(
+        self,
+        sheet_url: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        body = {"action": "log_autoreels", **payload}
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                resp = await client.post(sheet_url, json=body)
+        except httpx.HTTPError as exc:
+            raise LicenseSheetError(f"Không gửi được log AutoReels tới Google Sheets: {exc}") from exc
+
+        if resp.is_error:
+            raise LicenseSheetError(f"Google Sheets trả lỗi HTTP {resp.status_code}")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LicenseSheetError(
+                "Phản hồi từ Google Apps Script không phải JSON hợp lệ."
+            ) from exc
+
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            err = data.get("error") if isinstance(data, dict) else "Ghi log AutoReels thất bại."
+            raise LicenseSheetError(str(err or "Ghi log AutoReels thất bại."))
 
         return data
 

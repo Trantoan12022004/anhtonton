@@ -319,3 +319,120 @@ def test_license_offline_grace_and_clock_tampering(tmp_path: Path, monkeypatch) 
     assert expired_grace.status_code == 200
     assert expired_grace.json()["is_unlocked"] is False
     assert client.get("/api/v1/content/sources").status_code == 403
+
+
+def test_autoreels_usage_log_signed_and_non_blocking(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.modules.license.sheets_license_client import compute_autoreels_log_hmac
+
+    _client, SessionLocal, _fake = _build_env(tmp_path, monkeypatch)
+
+    class FakeLogClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.fail = False
+
+        async def log_autoreels_usage(
+            self, sheet_url: str, payload: dict[str, Any]
+        ) -> dict[str, Any]:
+            if self.fail:
+                raise LicenseSheetError("Network offline")
+            self.calls.append((sheet_url, payload))
+            return {"ok": True, "date_vn": "2026-12-07", "logged_count": len(payload["reels_urls"])}
+
+    fake_log = FakeLogClient()
+    with SessionLocal() as db:
+        db.add(
+            LicenseState(
+                id=1,
+                machine_id=TEST_MACHINE_ID,
+                device_name=TEST_DEVICE_NAME,
+                status="active",
+                user_name="Nguyen Van A",
+                contact="0901234567",
+            )
+        )
+        db.commit()
+
+        enabled_settings = Settings(
+            app_edition="lite",
+            app_version="1.0.5-lite",
+            license_sheet_url="https://script.google.com/macros/s/fake-test/exec",
+            license_signing_secret=TEST_SECRET,
+            license_enforcement_enabled=True,
+        )
+
+        urls = [
+            "https://www.facebook.com/reel/1111111111",
+            "https://www.facebook.com/reel/2222222222",
+            "https://www.facebook.com/reel/1111111111",  # duplicate within same job
+            "invalid-not-url",
+        ]
+        res = asyncio.run(
+            license_service.report_autoreels_usage(
+                db,
+                job_id="auto-20261207-ab12",
+                pipeline_mode="full_auto",
+                reels_urls=urls,
+                settings_override=enabled_settings,
+                client=fake_log,  # type: ignore[arg-type]
+            )
+        )
+        assert res is not None and res["ok"] is True
+        assert len(fake_log.calls) == 1
+        sent_url, sent_payload = fake_log.calls[0]
+        assert sent_url == "https://script.google.com/macros/s/fake-test/exec"
+        assert sent_payload["machine_id"] == TEST_MACHINE_ID
+        assert sent_payload["device_name"] == TEST_DEVICE_NAME
+        assert sent_payload["user_name"] == "Nguyen Van A"
+        assert sent_payload["contact"] == "0901234567"
+        assert sent_payload["app_version"] == "1.0.5-lite"
+        assert sent_payload["job_id"] == "auto-20261207-ab12"
+        assert sent_payload["pipeline_mode"] == "full_auto"
+        assert sent_payload["reels_urls"] == [
+            "https://www.facebook.com/reel/1111111111",
+            "https://www.facebook.com/reel/2222222222",
+        ]
+        expected_sig = compute_autoreels_log_hmac(
+            secret=TEST_SECRET,
+            machine_id=TEST_MACHINE_ID,
+            job_id="auto-20261207-ab12",
+            pipeline_mode="full_auto",
+            reels_urls=sent_payload["reels_urls"],
+        )
+        assert sent_payload["signature"] == expected_sig
+
+        # Network errors must be swallowed silently (never break AutoReels!)
+        fake_log.fail = True
+        failed_res = asyncio.run(
+            license_service.report_autoreels_usage(
+                db,
+                job_id="auto-20261207-cd34",
+                pipeline_mode="caption_only_wait_video",
+                reels_urls=["https://www.facebook.com/reel/3333333333"],
+                settings_override=enabled_settings,
+                client=fake_log,  # type: ignore[arg-type]
+            )
+        )
+        assert failed_res is None
+
+        # Disabled enforcement skips sending completely
+        fake_log.fail = False
+        disabled_settings = Settings(
+            app_edition="lite",
+            license_sheet_url="https://script.google.com/macros/s/fake-test/exec",
+            license_signing_secret=TEST_SECRET,
+            license_enforcement_enabled=False,
+        )
+        skipped_res = asyncio.run(
+            license_service.report_autoreels_usage(
+                db,
+                job_id="auto-20261207-ef56",
+                pipeline_mode="full_auto",
+                reels_urls=["https://www.facebook.com/reel/4444444444"],
+                settings_override=disabled_settings,
+                client=fake_log,  # type: ignore[arg-type]
+            )
+        )
+        assert skipped_res is None
+        assert len(fake_log.calls) == 1

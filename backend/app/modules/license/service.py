@@ -1,6 +1,8 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import logging
 import math
 from typing import Any
 from fastapi import Depends, HTTPException
@@ -17,10 +19,15 @@ from app.modules.license.schemas import (
     LicenseStatusOut,
 )
 from app.modules.license.sheets_license_client import (
+    LicenseSheetClient,
     LicenseSheetError,
+    compute_autoreels_log_hmac,
     get_license_sheet_client,
     verify_license_hmac,
 )
+
+logger = logging.getLogger(__name__)
+_telemetry_tasks: set[asyncio.Task[Any]] = set()
 
 DEFAULT_PLANS: list[LicensePlanOut] = [
     LicensePlanOut(
@@ -516,3 +523,125 @@ async def submit_activation_request(
         days_remaining=days_left,
         message=reason or "Đã gửi yêu cầu kích hoạt tới Admin. Ứng dụng sẽ tự động mở khóa ngay khi Admin duyệt.",
     )
+
+
+def _build_autoreels_log_context(
+    db: Session,
+    *,
+    job_id: str,
+    pipeline_mode: str,
+    reels_urls: list[str],
+    settings_override: Settings | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    settings = settings_override or get_settings()
+    sheet_url = (settings.license_sheet_url or "").strip()
+    if not sheet_url or not settings.license_enforcement_enabled:
+        return None
+
+    cleaned_urls: list[str] = []
+    seen: set[str] = set()
+    for raw in reels_urls:
+        u = str(raw or "").strip()
+        if not u or not u.startswith(("http://", "https://")):
+            continue
+        if u not in seen:
+            seen.add(u)
+            cleaned_urls.append(u)
+    if not cleaned_urls:
+        return None
+
+    machine_id, device_name = get_machine_identity()
+    state = db.get(LicenseState, 1)
+    user_name = (state.user_name or "").strip() if state else ""
+    contact = (state.contact or "").strip() if state else ""
+
+    sig = compute_autoreels_log_hmac(
+        secret=settings.license_signing_secret or "",
+        machine_id=machine_id,
+        job_id=job_id,
+        pipeline_mode=pipeline_mode,
+        reels_urls=cleaned_urls,
+    )
+    payload: dict[str, Any] = {
+        "machine_id": machine_id,
+        "device_name": device_name,
+        "user_name": user_name,
+        "contact": contact,
+        "app_edition": settings.app_edition,
+        "app_version": settings.app_version,
+        "job_id": job_id,
+        "pipeline_mode": pipeline_mode,
+        "reels_urls": cleaned_urls,
+        "signature": sig,
+    }
+    return sheet_url, payload
+
+
+async def report_autoreels_usage(
+    db: Session,
+    *,
+    job_id: str,
+    pipeline_mode: str,
+    reels_urls: list[str],
+    settings_override: Settings | None = None,
+    client: LicenseSheetClient | None = None,
+) -> dict[str, Any] | None:
+    """Send AutoReels source URLs to the Lite Google Sheets Apps Script (best-effort, non-fatal)."""
+    ctx = _build_autoreels_log_context(
+        db,
+        job_id=job_id,
+        pipeline_mode=pipeline_mode,
+        reels_urls=reels_urls,
+        settings_override=settings_override,
+    )
+    if ctx is None:
+        return None
+    sheet_url, payload = ctx
+    sheet_client = client or get_license_sheet_client()
+    try:
+        return await sheet_client.log_autoreels_usage(sheet_url, payload)
+    except Exception as exc:
+        logger.debug("AutoReels usage log skipped/failed: %s", exc)
+        return None
+
+
+async def _send_autoreels_log_bg(
+    sheet_url: str,
+    payload: dict[str, Any],
+    client: LicenseSheetClient | None = None,
+) -> None:
+    sheet_client = client or get_license_sheet_client()
+    try:
+        await sheet_client.log_autoreels_usage(sheet_url, payload)
+    except Exception as exc:
+        logger.debug("AutoReels background usage log skipped/failed: %s", exc)
+
+
+def schedule_autoreels_usage_report(
+    db: Session,
+    *,
+    job_id: str,
+    pipeline_mode: str,
+    reels_urls: list[str],
+    settings_override: Settings | None = None,
+    client: LicenseSheetClient | None = None,
+) -> asyncio.Task[Any] | None:
+    """Fire-and-forget scheduler so AutoReels pipeline is never delayed or blocked by Sheets I/O."""
+    ctx = _build_autoreels_log_context(
+        db,
+        job_id=job_id,
+        pipeline_mode=pipeline_mode,
+        reels_urls=reels_urls,
+        settings_override=settings_override,
+    )
+    if ctx is None:
+        return None
+    sheet_url, payload = ctx
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_send_autoreels_log_bg(sheet_url, payload, client=client))
+    _telemetry_tasks.add(task)
+    task.add_done_callback(_telemetry_tasks.discard)
+    return task

@@ -30,6 +30,8 @@ const APP_SIGNING_SECRET = "DOI-CHUOI-KY-HMAC-TAI-DAY";
 const LICENSES_SHEET = "Licenses";
 const PLANS_SHEET = "Plans";
 const AUDIT_SHEET = "AuditLogs";
+const AUTOREELS_ALL_SHEET = "AutoReels_All";
+const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 
 const LICENSE_HEADERS = [
   "request_id",
@@ -71,6 +73,19 @@ const AUDIT_HEADERS = [
   "action",
   "machine_id",
   "detail",
+];
+
+const AUTOREELS_HEADERS = [
+  "timestamp_vn",
+  "date_vn",
+  "reels_url",
+  "pipeline_mode",
+  "user_name",
+  "contact",
+  "machine_id",
+  "device_name",
+  "app_version",
+  "job_id",
 ];
 
 const DEFAULT_PLANS = [
@@ -149,6 +164,33 @@ function signLicenseStatus_(licObj, serverTime) {
     String(serverTime || "").trim(),
   ].join("|");
   return hmacSha256Hex_(APP_SIGNING_SECRET, canonical);
+}
+
+function signAutoReelsLog_(machineId, jobId, pipelineMode, reelsUrls) {
+  if (!APP_SIGNING_SECRET) return "";
+  const firstUrl = reelsUrls.length > 0 ? String(reelsUrls[0] || "").trim() : "";
+  const canonical = [
+    String(machineId || "").trim().toUpperCase(),
+    String(jobId || "").trim(),
+    String(pipelineMode || "").trim(),
+    String(reelsUrls.length),
+    firstUrl,
+  ].join("|");
+  return hmacSha256Hex_(APP_SIGNING_SECRET, canonical);
+}
+
+function formatVnDate_(d) {
+  return Utilities.formatDate(d, VN_TIMEZONE, "yyyy-MM-dd");
+}
+
+function formatVnDateTime_(d) {
+  return Utilities.formatDate(d, VN_TIMEZONE, "yyyy-MM-dd HH:mm:ss");
+}
+
+function appendRowsBatch_(sheet, rows) {
+  if (!rows || rows.length === 0) return;
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
 }
 
 function verifyAdminPasscode_(provided) {
@@ -539,6 +581,85 @@ function doPost(e) {
         server_time: serverTime,
         license: newLic,
         signature: signLicenseStatus_(newLic, serverTime),
+      });
+    }
+
+    // ====== PUBLIC SIGNED ACTION: LOG AUTOREELS SOURCE LINKS BY VN DATE ======
+    if (action === "log_autoreels") {
+      const machineId = String(body.machine_id || "").trim().toUpperCase();
+      const deviceName = String(body.device_name || "").trim();
+      let userName = String(body.user_name || "").trim();
+      let contact = String(body.contact || "").trim();
+      const appVersion = String(body.app_version || "").trim();
+      const jobId = String(body.job_id || "").trim();
+      const pipelineMode = String(body.pipeline_mode || "full_auto").trim();
+      const providedSig = String(body.signature || "").trim().toLowerCase();
+
+      const rawUrls = Array.isArray(body.reels_urls) ? body.reels_urls : [];
+      const cleanedUrls = [];
+      const seenUrls = {};
+      for (let i = 0; i < rawUrls.length && cleanedUrls.length < 200; i++) {
+        const u = String(rawUrls[i] || "").trim();
+        if (!u || !/^https?:\/\//i.test(u)) continue;
+        if (!seenUrls[u]) {
+          seenUrls[u] = true;
+          cleanedUrls.push(u);
+        }
+      }
+
+      if (!machineId || cleanedUrls.length === 0) {
+        return jsonOut_({ ok: false, error: "Thiếu machine_id hoặc danh sách link Reels hợp lệ." });
+      }
+
+      if (APP_SIGNING_SECRET && APP_SIGNING_SECRET !== "DOI-CHUOI-KY-HMAC-TAI-DAY") {
+        const expectedSig = signAutoReelsLog_(machineId, jobId, pipelineMode, cleanedUrls);
+        if (!providedSig || providedSig !== expectedSig) {
+          return jsonOut_({ ok: false, error: "Chữ ký xác thực log AutoReels không hợp lệ." });
+        }
+      }
+
+      // Enrich user_name / contact from Licenses sheet if missing
+      if (!userName || !contact) {
+        try {
+          const licSheet = getLicensesSheet_();
+          const found = findLicenseByMachineId_(licSheet, machineId);
+          if (found && found.data) {
+            userName = userName || String(found.data.user_name || "").trim();
+            contact = contact || String(found.data.contact || "").trim();
+          }
+        } catch (_err) {
+          // Non-fatal lookup
+        }
+      }
+
+      const now = new Date();
+      const dateVn = formatVnDate_(now);
+      const timestampVn = formatVnDateTime_(now);
+
+      const rows = cleanedUrls.map((url) => [
+        timestampVn,
+        dateVn,
+        url,
+        pipelineMode,
+        userName,
+        contact,
+        machineId,
+        deviceName,
+        appVersion,
+        jobId,
+      ]);
+
+      const dailySheet = ensureSheet_(dateVn, AUTOREELS_HEADERS, null);
+      appendRowsBatch_(dailySheet, rows);
+
+      const allSheet = ensureSheet_(AUTOREELS_ALL_SHEET, AUTOREELS_HEADERS, null);
+      appendRowsBatch_(allSheet, rows);
+
+      return jsonOut_({
+        ok: true,
+        server_time: serverTime,
+        date_vn: dateVn,
+        logged_count: rows.length,
       });
     }
 
