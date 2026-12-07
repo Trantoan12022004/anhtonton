@@ -231,6 +231,7 @@ export interface PageMasterItem {
   name: string;
   category: string | null;
   avatar_url: string | null;
+  avatar_auto_set_at: string | null;
   followers_count: number;
   fan_count: number;
   token_count: number;
@@ -252,6 +253,53 @@ export interface PagesOverviewResponse {
   excess_or_duplicate_count: number;
   pages_with_locked_tokens: number;
   pages: PageMasterItem[];
+}
+
+export interface PageRenameItemInput {
+  page_id: number;
+  new_name: string;
+}
+
+export interface PageRenameJobCreatePayload {
+  items: PageRenameItemInput[];
+  template_prefix?: string | null;
+  start_number?: number | null;
+  step?: number;
+  delay_min_seconds?: number;
+  delay_max_seconds?: number;
+}
+
+export interface PageRenameItemResult {
+  page_id: number;
+  fb_page_id: string;
+  old_name: string;
+  new_name: string;
+  status: "pending" | "running" | "succeeded" | "failed" | "skipped";
+  token_used: string | null;
+  error_code: number | null;
+  error_message: string | null;
+}
+
+export interface PageRenameJob {
+  id: number;
+  status: "pending" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  template_prefix: string | null;
+  start_number: number | null;
+  step: number;
+  delay_min_seconds: number;
+  delay_max_seconds: number;
+  total_pages: number;
+  processed_pages: number;
+  succeeded_pages: number;
+  failed_pages: number;
+  skipped_pages: number;
+  current_page_name: string | null;
+  error_summary: string | null;
+  results: PageRenameItemResult[];
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 // --- Business Manager Read-Only Directory & Local Exclusion ---

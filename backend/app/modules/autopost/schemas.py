@@ -8,11 +8,14 @@ CampaignStatus = Literal[
 ]
 AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped"]
 AutoPostErrorType = Literal["none", "token_error", "page_error", "transient"]
+AvatarCropMode = Literal["square_center", "original_frame"]
 RuntimeActivityType = Literal[
     "idle",
     "queued",
     "paused",
     "downloading",
+    "setting_avatar",
+    "delay_avatar",
     "publishing",
     "commenting",
     "delay_post",
@@ -22,6 +25,8 @@ RuntimeActivityType = Literal[
 ItemActivePhase = Literal[
     "idle",
     "downloading",
+    "setting_avatar",
+    "waiting_avatar",
     "publishing",
     "commenting",
     "waiting_post",
@@ -40,6 +45,10 @@ class AutoPostSettingsOut(BaseModel):
     comment_delay_min_seconds: int = 30
     comment_delay_max_seconds: int = 60
     max_posts_per_token_per_hour: int = 8
+    auto_set_avatar_on_first_post: bool = True
+    avatar_crop_mode: AvatarCropMode = "square_center"
+    avatar_delay_min_seconds: int = 30
+    avatar_delay_max_seconds: int = 60
     updated_at: datetime
 
 
@@ -53,6 +62,10 @@ class AutoPostSettingsUpdate(BaseModel):
     comment_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
     comment_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
     max_posts_per_token_per_hour: int | None = Field(default=None, ge=0, le=60)
+    auto_set_avatar_on_first_post: bool | None = None
+    avatar_crop_mode: AvatarCropMode | None = None
+    avatar_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
+    avatar_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
 
 
 # --- Targets (Token Groups, Page Groups, Eligible Pages) ---
@@ -305,6 +318,8 @@ class AutoPostItemOut(BaseModel):
     permalink_url: str | None = None
     comment_id: str | None = None
     comment_error: str | None = None
+    avatar_updated: bool = False
+    avatar_error: str | None = None
     error_type: AutoPostErrorType
     error_message: str | None = None
     published_at: datetime | None = None

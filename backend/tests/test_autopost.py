@@ -1255,3 +1255,217 @@ def test_sequential_campaign_queue_and_pause_resume_and_live_progress(tmp_path: 
         assert started_q.json()["status"] == "completed"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_first_post_auto_avatar_crop_modes_skip_rules_and_non_fatal_error(tmp_path: Path):
+    import subprocess
+    from PIL import Image
+    from app.core.config import get_settings
+    from app.modules.facebook.models import FbPage
+    from app.modules.media.video_utils import extract_video_avatar_frame
+
+    app_settings = get_settings()
+
+    # Generate a real 1-second 360x640 (9:16) sample MP4 using FFmpeg
+    sample_v1 = tmp_path / "real_v1.mp4"
+    sample_v2 = tmp_path / "real_v2.mp4"
+    sample_v3 = tmp_path / "real_v3.mp4"
+    cmd = [
+        app_settings.ffmpeg_path,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x336699:s=360x640:d=1",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(sample_v1),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    sample_v2.write_bytes(sample_v1.read_bytes())
+    sample_v3.write_bytes(sample_v1.read_bytes())
+
+    # 1. Verify extract_video_avatar_frame for both crop modes
+    sq_img = extract_video_avatar_frame(
+        sample_v1, tmp_path / "av_sq", app_settings.ffmpeg_path, crop_mode="square_center", size=720
+    )
+    with Image.open(sq_img) as im:
+        assert im.size == (720, 720)
+
+    orig_img = extract_video_avatar_frame(
+        sample_v1, tmp_path / "av_orig", app_settings.ffmpeg_path, crop_mode="original_frame", size=720
+    )
+    with Image.open(orig_img) as im:
+        assert im.size == (360, 640)
+
+    # 2. Build client with avatar-capable fake publisher
+    class FakeReelsPublisherWithAvatar(FakeReelsPublisher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.avatar_calls: list[dict] = []
+            self.next_avatar_error: MetaGraphError | None = None
+
+        async def update_page_avatar(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            image_path: Path,
+        ) -> str | None:
+            if self.next_avatar_error is not None:
+                err = self.next_avatar_error
+                self.next_avatar_error = None
+                raise err
+            with Image.open(image_path) as im:
+                size = im.size
+            self.event_log.append(f"avatar:{fb_page_id}")
+            self.avatar_calls.append(
+                {
+                    "fb_page_id": fb_page_id,
+                    "size": size,
+                    "exists": image_path.exists(),
+                }
+            )
+            return f"https://graph.facebook.com/{fb_page_id}/picture?auto=1"
+
+    client, TestingSession, _ = _build_client(tmp_path)
+    avatar_pub = FakeReelsPublisherWithAvatar()
+    app.dependency_overrides[get_reels_publisher] = lambda: avatar_pub
+    try:
+        # Verify settings defaults and persistence of avatar_crop_mode
+        s0 = client.get("/api/v1/autopost/settings").json()
+        assert s0["auto_set_avatar_on_first_post"] is True
+        assert s0["avatar_crop_mode"] == "square_center"
+        assert s0["avatar_delay_min_seconds"] == 30
+        assert s0["avatar_delay_max_seconds"] == 60
+
+        s1 = client.put(
+            "/api/v1/autopost/settings",
+            json={
+                "auto_set_avatar_on_first_post": True,
+                "avatar_crop_mode": "original_frame",
+                "avatar_delay_min_seconds": 0,
+                "avatar_delay_max_seconds": 0,
+            },
+        )
+        assert s1.status_code == 200
+        assert s1.json()["avatar_crop_mode"] == "original_frame"
+
+        s2 = client.put(
+            "/api/v1/autopost/settings",
+            json={"avatar_crop_mode": "square_center"},
+        )
+        assert s2.status_code == 200
+        assert s2.json()["avatar_crop_mode"] == "square_center"
+
+        # Seed token + 2 brand-new pages + 3 real videos
+        g_resp = client.post("/api/v1/facebook/groups", json={"name": "Avatar Group"}).json()
+        tg_id = g_resp["id"]
+        client.post(
+            "/api/v1/facebook/tokens",
+            json={
+                "name": "SU Avatar",
+                "group_id": tg_id,
+                "access_token": "EAAB_AVATAR_TOKEN_0001",
+            },
+        )
+        pages = sorted(
+            client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()["pages"],
+            key=lambda p: p["fb_page_id"],
+        )
+        p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+
+        c1_id = client.post(
+            "/api/v1/content",
+            json={"title": "V1", "video_path": str(sample_v1), "caption": "Cap 1", "status": "ready"},
+        ).json()["id"]
+        c2_id = client.post(
+            "/api/v1/content",
+            json={"title": "V2", "video_path": str(sample_v2), "caption": "Cap 2", "status": "ready"},
+        ).json()["id"]
+        c3_id = client.post(
+            "/api/v1/content",
+            json={"title": "V3", "video_path": str(sample_v3), "caption": "Cap 3", "status": "ready"},
+        ).json()["id"]
+
+        # A. First normal post on brand-new p1 -> sets 720x720 avatar BEFORE publishing Reel
+        r_first = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+            },
+        )
+        assert r_first.status_code == 201, r_first.text
+        camp1 = r_first.json()
+        assert camp1["status"] == "completed"
+        assert camp1["items"][0]["avatar_updated"] is True
+        assert camp1["items"][0]["avatar_error"] is None
+        assert len(avatar_pub.avatar_calls) == 1
+        assert avatar_pub.avatar_calls[0]["size"] == (720, 720)
+        assert avatar_pub.event_log[:2] == ["avatar:2001", "publish:2001"]
+
+        with TestingSession() as db:
+            p1_row = db.get(FbPage, p1_id)
+            assert p1_row is not None
+            assert p1_row.avatar_auto_set_at is not None
+            assert p1_row.avatar_url == "https://graph.facebook.com/2001/picture?auto=1"
+
+        # B. Second normal post on p1 -> MUST SKIP avatar setting
+        r_second = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p1_id, "content_item_id": c2_id}],
+            },
+        )
+        assert r_second.status_code == 201, r_second.text
+        camp2 = r_second.json()
+        assert camp2["status"] == "completed"
+        assert camp2["items"][0]["avatar_updated"] is False
+        assert len(avatar_pub.avatar_calls) == 1  # unchanged!
+
+        # C. Single Repost on p1 -> MUST SKIP avatar setting
+        r_repost = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p1_id,
+                "token_group_id": tg_id,
+                "content_item_id": c1_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_repost.status_code == 201, r_repost.text
+        assert r_repost.json()["items"][0]["avatar_updated"] is False
+        assert len(avatar_pub.avatar_calls) == 1
+
+        # D. Non-fatal avatar error on brand-new p2 -> records avatar_error, still publishes Reel!
+        avatar_pub.next_avatar_error = MetaGraphError(
+            "Temporary picture upload error", code=200, status_code=403
+        )
+        r_p2 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p2_id, "content_item_id": c3_id}],
+            },
+        )
+        assert r_p2.status_code == 201, r_p2.text
+        camp_p2 = r_p2.json()
+        assert camp_p2["status"] == "completed"
+        assert camp_p2["items"][0]["status"] == "published"
+        assert camp_p2["items"][0]["avatar_updated"] is False
+        assert "Temporary picture upload error" in (camp_p2["items"][0]["avatar_error"] or "")
+        with TestingSession() as db:
+            p2_row = db.get(FbPage, p2_id)
+            assert p2_row is not None and p2_row.avatar_auto_set_at is None
+    finally:
+        app.dependency_overrides.clear()

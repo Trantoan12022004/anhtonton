@@ -9,6 +9,7 @@ import {
   Clock,
   ExternalLink,
   Hourglass,
+  Image as ImageIcon,
   Loader2,
   MessageSquareText,
   Pause,
@@ -277,13 +278,15 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
 
             const isDelayActivity =
               c.status === "running" &&
-              (c.runtime_activity === "delay_post" ||
+              (c.runtime_activity === "delay_avatar" ||
+                c.runtime_activity === "delay_post" ||
                 c.runtime_activity === "delay_comment" ||
                 c.runtime_activity === "delay_hourly_quota");
 
             const isProgressActivity =
               c.status === "running" &&
-              (c.runtime_activity === "publishing" ||
+              (c.runtime_activity === "setting_avatar" ||
+                c.runtime_activity === "publishing" ||
                 c.runtime_activity === "commenting" ||
                 c.runtime_activity === "downloading");
 
@@ -546,10 +549,14 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                           const ist = ITEM_STATUS_STYLES[it.status];
                           const isItemPubActive =
                             c.status === "running" &&
-                            (it.active_phase === "publishing" || it.active_phase === "downloading");
+                            (it.active_phase === "setting_avatar" ||
+                              it.active_phase === "publishing" ||
+                              it.active_phase === "downloading");
                           const isItemWaitPost =
                             c.status === "running" &&
-                            (it.active_phase === "waiting_post" || it.active_phase === "waiting_quota");
+                            (it.active_phase === "waiting_avatar" ||
+                              it.active_phase === "waiting_post" ||
+                              it.active_phase === "waiting_quota");
                           const isItemCmtActive =
                             c.status === "running" && it.active_phase === "commenting";
                           const isItemWaitCmt =
@@ -617,7 +624,11 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                                     <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-indigo-300">
                                       <span className="inline-flex items-center gap-1">
                                         <Loader2 className="h-3 w-3 animate-spin" />
-                                        {it.active_phase === "downloading" ? "Tải video" : "Đang đăng"}
+                                        {it.active_phase === "downloading"
+                                          ? "Tải video"
+                                          : it.active_phase === "setting_avatar"
+                                            ? "Đổi Avatar"
+                                            : "Đang đăng"}
                                       </span>
                                       <span className="font-mono font-bold text-white">
                                         {itemPubProg.pct}% (~{Math.max(1, Math.ceil(itemPubProg.remSec))}s)
@@ -641,6 +652,11 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                                       <Clock className="h-3 w-3" />
                                       Chờ {formatCountdown(itemDelayRem)}
                                     </span>
+                                    {it.active_phase === "waiting_avatar" && (
+                                      <div className="text-[10px] text-amber-300/80">
+                                        Nghỉ chờ sau đổi Avatar
+                                      </div>
+                                    )}
                                     {it.active_phase === "waiting_quota" && (
                                       <div className="text-[10px] text-amber-300/80">
                                         Chờ giới hạn bài/giờ
@@ -652,6 +668,22 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                                     <span className={`rounded px-2 py-0.5 text-[11px] ${ist.cls}`}>
                                       {ist.label}
                                     </span>
+                                    {it.avatar_updated && (
+                                      <div className="mt-1 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                        <ImageIcon className="h-2.5 w-2.5" /> Đã đổi Avatar
+                                      </div>
+                                    )}
+                                    {it.avatar_error && (
+                                      <div
+                                        className="mt-1 flex items-start gap-1 text-[10px] text-amber-300"
+                                        title={it.avatar_error}
+                                      >
+                                        <AlertTriangle className="mt-0.5 h-2.5 w-2.5 shrink-0" />
+                                        <span className="line-clamp-2">
+                                          Avatar: {it.avatar_error}
+                                        </span>
+                                      </div>
+                                    )}
                                     {it.error_type !== "none" && (
                                       <div className="mt-0.5 text-[10px] text-rose-400">
                                         {it.error_type === "token_error"

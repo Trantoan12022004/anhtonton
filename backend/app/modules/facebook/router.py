@@ -17,6 +17,8 @@ from app.modules.facebook.schemas import (
     BmSystemUserOut,
     GroupSyncResponse,
     PageMasterOut,
+    PageRenameJobCreateRequest,
+    PageRenameJobOut,
     PagesOverviewResponse,
     PageTokenPriorityUpdateRequest,
     TokenBatchVerifyRequest,
@@ -219,6 +221,35 @@ def put_page_token_priorities(
     db: Session = Depends(get_db),
 ) -> PageMasterOut:
     return service.update_page_token_priorities(db, page_id, payload)
+
+
+@router.post(
+    "/pages/rename-jobs",
+    response_model=PageRenameJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_page_rename_job(
+    payload: PageRenameJobCreateRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> PageRenameJobOut:
+    return await service.start_page_rename_job(db, payload, graph_client, inline=inline)
+
+
+@router.get("/pages/rename-jobs/latest", response_model=PageRenameJobOut | None)
+def get_latest_page_rename_job(db: Session = Depends(get_db)) -> PageRenameJobOut | None:
+    return service.get_latest_page_rename_job(db)
+
+
+@router.get("/pages/rename-jobs/{job_id}", response_model=PageRenameJobOut)
+def get_page_rename_job(job_id: int, db: Session = Depends(get_db)) -> PageRenameJobOut:
+    return service.get_page_rename_job(db, job_id)
+
+
+@router.post("/pages/rename-jobs/{job_id}/cancel", response_model=PageRenameJobOut)
+def post_cancel_page_rename_job(job_id: int, db: Session = Depends(get_db)) -> PageRenameJobOut:
+    return service.cancel_page_rename_job(db, job_id)
 
 
 # --- Business Manager Read-Only Directory & Local Exclusion ---

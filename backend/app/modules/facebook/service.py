@@ -1,11 +1,15 @@
+import asyncio
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
+import random
 from typing import Any
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import delete, desc, func, select
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
+from app.core.database import SessionLocal
+from app.core.meta_rate_guard import AUTH_FATAL_ERROR_CODES, is_circuit_breaker_error, meta_rate_guard
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
 from app.modules.analytics.models import (
     FbPageSnapshot,
@@ -18,6 +22,7 @@ from app.modules.facebook.models import (
     FbBmPage,
     FbBmSystemUser,
     FbPage,
+    FbPageRenameJob,
     FbToken,
     FbTokenGroup,
     FbTokenPage,
@@ -28,6 +33,9 @@ from app.modules.facebook.schemas import (
     InsightMetricSample,
     InsightsCheckResult,
     PageMasterOut,
+    PageRenameItemResultOut,
+    PageRenameJobCreateRequest,
+    PageRenameJobOut,
     PagesOverviewResponse,
     PageTokenAssignmentOut,
     PageTokenPriorityUpdateRequest,
@@ -1276,6 +1284,7 @@ def list_pages_overview(
                 name=page.name,
                 category=page.category,
                 avatar_url=page.avatar_url,
+                avatar_auto_set_at=page.avatar_auto_set_at,
                 followers_count=page.followers_count,
                 fan_count=page.fan_count,
                 token_count=token_count,
@@ -1417,3 +1426,462 @@ def promote_token_as_primary(db: Session, token_id: int) -> TokenPromotePrimaryR
         updated_pages_count=updated_pages,
         message=f"Đã đặt '{token.name}' làm Token Chính (#1) cho {len(by_page)} Fanpage ({updated_pages} Page thay đổi thứ tự).",
     )
+
+
+# --- Bulk Page Rename Background Jobs ---
+
+_rename_tasks_by_id: dict[int, asyncio.Task[Any]] = {}
+_rename_cancel_events: dict[int, asyncio.Event] = {}
+
+
+def _format_rename_meta_error(exc: MetaGraphError) -> str:
+    low = (exc.message or "").lower()
+    if exc.code == 100 and ("name" in low or "parameter" in low or "not supported" in low):
+        return (
+            f"Meta Graph API không cho phép đổi tên trực tiếp trên Page này ({exc.format_short()}). "
+            "Hãy bấm nút 'Mở cài đặt Page' để đổi tên trực tiếp trên giao diện Facebook."
+        )
+    if exc.code == 3 or "capability" in low:
+        return (
+            f"App Meta chưa có quyền đổi tên Fanpage qua API ({exc.format_short()}). "
+            "Hãy dùng nút 'Mở cài đặt Page' để đổi tên nhanh."
+        )
+    if "60 days" in low or "7 days" in low or "limits on this page" in low:
+        return f"Page đang trong thời gian hạn chế đổi tên của Facebook ({exc.format_short()})."
+    return exc.format_short()
+
+
+def _serialize_rename_job(job: FbPageRenameJob) -> PageRenameJobOut:
+    raw_results: list[dict[str, Any]] = []
+    try:
+        parsed = json.loads(job.results_json or "[]")
+        if isinstance(parsed, list):
+            raw_results = [r for r in parsed if isinstance(r, dict)]
+    except ValueError:
+        raw_results = []
+
+    items = [
+        PageRenameItemResultOut(
+            page_id=int(r.get("page_id") or 0),
+            fb_page_id=str(r.get("fb_page_id") or ""),
+            old_name=str(r.get("old_name") or ""),
+            new_name=str(r.get("new_name") or ""),
+            status=str(r.get("status") or "pending"),  # type: ignore[arg-type]
+            token_used=r.get("token_used"),
+            error_code=r.get("error_code"),
+            error_message=r.get("error_message"),
+        )
+        for r in raw_results
+    ]
+    return PageRenameJobOut(
+        id=job.id,
+        status=job.status,  # type: ignore[arg-type]
+        template_prefix=job.template_prefix,
+        start_number=job.start_number,
+        step=job.step,
+        delay_min_seconds=job.delay_min_seconds,
+        delay_max_seconds=job.delay_max_seconds,
+        total_pages=job.total_pages,
+        processed_pages=job.processed_pages,
+        succeeded_pages=job.succeeded_pages,
+        failed_pages=job.failed_pages,
+        skipped_pages=job.skipped_pages,
+        current_page_name=job.current_page_name,
+        error_summary=job.error_summary,
+        results=items,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
+
+
+def _recover_orphaned_rename_jobs(db: Session) -> None:
+    stuck = (
+        db.execute(select(FbPageRenameJob).where(FbPageRenameJob.status.in_(("pending", "running"))))
+        .scalars()
+        .all()
+    )
+    changed = False
+    now = _utcnow()
+    for job in stuck:
+        t = _rename_tasks_by_id.get(job.id)
+        if t is not None and not t.done():
+            continue
+        job.status = "cancelled"
+        job.current_page_name = None
+        job.finished_at = now
+        job.updated_at = now
+        changed = True
+    if changed:
+        db.commit()
+
+
+def get_page_rename_job(db: Session, job_id: int) -> PageRenameJobOut:
+    _recover_orphaned_rename_jobs(db)
+    job = db.get(FbPageRenameJob, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình đổi tên Fanpage.",
+        )
+    return _serialize_rename_job(job)
+
+
+def get_latest_page_rename_job(db: Session) -> PageRenameJobOut | None:
+    _recover_orphaned_rename_jobs(db)
+    job = (
+        db.execute(select(FbPageRenameJob).order_by(desc(FbPageRenameJob.id)).limit(1))
+        .scalars()
+        .first()
+    )
+    return _serialize_rename_job(job) if job is not None else None
+
+
+def cancel_page_rename_job(db: Session, job_id: int) -> PageRenameJobOut:
+    job = db.get(FbPageRenameJob, job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình đổi tên Fanpage.",
+        )
+    ev = _rename_cancel_events.get(job_id)
+    if ev is not None:
+        ev.set()
+    if job.status in ("pending", "running"):
+        now = _utcnow()
+        job.status = "cancelled"
+        job.current_page_name = None
+        job.finished_at = now
+        job.updated_at = now
+        db.commit()
+        db.refresh(job)
+    return _serialize_rename_job(job)
+
+
+async def _sleep_rename_interruptible(job_id: int, seconds: float) -> bool:
+    if seconds <= 0:
+        return True
+    ev = _rename_cancel_events.get(job_id)
+    if ev is None:
+        await asyncio.sleep(seconds)
+        return True
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=seconds)
+        return False  # cancelled
+    except asyncio.TimeoutError:
+        return True
+
+
+async def _run_page_rename_job(
+    job_id: int,
+    graph_client: MetaGraphClient,
+    *,
+    session_factory: sessionmaker | None = None,
+    skip_delays: bool = False,
+) -> None:
+    factory = session_factory or SessionLocal
+    cancel_ev = _rename_cancel_events.setdefault(job_id, asyncio.Event())
+
+    try:
+        with factory() as db:
+            job = db.get(FbPageRenameJob, job_id)
+            if job is None or job.status == "cancelled" or cancel_ev.is_set():
+                return
+            job.status = "running"
+            job.started_at = _utcnow()
+            job.updated_at = _utcnow()
+            delay_min = max(0, int(job.delay_min_seconds))
+            delay_max = max(delay_min, int(job.delay_max_seconds))
+            results: list[dict[str, Any]] = json.loads(job.results_json or "[]")
+            db.commit()
+
+        locked_token_ids: set[int] = set()
+        halted_error: str | None = None
+
+        for idx, entry in enumerate(results):
+            if cancel_ev.is_set():
+                entry["status"] = "skipped"
+                entry["error_message"] = "Đã hủy bởi người dùng."
+                continue
+
+            if halted_error is not None:
+                entry["status"] = "skipped"
+                entry["error_message"] = halted_error
+                continue
+
+            if idx > 0 and not skip_delays and delay_max > 0:
+                wait_s = random.uniform(delay_min, delay_max)
+                if not await _sleep_rename_interruptible(job_id, wait_s):
+                    entry["status"] = "skipped"
+                    entry["error_message"] = "Đã hủy bởi người dùng."
+                    continue
+
+            page_id = int(entry["page_id"])
+            new_name = str(entry["new_name"]).strip()
+            old_name = str(entry["old_name"])
+
+            entry["status"] = "running"
+            with factory() as db:
+                job = db.get(FbPageRenameJob, job_id)
+                if job is None or job.status == "cancelled":
+                    return
+                job.current_page_name = f"{old_name} → {new_name}"
+                job.results_json = json.dumps(results, ensure_ascii=False)
+                job.updated_at = _utcnow()
+                db.commit()
+
+                page = db.execute(
+                    select(FbPage)
+                    .options(
+                        selectinload(FbPage.token_links).selectinload(FbTokenPage.token)
+                    )
+                    .where(FbPage.id == page_id)
+                ).scalar_one_or_none()
+
+                if page is None:
+                    entry["status"] = "skipped"
+                    entry["error_message"] = "Fanpage không còn tồn tại trong hệ thống."
+                    continue
+
+                if page.name.strip() == new_name:
+                    entry["status"] = "skipped"
+                    entry["error_message"] = "Tên mới trùng với tên hiện tại của Page."
+                    continue
+
+                sorted_links = sorted(
+                    [
+                        lnk
+                        for lnk in (page.token_links or [])
+                        if lnk.is_enabled
+                        and lnk.token is not None
+                        and not lnk.token.is_locked
+                        and lnk.token.id not in locked_token_ids
+                    ],
+                    key=lambda lnk: (int(lnk.priority or 1), lnk.id),
+                )
+                candidates = [
+                    {
+                        "token_id": lnk.token.id,
+                        "token_name": lnk.token.name,
+                        "page_token": decrypt_secret(lnk.encrypted_page_access_token),
+                    }
+                    for lnk in sorted_links
+                    if lnk.token is not None
+                ]
+                fb_page_id = page.fb_page_id
+
+            if not candidates:
+                entry["status"] = "failed"
+                entry["error_message"] = "Fanpage không có Token đang hoạt động (không bị khóa) để đổi tên."
+                continue
+
+            renamed_ok = False
+            for cand_idx, cand in enumerate(candidates):
+                cand_tid = int(cand["token_id"])
+                cand_tname = str(cand["token_name"])
+                cand_ptoken = str(cand["page_token"])
+
+                if cand_tid in locked_token_ids:
+                    continue
+
+                cd = meta_rate_guard.get_cooldown(cand_ptoken)
+                if cd is not None:
+                    locked_token_ids.add(cand_tid)
+                    if cand_idx + 1 < len(candidates):
+                        continue
+                    entry["status"] = "failed"
+                    entry["error_code"] = 613
+                    entry["error_message"] = f"Token '{cand_tname}' đang tạm nghỉ bảo vệ tốc độ Meta ({cd.reason})."
+                    halted_error = f"Dừng tiến trình để bảo vệ Token khỏi giới hạn Meta ({cd.reason})."
+                    break
+
+                try:
+                    await graph_client.rename_page(cand_ptoken, fb_page_id, new_name)
+                    renamed_ok = True
+                    entry["status"] = "succeeded"
+                    entry["token_used"] = cand_tname
+                    entry["error_code"] = None
+                    entry["error_message"] = None
+                    with factory() as db:
+                        p_row = db.get(FbPage, page_id)
+                        if p_row is not None:
+                            p_row.name = new_name
+                            p_row.updated_at = _utcnow()
+                        bm_rows = (
+                            db.execute(select(FbBmPage).where(FbBmPage.fb_page_id == fb_page_id))
+                            .scalars()
+                            .all()
+                        )
+                        for bm_p in bm_rows:
+                            bm_p.name = new_name
+                            bm_p.updated_at = _utcnow()
+                        db.commit()
+                    break
+                except MetaGraphError as exc:
+                    entry["token_used"] = cand_tname
+                    entry["error_code"] = exc.code
+                    entry["error_message"] = _format_rename_meta_error(exc)
+
+                    # Only lock token & failover on fatal auth (#190/#102) or Circuit Breaker (#368/#4/#17/#32/#613)
+                    is_fatal_token_err = (
+                        exc.code in AUTH_FATAL_ERROR_CODES or is_circuit_breaker_error(exc)
+                    )
+                    if is_fatal_token_err:
+                        locked_token_ids.add(cand_tid)
+                        with factory() as db:
+                            tok = db.get(FbToken, cand_tid)
+                            if tok is not None:
+                                _lock_token(tok, f"Lỗi đổi tên Page: {exc.format_short()}", source="page_rename")
+                                db.commit()
+                        if cand_idx + 1 < len(candidates):
+                            continue
+                        if is_circuit_breaker_error(exc):
+                            halted_error = f"Dừng khẩn cấp do Circuit Breaker từ Meta ({exc.format_short()})."
+                    # For Page-level/Meta-unsupported errors (#100/#200/#3/60-day limit): do NOT lock token!
+                    entry["status"] = "failed"
+                    break
+                except Exception as exc:
+                    entry["token_used"] = cand_tname
+                    entry["status"] = "failed"
+                    entry["error_message"] = str(exc)
+                    break
+
+            if not renamed_ok and entry["status"] == "running":
+                entry["status"] = "failed"
+
+            with factory() as db:
+                job = db.get(FbPageRenameJob, job_id)
+                if job is not None:
+                    job.processed_pages = sum(1 for r in results if r["status"] in ("succeeded", "failed", "skipped"))
+                    job.succeeded_pages = sum(1 for r in results if r["status"] == "succeeded")
+                    job.failed_pages = sum(1 for r in results if r["status"] == "failed")
+                    job.skipped_pages = sum(1 for r in results if r["status"] == "skipped")
+                    job.results_json = json.dumps(results, ensure_ascii=False)
+                    job.updated_at = _utcnow()
+                    db.commit()
+
+        # Finalize job
+        with factory() as db:
+            job = db.get(FbPageRenameJob, job_id)
+            if job is not None:
+                for r in results:
+                    if r["status"] in ("pending", "running"):
+                        r["status"] = "skipped"
+                        r["error_message"] = r.get("error_message") or "Đã dừng tiến trình."
+                job.processed_pages = sum(1 for r in results if r["status"] in ("succeeded", "failed", "skipped"))
+                job.succeeded_pages = sum(1 for r in results if r["status"] == "succeeded")
+                job.failed_pages = sum(1 for r in results if r["status"] == "failed")
+                job.skipped_pages = sum(1 for r in results if r["status"] == "skipped")
+                job.results_json = json.dumps(results, ensure_ascii=False)
+                job.current_page_name = None
+                job.error_summary = halted_error
+                if cancel_ev.is_set() or job.status == "cancelled":
+                    job.status = "cancelled"
+                elif job.failed_pages == 0 and job.succeeded_pages > 0:
+                    job.status = "completed"
+                elif job.succeeded_pages > 0:
+                    job.status = "partial"
+                elif job.failed_pages > 0:
+                    job.status = "failed"
+                else:
+                    job.status = "completed"
+                job.finished_at = _utcnow()
+                job.updated_at = _utcnow()
+                db.commit()
+    finally:
+        _rename_cancel_events.pop(job_id, None)
+
+
+async def start_page_rename_job(
+    db: Session,
+    payload: PageRenameJobCreateRequest,
+    graph_client: MetaGraphClient,
+    *,
+    inline: bool = False,
+) -> PageRenameJobOut:
+    page_ids = list(dict.fromkeys(it.page_id for it in payload.items))
+    pages = (
+        db.execute(select(FbPage).where(FbPage.id.in_(page_ids)))
+        .scalars()
+        .all()
+    )
+    pages_by_id = {p.id: p for p in pages}
+
+    initial_results: list[dict[str, Any]] = []
+    seen_pids: set[int] = set()
+    for item in payload.items:
+        if item.page_id in seen_pids:
+            continue
+        p = pages_by_id.get(item.page_id)
+        if p is None:
+            continue
+        seen_pids.add(item.page_id)
+        cleaned_name = item.new_name.strip()
+        if len(cleaned_name) < 2:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Tên mới cho Fanpage '{p.name}' phải có ít nhất 2 ký tự.",
+            )
+        initial_results.append(
+            {
+                "page_id": p.id,
+                "fb_page_id": p.fb_page_id,
+                "old_name": p.name,
+                "new_name": cleaned_name,
+                "status": "pending",
+                "token_used": None,
+                "error_code": None,
+                "error_message": None,
+            }
+        )
+
+    if not initial_results:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không tìm thấy Fanpage hợp lệ nào trong danh sách đổi tên.",
+        )
+
+    delay_min = max(0, int(payload.delay_min_seconds))
+    delay_max = max(delay_min, int(payload.delay_max_seconds))
+
+    job = FbPageRenameJob(
+        status="pending",
+        template_prefix=(payload.template_prefix or "").strip() or None,
+        start_number=payload.start_number,
+        step=max(1, int(payload.step or 1)),
+        delay_min_seconds=delay_min,
+        delay_max_seconds=delay_max,
+        total_pages=len(initial_results),
+        processed_pages=0,
+        succeeded_pages=0,
+        failed_pages=0,
+        skipped_pages=0,
+        results_json=json.dumps(initial_results, ensure_ascii=False),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    job_id = job.id
+
+    if inline:
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await _run_page_rename_job(
+            job_id, graph_client, session_factory=inline_factory, skip_delays=True
+        )
+        db.expire_all()
+        return get_page_rename_job(db, job_id)
+
+    _rename_cancel_events[job_id] = asyncio.Event()
+    bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    task = asyncio.create_task(
+        _run_page_rename_job(job_id, graph_client, session_factory=bg_factory, skip_delays=False)
+    )
+    _rename_tasks_by_id[job_id] = task
+
+    def _cleanup(t: asyncio.Task[Any]) -> None:
+        if _rename_tasks_by_id.get(job_id) is t:
+            _rename_tasks_by_id.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
+    return _serialize_rename_job(job)

@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Clock,
+  Crop,
   Gauge,
+  Image as ImageIcon,
   Loader2,
   MessageSquareText,
   Save,
@@ -12,6 +14,7 @@ import {
   Trophy,
 } from "lucide-react";
 import { fetchAutoPostSettings, updateAutoPostSettings } from "../api";
+import type { AvatarCropMode } from "../types";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -29,6 +32,10 @@ export function AutoPostSettingsPanel() {
   const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
   const [commentDelayMax, setCommentDelayMax] = useState<string>("60");
   const [maxPostsPerHour, setMaxPostsPerHour] = useState<string>("8");
+  const [autoSetAvatar, setAutoSetAvatar] = useState<boolean>(true);
+  const [avatarCropMode, setAvatarCropMode] = useState<AvatarCropMode>("square_center");
+  const [avatarDelayMin, setAvatarDelayMin] = useState<string>("30");
+  const [avatarDelayMax, setAvatarDelayMax] = useState<string>("60");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,6 +50,10 @@ export function AutoPostSettingsPanel() {
     setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
     setCommentDelayMax(String(s.comment_delay_max_seconds ?? 60));
     setMaxPostsPerHour(String(s.max_posts_per_token_per_hour ?? 8));
+    setAutoSetAvatar(s.auto_set_avatar_on_first_post ?? true);
+    setAvatarCropMode(s.avatar_crop_mode ?? "square_center");
+    setAvatarDelayMin(String(s.avatar_delay_min_seconds ?? 30));
+    setAvatarDelayMax(String(s.avatar_delay_max_seconds ?? 60));
   }, [settingsQuery.data]);
 
   const saveMutation = useMutation({
@@ -57,6 +68,10 @@ export function AutoPostSettingsPanel() {
         comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
         comment_delay_max_seconds: Math.max(0, Math.min(1800, Number(commentDelayMax) || 0)),
         max_posts_per_token_per_hour: Math.max(0, Math.min(60, Number(maxPostsPerHour) || 0)),
+        auto_set_avatar_on_first_post: autoSetAvatar,
+        avatar_crop_mode: avatarCropMode,
+        avatar_delay_min_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMin) || 0)),
+        avatar_delay_max_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMax) || 0)),
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
@@ -188,6 +203,104 @@ export function AutoPostSettingsPanel() {
           <p className="text-[11px] text-zinc-500">
             Mặc định 30–60 giây. Hệ thống đăng xong toàn bộ Reels trước, sau đó mới quay lại đi bình luận giãn cách từng bài để hành vi tự nhiên và giảm lỗi processing.
           </p>
+        </div>
+
+        {/* First-Post Auto Avatar from Video Preview Frame */}
+        <div className="space-y-3 rounded-xl border border-indigo-500/25 bg-indigo-950/15 p-4">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-indigo-200">
+            <input
+              type="checkbox"
+              checked={autoSetAvatar}
+              onChange={(e) => setAutoSetAvatar(e.target.checked)}
+              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
+            />
+            <ImageIcon className="h-3.5 w-3.5 text-indigo-400" />
+            Tự động đặt Avatar Page từ frame preview video (chỉ bài đăng đầu tiên)
+          </label>
+          <p className="text-[11px] text-zinc-400">
+            Khi đăng bài mới đầu tiên lên Page mới (0 bài đăng, chưa từng tự đổi avatar), hệ thống cắt frame preview đầu tiên của video để đặt ảnh đại diện Page, nghỉ chờ rồi mới đăng Reels. Các bài sau &amp; bài Đăng lại / Top View sẽ tự động bỏ qua.
+          </p>
+
+          <div className={`space-y-3 pt-1 ${!autoSetAvatar ? "opacity-50" : ""}`}>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                <Crop className="h-3.5 w-3.5 text-indigo-400" />
+                Kiểu cắt khung hình Avatar (lưu cố định cho mọi lần đăng sau)
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={!autoSetAvatar}
+                  onClick={() => setAvatarCropMode("square_center")}
+                  className={`rounded-lg border p-3 text-left transition ${
+                    avatarCropMode === "square_center"
+                      ? "border-indigo-500 bg-indigo-500/15 text-white"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>Cắt vuông chính giữa (1:1)</span>
+                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                      Khuyên dùng
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    Cắt chính giữa 720×720px vừa khít hình tròn Avatar Facebook, không bị lệch khung.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!autoSetAvatar}
+                  onClick={() => setAvatarCropMode("original_frame")}
+                  className={`rounded-lg border p-3 text-left transition ${
+                    avatarCropMode === "original_frame"
+                      ? "border-indigo-500 bg-indigo-500/15 text-white"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">Giữ nguyên khung preview gốc</div>
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    Giữ nguyên tỉ lệ gốc 9:16 của frame preview video và để Facebook tự căn khung.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-zinc-300">
+                  Thời gian nghỉ chờ sau đổi Avatar tối thiểu (giây)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="1800"
+                  disabled={!autoSetAvatar}
+                  value={avatarDelayMin}
+                  onChange={(e) => setAvatarDelayMin(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500 disabled:opacity-50"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-zinc-300">
+                  Thời gian nghỉ chờ sau đổi Avatar tối đa (giây)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="1800"
+                  disabled={!autoSetAvatar}
+                  value={avatarDelayMax}
+                  onChange={(e) => setAvatarDelayMax(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500 disabled:opacity-50"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Mặc định 30–60 giây. Nếu đổi Avatar gặp lỗi không nghiêm trọng, hệ thống vẫn ghi cảnh báo và tiếp tục đăng Reels bình thường.
+            </p>
+          </div>
         </div>
 
         {/* Phase 1 Publish Delay & Hourly Cap */}

@@ -81,6 +81,7 @@ class FbPage(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     category: Mapped[str | None] = mapped_column(String(255), nullable=True)
     avatar_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avatar_auto_set_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     followers_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     fan_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -288,3 +289,32 @@ class FbPageDetachJob(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FbPageRenameJob(Base):
+    """Background job tracking safe sequential renaming of Facebook Pages."""
+
+    __tablename__ = "fb_page_rename_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # "pending" | "running" | "completed" | "partial" | "failed" | "cancelled"
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    template_prefix: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    start_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    step: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    delay_min_seconds: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    delay_max_seconds: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    total_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )

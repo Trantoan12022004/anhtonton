@@ -53,6 +53,7 @@ from app.modules.content.schemas import ContentItemCreate
 from app.modules.facebook.graph_client import MetaGraphError
 from app.modules.facebook.models import FbPage, FbToken, FbTokenGroup, FbTokenPage
 from app.modules.media.downloader import VideoDownloadError, VideoDownloader, get_video_downloader
+from app.modules.media.video_utils import extract_video_avatar_frame
 
 _running_campaign_tasks: dict[int, asyncio.Task] = {}
 _campaign_wake_events: dict[int, asyncio.Event] = {}
@@ -140,11 +141,11 @@ def _compute_live_metrics(
     """Return (progress_percent, est_remaining_sec, delay_remaining_sec, delay_total_sec)."""
     if rt is None:
         return None, None, None, None
-    if rt.activity in ("delay_post", "delay_comment", "delay_hourly_quota") and rt.wait_until is not None:
+    if rt.activity in ("delay_post", "delay_comment", "delay_hourly_quota", "delay_avatar") and rt.wait_until is not None:
         rem = max(0.0, (rt.wait_until - now).total_seconds())
         tot = rt.wait_total_seconds if rt.wait_total_seconds is not None else rem
         return None, None, round(rem, 1), round(max(tot, rem), 1)
-    if rt.activity in ("downloading", "publishing", "commenting") and rt.started_at is not None:
+    if rt.activity in ("downloading", "setting_avatar", "publishing", "commenting") and rt.started_at is not None:
         elapsed = max(0.0, (now - rt.started_at).total_seconds())
         est_tot = max(1.0, float(rt.estimated_total_seconds or 10.0))
         time_pct = min(96, int((elapsed / est_tot) * 96))
@@ -210,6 +211,10 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
             comment_delay_min_seconds=30,
             comment_delay_max_seconds=60,
             max_posts_per_token_per_hour=8,
+            auto_set_avatar_on_first_post=True,
+            avatar_crop_mode="square_center",
+            avatar_delay_min_seconds=30,
+            avatar_delay_max_seconds=60,
         )
         db.add(row)
         db.commit()
@@ -219,6 +224,7 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
 
 def get_settings_out(db: Session) -> AutoPostSettingsOut:
     s = get_or_create_settings(db)
+    crop_mode = s.avatar_crop_mode if s.avatar_crop_mode in ("square_center", "original_frame") else "square_center"
     return AutoPostSettingsOut(
         default_cooldown_hours=s.default_cooldown_hours,
         default_top_views_limit=s.default_top_views_limit,
@@ -229,6 +235,10 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         comment_delay_min_seconds=s.comment_delay_min_seconds,
         comment_delay_max_seconds=s.comment_delay_max_seconds,
         max_posts_per_token_per_hour=s.max_posts_per_token_per_hour,
+        auto_set_avatar_on_first_post=bool(s.auto_set_avatar_on_first_post),
+        avatar_crop_mode=crop_mode,  # type: ignore[arg-type]
+        avatar_delay_min_seconds=int(s.avatar_delay_min_seconds),
+        avatar_delay_max_seconds=int(s.avatar_delay_max_seconds),
         updated_at=s.updated_at,
     )
 
@@ -257,6 +267,16 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.comment_delay_max_seconds = s.comment_delay_min_seconds
     if payload.max_posts_per_token_per_hour is not None:
         s.max_posts_per_token_per_hour = payload.max_posts_per_token_per_hour
+    if payload.auto_set_avatar_on_first_post is not None:
+        s.auto_set_avatar_on_first_post = bool(payload.auto_set_avatar_on_first_post)
+    if payload.avatar_crop_mode is not None:
+        s.avatar_crop_mode = payload.avatar_crop_mode
+    if payload.avatar_delay_min_seconds is not None:
+        s.avatar_delay_min_seconds = payload.avatar_delay_min_seconds
+    if payload.avatar_delay_max_seconds is not None:
+        s.avatar_delay_max_seconds = payload.avatar_delay_max_seconds
+    if s.avatar_delay_max_seconds < s.avatar_delay_min_seconds:
+        s.avatar_delay_max_seconds = s.avatar_delay_min_seconds
     s.updated_at = _utcnow()
     db.commit()
     db.refresh(s)
@@ -1078,6 +1098,17 @@ def _serialize_campaign(
                 item_est_tot = rt.estimated_total_seconds
                 item_est_rem = rt_est_rem
                 item_stage_label = rt.stage_label or "Đang tự tải video..."
+            elif rt.activity == "setting_avatar":
+                item_phase = "setting_avatar"
+                item_pct = rt_pct
+                item_est_tot = rt.estimated_total_seconds
+                item_est_rem = rt_est_rem
+                item_stage_label = rt.stage_label or "Đang cắt frame preview & đổi Avatar Page mới..."
+            elif rt.activity == "delay_avatar":
+                item_phase = "waiting_avatar"
+                item_delay_rem = rt_delay_rem
+                item_delay_tot = rt_delay_tot
+                item_stage_label = rt.stage_label or "Nghỉ chờ sau khi đổi Avatar trước khi đăng bài đầu tiên"
             elif rt.activity == "publishing":
                 item_phase = "publishing"
                 item_pct = rt_pct
@@ -1130,6 +1161,8 @@ def _serialize_campaign(
                 permalink_url=it.permalink_url,
                 comment_id=it.comment_id,
                 comment_error=it.comment_error,
+                avatar_updated=bool(it.avatar_updated),
+                avatar_error=it.avatar_error,
                 error_type=it.error_type,  # type: ignore[arg-type]
                 error_message=it.error_message,
                 published_at=_ensure_utc(it.published_at),
@@ -1430,6 +1463,15 @@ async def run_campaign_by_id(
             comment_delay_min = max(0, int(settings.comment_delay_min_seconds))
             comment_delay_max = max(comment_delay_min, int(settings.comment_delay_max_seconds))
             max_posts_per_hour = max(0, int(settings.max_posts_per_token_per_hour))
+            auto_avatar_enabled = bool(settings.auto_set_avatar_on_first_post)
+            avatar_crop_mode = (
+                settings.avatar_crop_mode
+                if settings.avatar_crop_mode in ("square_center", "original_frame")
+                else "square_center"
+            )
+            avatar_delay_min = max(0, int(settings.avatar_delay_min_seconds))
+            avatar_delay_max = max(avatar_delay_min, int(settings.avatar_delay_max_seconds))
+            camp_mode = camp.mode
             item_ids = list(
                 db.execute(
                     select(AutoPostItem.id)
@@ -1496,6 +1538,7 @@ async def run_campaign_by_id(
             caption_used = ""
             comment_text: str | None = None
             content_item_id: int | None = None
+            should_set_avatar = False
 
             with session_factory() as db:
                 camp = db.get(AutoPostCampaign, campaign_id)
@@ -1557,6 +1600,28 @@ async def run_campaign_by_id(
                 caption_used = it.caption_used
                 comment_text = it.comment_text
                 content_item_id = it.content_item_id
+                should_set_avatar = (
+                    auto_avatar_enabled
+                    and camp_mode == "normal"
+                    and not bool(it.is_repost)
+                    and page.avatar_auto_set_at is None
+                    and (st is None or int(st.reels_count or 0) == 0)
+                    and db.execute(
+                        select(AutoPostItem.id)
+                        .where(
+                            AutoPostItem.page_id == page.id,
+                            AutoPostItem.status == "published",
+                        )
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    is None
+                    and db.execute(
+                        select(FbReel.id)
+                        .where(FbReel.page_id == page.id)
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    is None
+                )
 
                 if not video_path_str or not video_path.is_file():
                     reel_obj = db.get(FbReel, it.reel_id) if it.reel_id is not None else None
@@ -1654,6 +1719,129 @@ async def run_campaign_by_id(
                         caption_used = it.caption_used
                         comment_text = it.comment_text
                         content_item_id = it.content_item_id
+
+            # ---- First-post Auto-Set Page Avatar from video preview frame (new Pages only) ----
+            update_avatar_fn = getattr(pub, "update_page_avatar", None)
+            if should_set_avatar and callable(update_avatar_fn) and video_path.is_file():
+                rt.activity = "setting_avatar"
+                rt.active_item_id = item_id
+                rt.stage_label = f"Đang cắt frame preview & đặt Avatar cho Page mới ({page_name})..."
+                rt.message = f"Đặt Avatar Page mới từ frame preview video ({page_name})"
+                rt.started_at = _utcnow()
+                rt.estimated_total_seconds = 6.0
+                rt.reported_percent = 20
+                rt.reported_remaining_seconds = 5.0
+                rt.wait_until = None
+                rt.wait_total_seconds = None
+
+                tmp_avatar_path: Path | None = None
+                avatar_ok = False
+                avatar_err_msg: str | None = None
+                try:
+                    cfg_app = get_settings()
+                    tmp_avatar_path = await asyncio.to_thread(
+                        extract_video_avatar_frame,
+                        video_path,
+                        cfg_app.resolved_thumbs_dir,
+                        cfg_app.ffmpeg_path,
+                        crop_mode=avatar_crop_mode,
+                    )
+                    rt.reported_percent = 55
+                    rt.stage_label = f"Đang tải ảnh Avatar lên Fanpage {page_name}..."
+
+                    for a_idx, a_cand in enumerate(candidates):
+                        a_tid = int(a_cand["token_id"])
+                        a_tname = str(a_cand["token_name"])
+                        a_ptoken = str(a_cand["page_token"])
+                        if a_tid in locked_token_ids_this_run:
+                            continue
+                        if meta_rate_guard.get_cooldown(a_ptoken) is not None:
+                            locked_token_ids_this_run.add(a_tid)
+                            continue
+                        try:
+                            new_avatar_url = await update_avatar_fn(a_ptoken, fb_page_id, tmp_avatar_path)
+                            avatar_ok = True
+                            avatar_err_msg = None
+                            rt.reported_percent = 100
+                            rt.reported_remaining_seconds = 0.0
+                            with session_factory() as db:
+                                now_av = _utcnow()
+                                p_row = db.get(FbPage, page_id)
+                                if p_row is not None:
+                                    p_row.avatar_auto_set_at = now_av
+                                    if isinstance(new_avatar_url, str) and new_avatar_url.strip():
+                                        p_row.avatar_url = new_avatar_url.strip()
+                                    p_row.updated_at = now_av
+                                it_av = db.get(AutoPostItem, item_id)
+                                if it_av is not None:
+                                    it_av.avatar_updated = True
+                                    it_av.avatar_error = None
+                                    it_av.updated_at = now_av
+                                db.commit()
+                            break
+                        except MetaGraphError as exc:
+                            err_short = exc.format_short()
+                            avatar_err_msg = f"Đổi Avatar thất bại ({a_tname}): {err_short}"
+                            if should_halt_campaign(exc):
+                                with session_factory() as db:
+                                    tok = db.get(FbToken, a_tid)
+                                    if tok is not None:
+                                        tok.is_locked = True
+                                        tok.status = "locked"
+                                        tok.locked_at = _utcnow()
+                                        tok.lock_source = "autopost"
+                                        tok.lock_reason = f"Lỗi đổi Avatar Page: {err_short}"
+                                        tok.last_error = err_short
+                                    db.commit()
+                                locked_token_ids_this_run.add(a_tid)
+                                if a_idx + 1 < len(candidates):
+                                    continue
+                            # Non-fatal avatar error (e.g. #100 / #200 missing metadata scope) -> keep token active and continue publishing Reel
+                            break
+                        except Exception as exc:
+                            avatar_err_msg = f"Lỗi đổi Avatar Page: {exc}"
+                            break
+                except Exception as exc:
+                    avatar_err_msg = f"Lỗi cắt frame preview làm Avatar: {exc}"
+                finally:
+                    if tmp_avatar_path is not None:
+                        try:
+                            tmp_avatar_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+                if not avatar_ok and avatar_err_msg:
+                    with session_factory() as db:
+                        it_av = db.get(AutoPostItem, item_id)
+                        if it_av is not None:
+                            it_av.avatar_error = avatar_err_msg
+                            it_av.updated_at = _utcnow()
+                            db.commit()
+
+                # Wait after setting avatar before publishing the first Reel
+                if avatar_ok and not skip_delays and avatar_delay_max > 0:
+                    av_wait = random.uniform(avatar_delay_min, avatar_delay_max)
+                    if av_wait > 0:
+                        now_aw = _utcnow()
+                        rt.activity = "delay_avatar"
+                        rt.active_item_id = item_id
+                        rt.stage_label = f"Đã đổi Avatar {page_name} · nghỉ chờ trước khi đăng bài đầu tiên"
+                        rt.message = f"Nghỉ chờ sau khi đổi Avatar ({page_name})"
+                        rt.started_at = now_aw
+                        rt.wait_until = now_aw + timedelta(seconds=av_wait)
+                        rt.wait_total_seconds = av_wait
+                        rt.reported_percent = None
+                        rt.reported_remaining_seconds = None
+                        sleep_res = await _interruptible_sleep(campaign_id, av_wait, session_factory)
+                        if sleep_res != "completed":
+                            with session_factory() as db:
+                                it_av = db.get(AutoPostItem, item_id)
+                                if it_av is not None and it_av.status == "uploading":
+                                    it_av.status = "pending" if sleep_res == "paused" else "skipped"
+                                    if sleep_res == "cancelled":
+                                        it_av.error_message = "Chiến dịch đã bị hủy bởi người dùng."
+                                    db.commit()
+                            return
 
             # ---- Try publishing across priority-ordered candidate tokens (#1 Primary -> #2 -> #3 Backup) ----
             pub_res = None

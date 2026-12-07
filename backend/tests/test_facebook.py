@@ -37,8 +37,10 @@ class FakeMetaGraphClient:
         self.sync_errors: dict[str, MetaGraphError] = {}
         self.post_errors: dict[str, MetaGraphError] = {}
         self.insights_errors: dict[str, MetaGraphError] = {}
+        self.rename_errors: dict[str, MetaGraphError] = {}
         self.published_calls: list[dict[str, Any]] = []
         self.deleted_posts: list[str] = []
+        self.rename_calls: list[dict[str, Any]] = []
 
     async def fetch_system_user(self, token: str) -> MetaSystemUser:
         if token in self.sync_errors:
@@ -100,6 +102,20 @@ class FakeMetaGraphClient:
                 }
             ],
         )
+
+    async def rename_page(
+        self, page_access_token: str, fb_page_id: str, new_name: str
+    ) -> bool:
+        if fb_page_id in self.rename_errors:
+            raise self.rename_errors[fb_page_id]
+        self.rename_calls.append(
+            {
+                "page_access_token": page_access_token,
+                "fb_page_id": fb_page_id,
+                "new_name": new_name,
+            }
+        )
+        return True
 
 
 def _make_test_client(fake_graph: FakeMetaGraphClient):
@@ -516,5 +532,105 @@ def test_page_token_priority_ordering_and_promote_primary() -> None:
                 (t3["id"], 1, "Chính"),
                 (t1["id"], 2, "Dự phòng #2"),
             ]
+    finally:
+        _clear_overrides()
+
+
+def test_bulk_page_rename_job_success_and_non_fatal_meta_error() -> None:
+    fake = FakeMetaGraphClient()
+    tok = "EAA_RENAME_TOKEN_000111222"
+    fake.users[tok] = MetaSystemUser(id="su_ren", name="SU Rename")
+    fake.pages_by_token[tok] = _make_pages("ren", [1, 2, 3])
+
+    client, SessionLocal = _make_test_client(fake)
+    try:
+        with client:
+            t_res = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Rename", "access_token": tok},
+            )
+            assert t_res.status_code == 201
+            token_id = t_res.json()["token"]["id"]
+
+            ov = client.get("/api/v1/facebook/pages").json()
+            pages = sorted(ov["pages"], key=lambda p: p["fb_page_id"])
+            assert len(pages) == 3
+
+            # 1. Successful bulk rename with sequential template names
+            r1 = client.post(
+                "/api/v1/facebook/pages/rename-jobs?inline=true",
+                json={
+                    "template_prefix": "Dramatic Encounters",
+                    "start_number": 1361,
+                    "step": 1,
+                    "delay_min_seconds": 0,
+                    "delay_max_seconds": 0,
+                    "items": [
+                        {"page_id": pages[0]["id"], "new_name": "Dramatic Encounters 1361"},
+                        {"page_id": pages[1]["id"], "new_name": "Dramatic Encounters 1362"},
+                        {"page_id": pages[2]["id"], "new_name": "Dramatic Encounters 1363"},
+                    ],
+                },
+            )
+            assert r1.status_code == 202, r1.text
+            job1 = r1.json()
+            assert job1["status"] == "completed"
+            assert job1["succeeded_pages"] == 3
+            assert job1["failed_pages"] == 0
+            assert [c["new_name"] for c in fake.rename_calls] == [
+                "Dramatic Encounters 1361",
+                "Dramatic Encounters 1362",
+                "Dramatic Encounters 1363",
+            ]
+
+            ov_after = client.get("/api/v1/facebook/pages").json()
+            names_by_fb = {p["fb_page_id"]: p["name"] for p in ov_after["pages"]}
+            assert names_by_fb == {
+                "pg_1": "Dramatic Encounters 1361",
+                "pg_2": "Dramatic Encounters 1362",
+                "pg_3": "Dramatic Encounters 1363",
+            }
+
+            latest = client.get("/api/v1/facebook/pages/rename-jobs/latest").json()
+            assert latest["id"] == job1["id"]
+
+            # 2. Non-fatal Meta #100 on pg_2 -> marks pg_2 failed, keeps token unlocked, continues pg_3
+            fake.rename_errors["pg_2"] = MetaGraphError(
+                "(#100) Tried accessing nonexisting field (name) on node type (Page)",
+                code=100,
+                status_code=400,
+            )
+            r2 = client.post(
+                "/api/v1/facebook/pages/rename-jobs?inline=true",
+                json={
+                    "template_prefix": "Story World",
+                    "start_number": 2001,
+                    "step": 1,
+                    "delay_min_seconds": 0,
+                    "delay_max_seconds": 0,
+                    "items": [
+                        {"page_id": pages[0]["id"], "new_name": "Story World 2001"},
+                        {"page_id": pages[1]["id"], "new_name": "Story World 2002"},
+                        {"page_id": pages[2]["id"], "new_name": "Story World 2003"},
+                    ],
+                },
+            )
+            assert r2.status_code == 202, r2.text
+            job2 = r2.json()
+            assert job2["status"] == "partial"
+            assert job2["succeeded_pages"] == 2
+            assert job2["failed_pages"] == 1
+            res_by_fb = {it["fb_page_id"]: it for it in job2["results"]}
+            assert res_by_fb["pg_1"]["status"] == "succeeded"
+            assert res_by_fb["pg_2"]["status"] == "failed"
+            assert res_by_fb["pg_2"]["error_code"] == 100
+            assert "Graph API" in (res_by_fb["pg_2"]["error_message"] or "")
+            assert res_by_fb["pg_3"]["status"] == "succeeded"
+
+            with SessionLocal() as db:
+                tok_row = db.get(FbToken, token_id)
+                assert tok_row is not None and tok_row.is_locked is False
+                pg2_row = db.execute(select(FbPage).where(FbPage.fb_page_id == "pg_2")).scalar_one()
+                assert pg2_row.name == "Dramatic Encounters 1362"
     finally:
         _clear_overrides()

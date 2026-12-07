@@ -259,6 +259,7 @@ class PageMasterOut(BaseModel):
     name: str
     category: str | None = None
     avatar_url: str | None = None
+    avatar_auto_set_at: datetime | None = None
     followers_count: int = 0
     fan_count: int = 0
     token_count: int
@@ -280,6 +281,56 @@ class PagesOverviewResponse(BaseModel):
     excess_or_duplicate_count: int
     pages_with_locked_tokens: int
     pages: list[PageMasterOut] = Field(default_factory=list)
+
+
+# --- Bulk Page Rename Jobs ---
+
+
+class PageRenameItemInput(BaseModel):
+    page_id: int
+    new_name: str = Field(..., min_length=2, max_length=75)
+
+
+class PageRenameJobCreateRequest(BaseModel):
+    items: list[PageRenameItemInput] = Field(..., min_length=1, max_length=200)
+    template_prefix: str | None = Field(default=None, max_length=200)
+    start_number: int | None = None
+    step: int = Field(default=1, ge=1, le=1000)
+    delay_min_seconds: int = Field(default=5, ge=0, le=300)
+    delay_max_seconds: int = Field(default=12, ge=0, le=300)
+
+
+class PageRenameItemResultOut(BaseModel):
+    page_id: int
+    fb_page_id: str
+    old_name: str
+    new_name: str
+    status: Literal["pending", "running", "succeeded", "failed", "skipped"] = "pending"
+    token_used: str | None = None
+    error_code: int | None = None
+    error_message: str | None = None
+
+
+class PageRenameJobOut(BaseModel):
+    id: int
+    status: Literal["pending", "running", "completed", "partial", "failed", "cancelled"]
+    template_prefix: str | None = None
+    start_number: int | None = None
+    step: int = 1
+    delay_min_seconds: int = 5
+    delay_max_seconds: int = 12
+    total_pages: int = 0
+    processed_pages: int = 0
+    succeeded_pages: int = 0
+    failed_pages: int = 0
+    skipped_pages: int = 0
+    current_page_name: str | None = None
+    error_summary: str | None = None
+    results: list[PageRenameItemResultOut] = Field(default_factory=list)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
 # --- BM Read-Only Directory & Local Exclusion (Independent Tab) ---

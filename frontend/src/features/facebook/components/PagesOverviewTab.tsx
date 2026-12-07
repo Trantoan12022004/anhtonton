@@ -5,12 +5,15 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ImageIcon,
   Lock,
+  Pencil,
   Search,
   ShieldCheck,
 } from "lucide-react";
 import { fetchPagesOverview, updatePageTokenPriorities } from "../api";
 import type { PageMasterItem } from "../types";
+import { BulkRenamePagesModal } from "./BulkRenamePagesModal";
 
 type StatusFilter = "all" | "has_backup" | "single_token" | "has_locked";
 
@@ -19,6 +22,8 @@ export function PagesOverviewTab() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [renameTargetPages, setRenameTargetPages] = useState<PageMasterItem[] | null>(null);
 
   const overviewQuery = useQuery({
     queryKey: ["fb-pages-overview", search],
@@ -64,6 +69,29 @@ export function PagesOverviewTab() {
     }
     return allPages;
   }, [allPages, statusFilter]);
+
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedPages = useMemo(
+    () => allPages.filter((p) => selectedIdSet.has(p.id)),
+    [allPages, selectedIdSet],
+  );
+  const allVisibleSelected =
+    filteredPages.length > 0 && filteredPages.every((p) => selectedIdSet.has(p.id));
+
+  const toggleSelectPage = (pageId: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(pageId) ? prev.filter((id) => id !== pageId) : [...prev, pageId],
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(filteredPages.map((p) => p.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredPages.map((p) => p.id)])));
+    }
+  };
 
   const moveToken = (page: PageMasterItem, index: number, delta: -1 | 1) => {
     const target = index + delta;
@@ -123,6 +151,31 @@ export function PagesOverviewTab() {
         </p>
       </div>
 
+      {selectedPages.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-4 py-2.5 text-xs">
+          <span className="font-medium text-indigo-200">
+            Đã chọn <strong className="text-white">{selectedPages.length}</strong> Fanpage
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setRenameTargetPages(selectedPages)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              Đổi tên Page ({selectedPages.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+            >
+              Bỏ chọn
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
         {overviewQuery.isLoading ? (
           <div className="p-6 text-sm text-zinc-400">Đang tổng hợp danh sách Fanpage...</div>
@@ -135,20 +188,42 @@ export function PagesOverviewTab() {
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
+                  <th className="w-10 px-3 py-3 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllVisible}
+                      title="Chọn tất cả Fanpage đang hiển thị"
+                      className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 accent-indigo-500"
+                    />
+                  </th>
                   <th className="px-4 py-3 font-medium">Fanpage</th>
                   <th className="px-4 py-3 font-medium">Followers</th>
                   <th className="px-4 py-3 font-medium">Trạng thái Token</th>
                   <th className="px-4 py-3 font-medium">
                     Thứ tự ưu tiên Token (#1 Chính → #2, #3 Dự phòng)
                   </th>
+                  <th className="px-3 py-3 text-right font-medium">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
                 {filteredPages.map((page) => {
                   const hasActive = page.active_token_count >= 1;
                   const hasBackup = page.active_token_count >= 2;
+                  const isSelected = selectedIdSet.has(page.id);
                   return (
-                    <tr key={page.id} className="hover:bg-zinc-900/80">
+                    <tr
+                      key={page.id}
+                      className={isSelected ? "bg-indigo-500/10 hover:bg-indigo-500/15" : "hover:bg-zinc-900/80"}
+                    >
+                      <td className="px-3 py-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectPage(page.id)}
+                          className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 accent-indigo-500"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-2.5">
                           {page.avatar_url ? (
@@ -163,7 +238,18 @@ export function PagesOverviewTab() {
                             </div>
                           )}
                           <div>
-                            <div className="font-medium text-zinc-100">{page.name}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-zinc-100">{page.name}</span>
+                              {page.avatar_auto_set_at && (
+                                <span
+                                  title={`Đã tự đặt Avatar từ frame preview lúc ${new Date(page.avatar_auto_set_at).toLocaleString("vi-VN")}`}
+                                  className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                                >
+                                  <ImageIcon className="h-2.5 w-2.5" />
+                                  Auto Avatar
+                                </span>
+                              )}
+                            </div>
                             <div className="font-mono text-[11px] text-zinc-500">
                               {page.fb_page_id}
                               {page.category ? ` · ${page.category}` : ""}
@@ -250,6 +336,18 @@ export function PagesOverviewTab() {
                           ))}
                         </div>
                       </td>
+
+                      <td className="px-3 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setRenameTargetPages([page])}
+                          title="Đổi tên Fanpage này"
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 hover:text-indigo-200"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Đổi tên
+                        </button>
+                      </td>
                     </tr>
                   );
                 })}
@@ -258,6 +356,16 @@ export function PagesOverviewTab() {
           </div>
         )}
       </div>
+
+      {renameTargetPages && (
+        <BulkRenamePagesModal
+          pages={renameTargetPages}
+          onClose={() => setRenameTargetPages(null)}
+          onCompleted={() => {
+            setSelectedIds([]);
+          }}
+        />
+      )}
     </div>
   );
 }

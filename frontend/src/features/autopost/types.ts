@@ -1,4 +1,5 @@
 export type AutoPostMode = "normal" | "repost" | "top_views";
+export type AvatarCropMode = "square_center" | "original_frame";
 export type CampaignStatus =
   | "scheduled"
   | "queued"
@@ -15,16 +16,20 @@ export type RuntimeActivityType =
   | "queued"
   | "paused"
   | "downloading"
+  | "setting_avatar"
   | "publishing"
   | "commenting"
+  | "delay_avatar"
   | "delay_post"
   | "delay_comment"
   | "delay_hourly_quota";
 export type ItemActivePhase =
   | "idle"
   | "downloading"
+  | "setting_avatar"
   | "publishing"
   | "commenting"
+  | "waiting_avatar"
   | "waiting_post"
   | "waiting_comment"
   | "waiting_quota";
@@ -39,6 +44,10 @@ export interface AutoPostSettings {
   comment_delay_min_seconds: number;
   comment_delay_max_seconds: number;
   max_posts_per_token_per_hour: number;
+  auto_set_avatar_on_first_post: boolean;
+  avatar_crop_mode: AvatarCropMode;
+  avatar_delay_min_seconds: number;
+  avatar_delay_max_seconds: number;
   updated_at: string;
 }
 
@@ -52,6 +61,10 @@ export interface AutoPostSettingsUpdatePayload {
   comment_delay_min_seconds?: number;
   comment_delay_max_seconds?: number;
   max_posts_per_token_per_hour?: number;
+  auto_set_avatar_on_first_post?: boolean;
+  avatar_crop_mode?: AvatarCropMode;
+  avatar_delay_min_seconds?: number;
+  avatar_delay_max_seconds?: number;
 }
 
 export interface AutoPostTokenGroup {
@@ -293,6 +306,8 @@ export interface AutoPostItem {
   permalink_url: string | null;
   comment_id: string | null;
   comment_error: string | null;
+  avatar_updated: boolean;
+  avatar_error: string | null;
   error_type: AutoPostErrorType;
   error_message: string | null;
   published_at: string | null;

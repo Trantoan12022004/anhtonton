@@ -234,6 +234,39 @@ class MetaGraphClient:
         )
         return bool(payload.get("success", True))
 
+    async def rename_page(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        new_name: str,
+    ) -> dict[str, Any]:
+        """Request a Facebook Page name update via Meta Graph API (requires pages_manage_metadata)."""
+        cleaned = (new_name or "").strip()
+        if not cleaned:
+            raise MetaGraphError("Tên Fanpage mới không được để trống.")
+        return await self._request(
+            "POST",
+            f"{self.base_url}/{fb_page_id}",
+            page_access_token,
+            data={"name": cleaned},
+        )
+
+    async def fetch_page_picture_url(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+    ) -> str | None:
+        """Fetch the latest 128x128 profile picture URL for a Facebook Page."""
+        payload = await self._request(
+            "GET",
+            f"{self.base_url}/{fb_page_id}",
+            page_access_token,
+            params={"fields": "picture.width(128).height(128){url}"},
+        )
+        pic = (payload.get("picture") or {}).get("data") or {}
+        url = pic.get("url")
+        return str(url).strip() if isinstance(url, str) and url.strip() else None
+
     async def probe_page_insights(self, page_access_token: str, fb_page_id: str) -> MetaInsightsProbe:
         metrics_tested: list[str] = []
         samples: list[dict[str, Any]] = []

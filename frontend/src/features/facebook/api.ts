@@ -7,6 +7,8 @@ import type {
   FbTokenItem,
   GroupSyncResponse,
   PageMasterItem,
+  PageRenameJob,
+  PageRenameJobCreatePayload,
   PagesOverviewResponse,
   TokenBatchVerifyPayload,
   TokenBatchVerifyResponse,
@@ -157,6 +159,24 @@ export function fetchPagesOverview(params: {
     query.set("search", params.search.trim());
   }
   return apiGet<PagesOverviewResponse>(`/facebook/pages?${query.toString()}`);
+}
+
+export function startPageRenameJob(
+  payload: PageRenameJobCreatePayload,
+): Promise<PageRenameJob> {
+  return apiPost<PageRenameJob>("/facebook/pages/rename-jobs", payload);
+}
+
+export function fetchPageRenameJob(jobId: number): Promise<PageRenameJob> {
+  return apiGet<PageRenameJob>(`/facebook/pages/rename-jobs/${jobId}`);
+}
+
+export function fetchLatestPageRenameJob(): Promise<PageRenameJob | null> {
+  return apiGet<PageRenameJob | null>("/facebook/pages/rename-jobs/latest");
+}
+
+export function cancelPageRenameJob(jobId: number): Promise<PageRenameJob> {
+  return apiPost<PageRenameJob>(`/facebook/pages/rename-jobs/${jobId}/cancel`);
 }
 
 // --- Business Manager Read-Only Directory & Local Exclusion ---

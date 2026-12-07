@@ -350,6 +350,60 @@ class MetaReelsPublisher:
             raise last_exc
         raise MetaGraphError("Không thể đăng bình luận đầu tiên sau 2 lần thử.")
 
+    async def update_page_avatar(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        image_path: Path,
+    ) -> str | None:
+        """Upload a local JPEG/PNG image as the Facebook Page profile picture via Graph API."""
+        if not image_path.is_file():
+            raise MetaGraphError(f"Không tìm thấy file ảnh Avatar trên ổ đĩa: {image_path}")
+        image_bytes = await asyncio.to_thread(image_path.read_bytes)
+        if not image_bytes:
+            raise MetaGraphError("File ảnh Avatar rỗng (0 bytes).")
+
+        ensure_token_ready(page_access_token)
+        client = self._get_client()
+        auth_headers = {"Authorization": f"Bearer {page_access_token}"}
+
+        try:
+            resp = await client.post(
+                f"{self.base_url}/{fb_page_id}/picture",
+                headers=auth_headers,
+                files={"source": (image_path.name or "avatar.jpg", image_bytes, "image/jpeg")},
+            )
+        except httpx.TimeoutException as exc:
+            raise MetaGraphError("Timeout khi tải ảnh đại diện Fanpage lên Meta.") from exc
+        except httpx.HTTPError as exc:
+            raise MetaGraphError(f"Lỗi mạng khi đổi ảnh đại diện Fanpage: {exc}") from exc
+
+        inspect_response_usage(page_access_token, resp.headers)
+        try:
+            data = self._parse(resp)
+        except MetaGraphError as exc:
+            record_meta_error(page_access_token, exc)
+            raise
+
+        if data.get("success") is False:
+            raise MetaGraphError(f"Meta từ chối cập nhật ảnh đại diện Fanpage: {data}")
+
+        # Best-effort fetch updated avatar URL so local UI refreshes immediately
+        try:
+            r_pic = await client.get(
+                f"{self.base_url}/{fb_page_id}",
+                headers=auth_headers,
+                params={"fields": "picture.width(128).height(128){url}"},
+            )
+            inspect_response_usage(page_access_token, r_pic.headers)
+            pic_data = self._parse(r_pic)
+            pic_url = ((pic_data.get("picture") or {}).get("data") or {}).get("url")
+            if isinstance(pic_url, str) and pic_url.strip():
+                return pic_url.strip()
+        except Exception:
+            pass
+        return None
+
 
 def get_reels_publisher() -> MetaReelsPublisher:
     return MetaReelsPublisher()
