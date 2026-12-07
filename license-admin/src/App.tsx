@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ClipboardList,
+  Film,
   LogOut,
   Package,
   RefreshCw,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import { fetchAdminDashboard } from "./api/adminApi";
 import { AuditLogView } from "./components/AuditLogView";
+import { AutoReelsLogsView } from "./components/AutoReelsLogsView";
 import { DashboardStats, type StatFilterKey } from "./components/DashboardStats";
 import { LicenseTable } from "./components/LicenseTable";
 import { LoginScreen } from "./components/LoginScreen";
@@ -39,7 +41,7 @@ function loadSavedCreds(): AdminCredentials | null {
 
 export function App() {
   const [creds, setCreds] = useState<AdminCredentials | null>(() => loadSavedCreds());
-  const [tab, setTab] = useState<"licenses" | "plans" | "logs">("licenses");
+  const [tab, setTab] = useState<"licenses" | "autoreels" | "plans" | "logs">("licenses");
   const [filterKey, setFilterKey] = useState<StatFilterKey>("all");
   const [licenses, setLicenses] = useState<AdminLicenseRecord[]>([]);
   const [plans, setPlans] = useState<AdminPlanItem[]>([]);
@@ -184,6 +186,18 @@ export function App() {
           </button>
           <button
             type="button"
+            onClick={() => setTab("autoreels")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+              tab === "autoreels"
+                ? "bg-emerald-600/20 text-emerald-200"
+                : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+            }`}
+          >
+            <Film className="h-4 w-4" />
+            Nguồn Reels (AutoReels)
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("plans")}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
               tab === "plans"
@@ -214,6 +228,11 @@ export function App() {
             licenses={licenses}
             filterKey={filterKey}
             onRefresh={() => loadDashboard(creds)}
+            onBanner={(tone, text) => setBanner({ tone, text })}
+          />
+        ) : tab === "autoreels" ? (
+          <AutoReelsLogsView
+            creds={creds}
             onBanner={(tone, text) => setBanner({ tone, text })}
           />
         ) : tab === "plans" ? (

@@ -193,6 +193,52 @@ function appendRowsBatch_(sheet, rows) {
   sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
 }
 
+function listAvailableAutoReelsDates_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheets = ss.getSheets();
+  const dates = [];
+  for (let i = 0; i < sheets.length; i++) {
+    const name = String(sheets[i].getName() || "").trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(name)) {
+      dates.push(name);
+    }
+  }
+  dates.sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  return dates;
+}
+
+function readAutoReelsSheetRows_(sheet, sheetKey, maxRows) {
+  if (!sheet) return [];
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  const limit = Math.max(1, Number(maxRows) || 1000);
+  const startRow = Math.max(2, lastRow - limit + 1);
+  const numRows = lastRow - startRow + 1;
+  const values = sheet
+    .getRange(startRow, 1, numRows, AUTOREELS_HEADERS.length)
+    .getDisplayValues();
+  const items = [];
+  for (let i = values.length - 1; i >= 0; i--) {
+    const r = values[i];
+    const url = String(r[2] || "").trim();
+    if (!url) continue;
+    items.push({
+      row_id: sheetKey + "-" + String(startRow + i),
+      timestamp_vn: String(r[0] || "").trim(),
+      date_vn: String(r[1] || "").trim(),
+      reels_url: url,
+      pipeline_mode: String(r[3] || "full_auto").trim(),
+      user_name: String(r[4] || "").trim(),
+      contact: String(r[5] || "").trim(),
+      machine_id: String(r[6] || "").trim(),
+      device_name: String(r[7] || "").trim(),
+      app_version: String(r[8] || "").trim(),
+      job_id: String(r[9] || "").trim(),
+    });
+  }
+  return items;
+}
+
 function verifyAdminPasscode_(provided) {
   const configured = String(ADMIN_PASSCODE || "").trim();
   if (!configured) return false;
@@ -679,6 +725,35 @@ function doPost(e) {
         licenses: listAllLicenses_(),
         plans: listAllPlans_(),
         audit_logs: listRecentAuditLogs_(120),
+      });
+    }
+
+    if (action === "admin_autoreels_logs") {
+      const requestedDate = String(body.date || "").trim();
+      const maxRows = Math.min(2000, Math.max(50, Number(body.limit) || 1000));
+      const availableDates = listAvailableAutoReelsDates_();
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+      let selectedDate = requestedDate;
+      if (!selectedDate) {
+        selectedDate = availableDates.length > 0 ? availableDates[0] : "all";
+      }
+
+      let items = [];
+      if (selectedDate === "all") {
+        const allSheet = ss.getSheetByName(AUTOREELS_ALL_SHEET);
+        items = readAutoReelsSheetRows_(allSheet, "all", maxRows);
+      } else {
+        const daySheet = ss.getSheetByName(selectedDate);
+        items = readAutoReelsSheetRows_(daySheet, selectedDate, maxRows);
+      }
+
+      return jsonOut_({
+        ok: true,
+        server_time: serverTime,
+        selected_date: selectedDate,
+        available_dates: availableDates,
+        items: items,
       });
     }
 

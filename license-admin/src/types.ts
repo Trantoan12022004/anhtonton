@@ -60,3 +60,25 @@ export interface AdminCredentials {
   sheetUrl: string;
   passcode: string;
 }
+
+export interface AutoReelsLogEntry {
+  row_id: string;
+  timestamp_vn: string;
+  date_vn: string;
+  reels_url: string;
+  pipeline_mode: string;
+  user_name: string;
+  contact: string;
+  machine_id: string;
+  device_name: string;
+  app_version: string;
+  job_id: string;
+}
+
+export interface AdminAutoReelsLogsResponse {
+  ok: boolean;
+  server_time: string;
+  selected_date: string;
+  available_dates: string[];
+  items: AutoReelsLogEntry[];
+}

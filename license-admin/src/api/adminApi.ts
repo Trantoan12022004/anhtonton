@@ -1,4 +1,5 @@
 import type {
+  AdminAutoReelsLogsResponse,
   AdminCredentials,
   AdminDashboardResponse,
   AdminLicenseRecord,
@@ -141,5 +142,16 @@ export function savePlan(
     action: "admin_save_plan",
     admin_passcode: creds.passcode,
     plan,
+  });
+}
+
+export function fetchAdminAutoReelsLogs(
+  creds: AdminCredentials,
+  date?: string,
+): Promise<AdminAutoReelsLogsResponse> {
+  return postAppsScript<AdminAutoReelsLogsResponse>(creds.sheetUrl, {
+    action: "admin_autoreels_logs",
+    admin_passcode: creds.passcode,
+    date: date || "",
   });
 }
