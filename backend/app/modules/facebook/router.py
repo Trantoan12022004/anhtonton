@@ -1,12 +1,14 @@
+import asyncio
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.modules.facebook import bm_service, service
+from app.modules.facebook import assign_service, bm_service, service
 from app.modules.facebook.bm_client import MetaBmClient, get_bm_client
 from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 from app.modules.facebook.schemas import (
+    AssignableCatalogResponse,
     BmConnectionCreate,
     BmConnectionOut,
     BmConnectionUpdate,
@@ -16,6 +18,10 @@ from app.modules.facebook.schemas import (
     BmSyncResponse,
     BmSystemUserOut,
     GroupSyncResponse,
+    PageAssignExecuteRequest,
+    PageAssignJobOut,
+    PageAssignPreviewRequest,
+    PageAssignPreviewResponse,
     PageMasterOut,
     PageRenameJobCreateRequest,
     PageRenameJobOut,
@@ -41,6 +47,7 @@ from app.modules.facebook.schemas import (
 )
 
 router = APIRouter(prefix="/facebook", tags=["Facebook Pages & Tokens"])
+_background_tasks: set[asyncio.Task] = set()
 
 
 # --- Groups ---
@@ -250,6 +257,90 @@ def get_page_rename_job(job_id: int, db: Session = Depends(get_db)) -> PageRenam
 @router.post("/pages/rename-jobs/{job_id}/cancel", response_model=PageRenameJobOut)
 def post_cancel_page_rename_job(job_id: int, db: Session = Depends(get_db)) -> PageRenameJobOut:
     return service.cancel_page_rename_job(db, job_id)
+
+
+# --- Safe Bulk Page Assign to Token ---
+
+
+@router.get("/pages/assign/catalog", response_model=AssignableCatalogResponse)
+def get_assignable_pages_catalog(
+    bm_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> AssignableCatalogResponse:
+    return assign_service.list_assignable_catalog(db, bm_id=bm_id, search=search)
+
+
+@router.post("/pages/assign/preview", response_model=PageAssignPreviewResponse)
+def post_assign_pages_preview(
+    payload: PageAssignPreviewRequest, db: Session = Depends(get_db)
+) -> PageAssignPreviewResponse:
+    return assign_service.build_assign_preview(db, payload)
+
+
+@router.post(
+    "/pages/assign",
+    response_model=PageAssignJobOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_assign_pages(
+    payload: PageAssignExecuteRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    bm_client: MetaBmClient = Depends(get_bm_client),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> PageAssignJobOut:
+    job, target_pairs, tasks = assign_service.create_assign_job(db, payload)
+    job_id = job.id
+
+    if inline:
+        from sqlalchemy.orm import sessionmaker
+
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await assign_service.run_assign_job_by_id(
+            job_id,
+            target_pairs,
+            tasks,
+            bm_client,
+            graph_client,
+            pace_preset=payload.pace_preset,
+            auto_sync_tokens=payload.auto_sync_tokens,
+            session_factory=inline_factory,
+            skip_delays=True,
+        )
+        db.expire_all()
+        return assign_service.get_assign_job(db, job_id)
+
+    task = asyncio.create_task(
+        assign_service.run_assign_job_by_id(
+            job_id,
+            target_pairs,
+            tasks,
+            bm_client,
+            graph_client,
+            pace_preset=payload.pace_preset,
+            auto_sync_tokens=payload.auto_sync_tokens,
+        )
+    )
+    assign_service.register_assign_task(job_id, task)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return assign_service.get_assign_job(db, job_id)
+
+
+@router.get("/pages/assign/jobs/latest", response_model=PageAssignJobOut | None)
+def get_latest_assign_job(db: Session = Depends(get_db)) -> PageAssignJobOut | None:
+    return assign_service.get_latest_assign_job(db)
+
+
+@router.get("/pages/assign/jobs/{job_id}", response_model=PageAssignJobOut)
+def get_assign_job(job_id: int, db: Session = Depends(get_db)) -> PageAssignJobOut:
+    return assign_service.get_assign_job(db, job_id)
+
+
+@router.post("/pages/assign/jobs/{job_id}/cancel", response_model=PageAssignJobOut)
+def post_cancel_assign_job(job_id: int, db: Session = Depends(get_db)) -> PageAssignJobOut:
+    return assign_service.cancel_assign_job(db, job_id)
 
 
 # --- Business Manager Read-Only Directory & Local Exclusion ---

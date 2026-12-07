@@ -849,3 +849,195 @@ def test_detach_pages_meta_and_local_with_bm_admin_and_circuit_breaker() -> None
     finally:
         app.dependency_overrides.clear()
         reset_guard_state()
+
+
+def test_detach_pages_with_remove_from_bm_and_non_fatal_ig_error() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import get_bm_client
+    from app.modules.facebook.graph_client import MetaGraphError
+    from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
+
+    reset_guard_state()
+
+    class TwoPageGraphSetup(FakeGraphForSetup):
+        def __init__(self) -> None:
+            self.pages = [
+                MetaManagedPage(
+                    fb_page_id="4001",
+                    name="Page Owned IG",
+                    access_token="ptok_4001",
+                    followers_count=5000,
+                    fan_count=4500,
+                    tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+                ),
+                MetaManagedPage(
+                    fb_page_id="4002",
+                    name="Page Client Clean",
+                    access_token="ptok_4002",
+                    followers_count=3000,
+                    fan_count=2800,
+                    tasks=["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+                ),
+            ]
+
+    class FakeBmRemoveClient:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str]] = []
+
+        async def remove_page_assigned_user(
+            self,
+            admin_token: str,
+            fb_page_id: str,
+            system_user_id: str,
+            *,
+            business_id: str | None = None,
+        ):
+            self.events.append(("unassign", fb_page_id))
+            return True, UsageSnapshot(max_pct=10.0, call_count=10.0)
+
+        async def remove_page_from_business(
+            self,
+            admin_token: str,
+            business_id: str,
+            fb_page_id: str,
+        ):
+            self.events.append(("bm_remove", fb_page_id))
+            if fb_page_id == "4001":
+                raise MetaGraphError(
+                    "This Page can't be removed because it's already linked to an Instagram business profile.",
+                    code=42001,
+                    status_code=400,
+                )
+            return True, UsageSnapshot(max_pct=15.0, call_count=15.0)
+
+    fake_setup = TwoPageGraphSetup()
+    fake_analytics = FakeAnalyticsClient()
+    fake_bm = FakeBmRemoveClient()
+    client, SessionLocal = _build_client(fake_setup, fake_analytics)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+
+    try:
+        with client:
+            tok = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Tok BM Remove", "access_token": "EAA_BM_RM_TOKEN_8801"},
+            ).json()["token"]
+            su_id = tok["fb_user_id"]
+
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Remove Test",
+                    business_id="777000111",
+                    business_name="BM Remove Test",
+                    admin_fb_user_id="admin_su_rm",
+                    admin_fb_user_name="Admin RM",
+                    admin_role="ADMIN",
+                    token_hash=hash_secret("EAA_ADMIN_RM_SECRET"),
+                    encrypted_token=encrypt_secret("EAA_ADMIN_RM_SECRET"),
+                    masked_token="EAA_...CRET",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id=su_id,
+                        name="SU 8801",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json=_json.dumps(["4001", "4002"]),
+                    )
+                )
+                db.add(
+                    FbBmPage(
+                        bm_id=bm.id,
+                        fb_page_id="4001",
+                        name="Page Owned IG",
+                        ownership_type="owned",
+                        assigned_users_json=_json.dumps([{"user_id": su_id, "tasks": ["MANAGE"]}]),
+                    )
+                )
+                db.add(
+                    FbBmPage(
+                        bm_id=bm.id,
+                        fb_page_id="4002",
+                        name="Page Client Clean",
+                        ownership_type="client",
+                        assigned_users_json=_json.dumps([{"user_id": su_id, "tasks": ["MANAGE"]}]),
+                    )
+                )
+                db.commit()
+
+            pages = sorted(
+                client.get("/api/v1/analytics/pages").json()["pages"],
+                key=lambda p: p["fb_page_id"],
+            )
+            p_ids = [p["id"] for p in pages]
+
+            # 1. Preview exposes BM metadata & owned count
+            prev = client.post("/api/v1/analytics/pages/detach/preview", json={"page_ids": p_ids}).json()
+            assert prev["bm_removable_pages_count"] == 2
+            assert prev["bm_owned_pages_count"] == 1
+            by_fb = {p["fb_page_id"]: p for p in prev["pages"]}
+            assert by_fb["4001"]["bm_ownership_type"] == "owned"
+            assert by_fb["4002"]["bm_ownership_type"] == "client"
+            assert by_fb["4001"]["business_id"] == "777000111"
+
+            # 2. Validation rejects local_only + remove_from_bm=True
+            bad = client.post(
+                "/api/v1/analytics/pages/detach?inline=true",
+                json={"page_ids": p_ids, "mode": "local_only", "remove_from_bm": True},
+            )
+            assert bad.status_code == 400
+
+            # 3. Execute meta_and_local + remove_from_bm=True
+            res = client.post(
+                "/api/v1/analytics/pages/detach?inline=true",
+                json={
+                    "page_ids": p_ids,
+                    "mode": "meta_and_local",
+                    "remove_from_bm": True,
+                    "pace_preset": "safe",
+                    "purge_orphan_pages": True,
+                },
+            )
+            assert res.status_code == 202, res.text
+            job = res.json()
+            assert job["remove_from_bm"] is True
+            assert job["total_items"] == 4
+            assert job["succeeded_items"] == 3  # 4001 unassign, 4002 unassign, 4002 bm_remove
+            assert job["failed_items"] == 1     # 4001 bm_remove (#42001)
+            assert job["skipped_items"] == 0    # #42001 did NOT trip Circuit Breaker!
+
+            # Order per page: unassign -> bm_remove
+            assert fake_bm.events == [
+                ("unassign", "4002"),
+                ("bm_remove", "4002"),
+                ("unassign", "4001"),
+                ("bm_remove", "4001"),
+            ] or fake_bm.events == [
+                ("unassign", "4001"),
+                ("bm_remove", "4001"),
+                ("unassign", "4002"),
+                ("bm_remove", "4002"),
+            ]
+
+            bm_results = {r["fb_page_id"]: r for r in job["results"] if r["action_type"] == "bm_remove"}
+            assert bm_results["4001"]["status"] == "failed"
+            assert bm_results["4001"]["error_code"] == 42001
+            assert bm_results["4001"]["business_id"] == "777000111"
+            assert "Instagram" in bm_results["4001"]["message"]
+            assert bm_results["4002"]["status"] == "succeeded"
+            assert bm_results["4002"]["bm_removed"] is True
+
+            # Local BM cache purged 4002 (succeeded), kept 4001 (failed BM remove)
+            with SessionLocal() as db:
+                rem_bm_pages = [p.fb_page_id for p in db.execute(select(FbBmPage)).scalars().all()]
+                assert rem_bm_pages == ["4001"]
+    finally:
+        app.dependency_overrides.clear()
+        reset_guard_state()

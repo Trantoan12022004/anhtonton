@@ -34,7 +34,10 @@ from app.modules.facebook.models import (
     FbToken,
     FbTokenPage,
 )
-from app.modules.facebook.service import detach_page_link_locally
+from app.modules.facebook.service import (
+    detach_page_link_locally,
+    remove_bm_page_from_local_cache,
+)
 
 DETACH_MAX_PAIRS_PER_JOB = 50
 DETACH_PACE_DELAYS: dict[str, tuple[float, float]] = {
@@ -110,6 +113,72 @@ def build_bm_resolution_maps(
             bm_by_page_id[bp.fb_page_id] = conn
 
     return bm_by_su_id, bm_by_page_id
+
+
+def build_bm_page_ownership_map(db: Session) -> dict[str, str]:
+    """Return fb_page_id -> ownership_type ('owned' | 'client') for active BM Admin connections."""
+    active_bm_ids = (
+        db.execute(
+            select(FbBmConnection.id)
+            .where(FbBmConnection.is_locked.is_(False))
+            .order_by(FbBmConnection.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    if not active_bm_ids:
+        return {}
+    ownership_by_pid: dict[str, str] = {}
+    for bp in (
+        db.execute(select(FbBmPage).where(FbBmPage.bm_id.in_(list(active_bm_ids)))).scalars().all()
+    ):
+        if bp.fb_page_id and bp.fb_page_id not in ownership_by_pid:
+            ownership_by_pid[bp.fb_page_id] = (bp.ownership_type or "owned").lower()
+    return ownership_by_pid
+
+
+def _resolve_bm_for_page(
+    page: FbPage,
+    bm_by_su_id: dict[str, FbBmConnection],
+    bm_by_page_id: dict[str, FbBmConnection],
+) -> FbBmConnection | None:
+    if page.fb_page_id in bm_by_page_id:
+        return bm_by_page_id[page.fb_page_id]
+    for lnk in sorted(
+        [l for l in (page.token_links or []) if l.token is not None],
+        key=lambda l: (int(l.priority or 1), l.id),
+    ):
+        su_id = (lnk.token.fb_user_id or "").strip()
+        if su_id and su_id in bm_by_su_id:
+            return bm_by_su_id[su_id]
+    return None
+
+
+def _format_bm_remove_error(exc: MetaGraphError) -> str:
+    msg_low = (exc.message or "").lower()
+    if exc.code == 42001 or "instagram" in msg_low:
+        return (
+            "Meta chặn gỡ khỏi BM (#42001): Page đang liên kết Instagram Business. "
+            "Hãy ngắt kết nối Instagram rồi thử lại hoặc bấm 'Mở Business Settings'."
+        )
+    if exc.code == 3996 or "does not belong" in msg_low:
+        return "Page này không còn thuộc Business Manager trên Meta (#3996)."
+    if exc.code == 415 or "two-factor" in msg_low or "2fa" in msg_low:
+        return (
+            "Meta yêu cầu xác thực 2FA (#415) để gỡ Page khỏi BM. "
+            "Hãy bấm 'Mở Business Settings' để gỡ trực tiếp."
+        )
+    if "primary" in msg_low:
+        return (
+            "Meta chặn gỡ: Page này đang là Primary Page (Page chính) của BM. "
+            "Hãy đổi Primary Page trong Business Settings trước khi gỡ."
+        )
+    if exc.code in {100, 200, 3}:
+        return (
+            f"Meta hạn chế gỡ Page dạng Owned qua API ({exc.format_short()}). "
+            "Hãy bấm 'Mở Business Settings' để Admin người thật gỡ tay."
+        )
+    return f"Lỗi gỡ Page khỏi BM: {exc.format_short()}"
 
 
 def resolve_remote_unassign_authority(
@@ -206,6 +275,7 @@ def build_detach_preview(db: Session, page_ids: list[int]) -> PageDetachPreviewR
         )
 
     bm_by_su_id, bm_by_page_id = build_bm_resolution_maps(db)
+    bm_ownership_map = build_bm_page_ownership_map(db)
 
     active_autopost_page_ids = set(
         db.execute(
@@ -226,9 +296,18 @@ def build_detach_preview(db: Session, page_ids: list[int]) -> PageDetachPreviewR
     token_agg: dict[int, dict[str, Any]] = {}
     total_pairs = 0
     remote_supported_pairs = 0
+    bm_removable_pages_count = 0
+    bm_owned_pages_count = 0
 
     for p in pages:
         linked = build_linked_tokens_for_page(p, bm_by_su_id, bm_by_page_id)
+        bm_conn = _resolve_bm_for_page(p, bm_by_su_id, bm_by_page_id)
+        ownership = bm_ownership_map.get(p.fb_page_id)
+        can_remove_bm = bm_conn is not None
+        if can_remove_bm:
+            bm_removable_pages_count += 1
+            if ownership == "owned":
+                bm_owned_pages_count += 1
         preview_pages.append(
             PageDetachPreviewPageOut(
                 page_id=p.id,
@@ -236,6 +315,11 @@ def build_detach_preview(db: Session, page_ids: list[int]) -> PageDetachPreviewR
                 page_name=p.name,
                 avatar_url=p.avatar_url,
                 has_active_autopost=(p.id in active_autopost_page_ids),
+                bm_conn_id=bm_conn.id if bm_conn is not None else None,
+                business_id=bm_conn.business_id if bm_conn is not None else None,
+                bm_name=bm_conn.name if bm_conn is not None else None,
+                bm_ownership_type=ownership,
+                can_remove_from_bm=can_remove_bm,
                 linked_tokens=linked,
             )
         )
@@ -296,6 +380,8 @@ def build_detach_preview(db: Session, page_ids: list[int]) -> PageDetachPreviewR
         total_pairs=total_pairs,
         remote_supported_pairs=remote_supported_pairs,
         local_only_pairs=local_only_pairs,
+        bm_removable_pages_count=bm_removable_pages_count,
+        bm_owned_pages_count=bm_owned_pages_count,
         max_pairs_per_job=DETACH_MAX_PAIRS_PER_JOB,
         exceeds_batch_limit=exceeds,
         estimated_seconds_safe=_estimate_duration_seconds(remote_supported_pairs, "safe"),
@@ -317,6 +403,7 @@ def _serialize_detach_job(job: FbPageDetachJob) -> PageDetachJobOut:
     return PageDetachJobOut(
         id=job.id,
         mode=job.mode,
+        remove_from_bm=bool(getattr(job, "remove_from_bm", False)),
         pace_preset=job.pace_preset,
         status=job.status,
         total_items=job.total_items,
@@ -381,8 +468,17 @@ def create_detach_job(
             detail="Đang có 1 tiến trình gỡ Page khỏi Token chạy nền. Vui lòng đợi xong hoặc bấm Dừng khẩn cấp trước.",
         )
 
+    if payload.remove_from_bm and payload.mode != "meta_and_local":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tùy chọn 'Gỡ luôn Page khỏi BM' chỉ dùng được ở chế độ Gỡ thật trên Meta BM + App.",
+        )
+
     unique_page_ids = list(dict.fromkeys(payload.page_ids))
-    filter_token_ids = set(payload.token_ids) if payload.token_ids else None
+    # When removing from BM, always detach ALL linked tokens of each selected Page first
+    filter_token_ids = (
+        None if payload.remove_from_bm else (set(payload.token_ids) if payload.token_ids else None)
+    )
 
     pages = (
         db.execute(
@@ -420,6 +516,7 @@ def create_detach_job(
             )
             target_pairs.append(
                 {
+                    "action_type": "token_unassign",
                     "page_id": p.id,
                     "fb_page_id": p.fb_page_id,
                     "page_name": p.name,
@@ -434,6 +531,25 @@ def create_detach_job(
                 }
             )
 
+        if payload.remove_from_bm:
+            bm_conn = _resolve_bm_for_page(p, bm_by_su_id, bm_by_page_id)
+            target_pairs.append(
+                {
+                    "action_type": "bm_remove",
+                    "page_id": p.id,
+                    "fb_page_id": p.fb_page_id,
+                    "page_name": p.name,
+                    "token_id": None,
+                    "token_name": f"BM: {bm_conn.name}" if bm_conn is not None else "Business Manager",
+                    "fb_user_id": None,
+                    "can_remote": bm_conn is not None,
+                    "remote_via": f"BM Admin: {bm_conn.name}" if bm_conn is not None else None,
+                    "bm_conn_id": bm_conn.id if bm_conn is not None else None,
+                    "business_id": bm_conn.business_id if bm_conn is not None else None,
+                    "use_self_token": False,
+                }
+            )
+
     if not target_pairs:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -444,13 +560,14 @@ def create_detach_job(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                f"Chế độ gỡ thật trên Meta giới hạn tối đa {DETACH_MAX_PAIRS_PER_JOB} lượt (Page–Token) mỗi lần "
-                f"để tránh bị Meta đánh dấu spam (bạn đang chọn {len(target_pairs)} lượt). Hãy chia thành nhiều đợt nhỏ."
+                f"Chế độ gỡ thật trên Meta giới hạn tối đa {DETACH_MAX_PAIRS_PER_JOB} lệnh mỗi lần "
+                f"để tránh bị Meta đánh dấu spam (bạn đang chọn {len(target_pairs)} lệnh). Hãy chia thành nhiều đợt nhỏ."
             ),
         )
 
     job = FbPageDetachJob(
         mode=payload.mode,
+        remove_from_bm=bool(payload.remove_from_bm),
         pace_preset=payload.pace_preset,
         status="pending",
         total_items=len(target_pairs),
@@ -507,7 +624,11 @@ async def run_detach_job_by_id(
 
             # Pre-load encrypted admin/self tokens once so worker never queries secrets repeatedly
             bm_ids = {int(sp["bm_conn_id"]) for sp in target_pairs if sp.get("bm_conn_id") is not None}
-            tok_ids = {int(sp["token_id"]) for sp in target_pairs if sp.get("use_self_token")}
+            tok_ids = {
+                int(sp["token_id"])
+                for sp in target_pairs
+                if sp.get("use_self_token") and sp.get("token_id") is not None
+            }
             bm_raw_tokens: dict[int, str] = {}
             if bm_ids:
                 for conn in db.execute(select(FbBmConnection).where(FbBmConnection.id.in_(bm_ids))).scalars().all():
@@ -518,25 +639,31 @@ async def run_detach_job_by_id(
                     self_raw_tokens[tok.id] = decrypt_secret(tok.encrypted_token)
 
         for spec in target_pairs:
+            action_type = str(spec.get("action_type") or "token_unassign")
             page_id = int(spec["page_id"])
             fb_page_id = str(spec["fb_page_id"])
             page_name = str(spec["page_name"])
-            token_id = int(spec["token_id"])
+            token_id = int(spec["token_id"]) if spec.get("token_id") is not None else None
             token_name = str(spec["token_name"])
             fb_user_id = spec.get("fb_user_id")
+            business_id = spec.get("business_id")
 
             # Check user cancel
             if cancel_ev.is_set():
                 results.append(
                     {
+                        "action_type": action_type,
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "skipped",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": False,
+                        "error_code": None,
                         "via": None,
                         "message": "Đã dừng theo yêu cầu người dùng.",
                     }
@@ -554,14 +681,18 @@ async def run_detach_job_by_id(
             if circuit_breaker_tripped:
                 results.append(
                     {
+                        "action_type": action_type,
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "skipped",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": False,
+                        "error_code": None,
                         "via": None,
                         "message": f"Bỏ qua để bảo vệ BM ({abort_reason or 'Circuit Breaker'}).",
                     }
@@ -581,11 +712,13 @@ async def run_detach_job_by_id(
                 if job_row is None or job_row.status != "running":
                     return
                 job_row.current_page_name = page_name
-                job_row.current_token_name = token_name
+                job_row.current_token_name = (
+                    f"Gỡ khỏi {token_name}" if action_type == "bm_remove" else token_name
+                )
                 db.commit()
 
             # Mode 1: Local-only (0 Meta calls!)
-            if mode == "local_only":
+            if mode == "local_only" and action_type == "token_unassign" and token_id is not None:
                 with session_factory() as db:
                     res_local = detach_page_link_locally(
                         db,
@@ -599,14 +732,18 @@ async def run_detach_job_by_id(
                     )
                     job_row = db.get(FbPageDetachJob, job_id)
                     item_rec = {
+                        "action_type": "token_unassign",
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "succeeded",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": bool(res_local.get("page_purged")),
+                        "error_code": None,
                         "via": "Cục bộ (chặn đồng bộ lại)",
                         "message": "Đã gỡ trên App và thêm vào danh sách chặn sync kéo lại.",
                     }
@@ -618,18 +755,188 @@ async def run_detach_job_by_id(
                     db.commit()
                 continue
 
-            # Mode 2: Meta BM + Local (strict sequential with anti-spam pacing)
-            if not spec.get("can_remote") or not fb_user_id:
+            # Mode 2B: Remove Page straight from Meta Business Manager (DELETE /{business_id}/pages)
+            if action_type == "bm_remove":
+                if not spec.get("can_remote") or not business_id or spec.get("bm_conn_id") is None:
+                    results.append(
+                        {
+                            "action_type": "bm_remove",
+                            "page_id": page_id,
+                            "fb_page_id": fb_page_id,
+                            "page_name": page_name,
+                            "token_id": None,
+                            "token_name": token_name,
+                            "business_id": business_id,
+                            "status": "failed",
+                            "remote_removed": False,
+                            "bm_removed": False,
+                            "page_purged": False,
+                            "error_code": None,
+                            "via": None,
+                            "message": (
+                                "Chưa khớp được BM Admin Token cho Page này. "
+                                "Hãy kết nối Admin Token ở tab Token → Quản trị BM rồi quét lại BM."
+                            ),
+                        }
+                    )
+                    with session_factory() as db:
+                        job_row = db.get(FbPageDetachJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += 1
+                            job_row.failed_items += 1
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                            db.commit()
+                    continue
+
+                if meta_calls_done > 0 and not skip_delays:
+                    low, high = DETACH_PACE_DELAYS.get(pace_preset, DETACH_PACE_DELAYS["safe"])
+                    delay = random.uniform(low, high)
+                    if adaptive_slowdown:
+                        delay *= 2.0
+                    if meta_success_count > 0 and meta_success_count % DETACH_BATCH_SIZE == 0:
+                        delay += random.uniform(*DETACH_BATCH_REST_RANGE)
+                    if await _sleep_cancellable(cancel_ev, delay):
+                        results.append(
+                            {
+                                "action_type": "bm_remove",
+                                "page_id": page_id,
+                                "fb_page_id": fb_page_id,
+                                "page_name": page_name,
+                                "token_id": None,
+                                "token_name": token_name,
+                                "business_id": business_id,
+                                "status": "skipped",
+                                "remote_removed": False,
+                                "bm_removed": False,
+                                "page_purged": False,
+                                "error_code": None,
+                                "via": None,
+                                "message": "Đã dừng theo yêu cầu người dùng.",
+                            }
+                        )
+                        with session_factory() as db:
+                            job_row = db.get(FbPageDetachJob, job_id)
+                            if job_row is not None:
+                                job_row.processed_items += 1
+                                job_row.skipped_items += 1
+                                job_row.results_json = json.dumps(results, ensure_ascii=False)
+                                db.commit()
+                        continue
+
+                admin_raw = bm_raw_tokens.get(int(spec["bm_conn_id"]))
+                if not admin_raw:
+                    results.append(
+                        {
+                            "action_type": "bm_remove",
+                            "page_id": page_id,
+                            "fb_page_id": fb_page_id,
+                            "page_name": page_name,
+                            "token_id": None,
+                            "token_name": token_name,
+                            "business_id": business_id,
+                            "status": "failed",
+                            "remote_removed": False,
+                            "bm_removed": False,
+                            "page_purged": False,
+                            "error_code": None,
+                            "via": spec.get("remote_via"),
+                            "message": "Không tìm thấy BM Admin Token hợp lệ để gỡ Page khỏi BM.",
+                        }
+                    )
+                    with session_factory() as db:
+                        job_row = db.get(FbPageDetachJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += 1
+                            job_row.failed_items += 1
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                            db.commit()
+                    continue
+
+                meta_calls_done += 1
+                try:
+                    _ok, usage_snap = await bm_client.remove_page_from_business(
+                        admin_raw,
+                        str(business_id),
+                        fb_page_id,
+                    )
+                    if usage_snap.max_pct >= WRITE_USAGE_SLOWDOWN_THRESHOLD_PCT:
+                        adaptive_slowdown = True
+
+                    with session_factory() as db:
+                        remove_bm_page_from_local_cache(db, int(spec["bm_conn_id"]), fb_page_id)
+                        meta_success_count += 1
+                        results.append(
+                            {
+                                "action_type": "bm_remove",
+                                "page_id": page_id,
+                                "fb_page_id": fb_page_id,
+                                "page_name": page_name,
+                                "token_id": None,
+                                "token_name": token_name,
+                                "business_id": str(business_id),
+                                "status": "succeeded",
+                                "remote_removed": True,
+                                "bm_removed": True,
+                                "page_purged": False,
+                                "error_code": None,
+                                "via": spec.get("remote_via"),
+                                "message": f"Đã gỡ thẳng Page khỏi Business Manager ({business_id}) & dọn cache BM.",
+                            }
+                        )
+                        job_row = db.get(FbPageDetachJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += 1
+                            job_row.succeeded_items += 1
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                        db.commit()
+                except MetaGraphError as exc:
+                    err_txt = _format_bm_remove_error(exc)
+                    results.append(
+                        {
+                            "action_type": "bm_remove",
+                            "page_id": page_id,
+                            "fb_page_id": fb_page_id,
+                            "page_name": page_name,
+                            "token_id": None,
+                            "token_name": token_name,
+                            "business_id": str(business_id),
+                            "status": "failed",
+                            "remote_removed": False,
+                            "bm_removed": False,
+                            "page_purged": False,
+                            "error_code": exc.code,
+                            "via": spec.get("remote_via"),
+                            "message": err_txt,
+                        }
+                    )
+                    if is_sync_abort_error(exc):
+                        circuit_breaker_tripped = True
+                        abort_reason = exc.format_short()
+                    with session_factory() as db:
+                        job_row = db.get(FbPageDetachJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += 1
+                            job_row.failed_items += 1
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                            db.commit()
+                continue
+
+            # Mode 2A: Meta BM Token Unassign + Local (strict sequential with anti-spam pacing)
+            if not spec.get("can_remote") or not fb_user_id or token_id is None:
                 results.append(
                     {
+                        "action_type": "token_unassign",
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "failed",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": False,
+                        "error_code": None,
                         "via": None,
                         "message": (
                             "Chưa có BM Admin Token cho System User này. "
@@ -657,14 +964,18 @@ async def run_detach_job_by_id(
                 if await _sleep_cancellable(cancel_ev, delay):
                     results.append(
                         {
+                            "action_type": "token_unassign",
                             "page_id": page_id,
                             "fb_page_id": fb_page_id,
                             "page_name": page_name,
                             "token_id": token_id,
                             "token_name": token_name,
+                            "business_id": business_id,
                             "status": "skipped",
                             "remote_removed": False,
+                            "bm_removed": False,
                             "page_purged": False,
+                            "error_code": None,
                             "via": None,
                             "message": "Đã dừng theo yêu cầu người dùng.",
                         }
@@ -686,14 +997,18 @@ async def run_detach_job_by_id(
             if not admin_raw:
                 results.append(
                     {
+                        "action_type": "token_unassign",
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "failed",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": False,
+                        "error_code": None,
                         "via": spec.get("remote_via"),
                         "message": "Không tìm thấy BM Admin Token hợp lệ để thực thi lệnh gỡ.",
                     }
@@ -732,14 +1047,18 @@ async def run_detach_job_by_id(
                     meta_success_count += 1
                     results.append(
                         {
+                            "action_type": "token_unassign",
                             "page_id": page_id,
                             "fb_page_id": fb_page_id,
                             "page_name": page_name,
                             "token_id": token_id,
                             "token_name": token_name,
+                            "business_id": business_id,
                             "status": "succeeded",
                             "remote_removed": True,
+                            "bm_removed": False,
                             "page_purged": bool(res_local.get("page_purged")),
+                            "error_code": None,
                             "via": spec.get("remote_via"),
                             "message": "Đã gỡ Page khỏi System User trên Meta BM & dọn liên kết trên App.",
                         }
@@ -754,14 +1073,18 @@ async def run_detach_job_by_id(
                 err_txt = exc.format_short()
                 results.append(
                     {
+                        "action_type": "token_unassign",
                         "page_id": page_id,
                         "fb_page_id": fb_page_id,
                         "page_name": page_name,
                         "token_id": token_id,
                         "token_name": token_name,
+                        "business_id": business_id,
                         "status": "failed",
                         "remote_removed": False,
+                        "bm_removed": False,
                         "page_purged": False,
+                        "error_code": exc.code,
                         "via": spec.get("remote_via"),
                         "message": err_txt,
                     }

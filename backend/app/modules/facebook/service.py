@@ -440,6 +440,95 @@ def detach_page_link_locally(
     }
 
 
+def remove_bm_page_from_local_cache(db: Session, bm_conn_id: int | None, fb_page_id: str) -> bool:
+    """Remove a Page from local BM Admin Center cache (FbBmPage & FbBmSystemUser) after BM removal."""
+    pid = (fb_page_id or "").strip()
+    if not pid:
+        return False
+
+    page_stmt = select(FbBmPage).where(FbBmPage.fb_page_id == pid)
+    su_stmt = select(FbBmSystemUser)
+    if bm_conn_id is not None:
+        page_stmt = page_stmt.where(FbBmPage.bm_id == bm_conn_id)
+        su_stmt = su_stmt.where(FbBmSystemUser.bm_id == bm_conn_id)
+
+    removed_any = False
+    for bp in db.execute(page_stmt).scalars().all():
+        db.delete(bp)
+        removed_any = True
+
+    for bsu in db.execute(su_stmt).scalars().all():
+        cur_pids = _loads_str_list(bsu.assigned_page_ids_json)
+        if pid in cur_pids:
+            bsu.assigned_page_ids_json = json.dumps([p for p in cur_pids if p != pid])
+
+    db.flush()
+    return removed_any
+
+
+def add_bm_page_assignment_to_local_cache(
+    db: Session,
+    bm_conn_id: int | None,
+    fb_page_id: str,
+    su_id: str,
+    tasks: list[str],
+) -> None:
+    """Update local BM Admin Center cache immediately after POST /{page_id}/assigned_users succeeds."""
+    pid = (fb_page_id or "").strip()
+    uid = (su_id or "").strip()
+    if not pid or not uid:
+        return
+
+    su_stmt = select(FbBmSystemUser).where(FbBmSystemUser.fb_system_user_id == uid)
+    page_stmt = select(FbBmPage).where(FbBmPage.fb_page_id == pid)
+    if bm_conn_id is not None:
+        su_stmt = su_stmt.where(FbBmSystemUser.bm_id == bm_conn_id)
+        page_stmt = page_stmt.where(FbBmPage.bm_id == bm_conn_id)
+
+    for bsu in db.execute(su_stmt).scalars().all():
+        cur_pids = _loads_str_list(bsu.assigned_page_ids_json)
+        if pid not in cur_pids:
+            cur_pids.append(pid)
+            bsu.assigned_page_ids_json = json.dumps(cur_pids)
+
+    clean_tasks = [str(t).strip().upper() for t in tasks if str(t).strip()]
+    for bp in db.execute(page_stmt).scalars().all():
+        try:
+            raw_au = json.loads(bp.assigned_users_json or "[]")
+        except json.JSONDecodeError:
+            raw_au = []
+        if not isinstance(raw_au, list):
+            raw_au = []
+        updated = False
+        for item in raw_au:
+            if isinstance(item, dict) and str(item.get("user_id") or "") == uid:
+                item["tasks"] = clean_tasks
+                updated = True
+                break
+        if not updated:
+            raw_au.append({"user_id": uid, "tasks": clean_tasks})
+        bp.assigned_users_json = json.dumps(raw_au, ensure_ascii=False)
+    db.flush()
+
+
+def clear_token_page_exclusion(db: Session, token_id: int, fb_page_id: str) -> bool:
+    """Remove local sync exclusion for (token_id, fb_page_id) when user explicitly re-assigns a Page."""
+    pid = (fb_page_id or "").strip()
+    if not pid:
+        return False
+    existing = db.execute(
+        select(FbTokenPageExclusion).where(
+            FbTokenPageExclusion.token_id == token_id,
+            FbTokenPageExclusion.fb_page_id == pid,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        return False
+    db.delete(existing)
+    db.flush()
+    return True
+
+
 # --- Tokens & Page Sync ---
 
 

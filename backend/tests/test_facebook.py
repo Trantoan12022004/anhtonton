@@ -634,3 +634,192 @@ def test_bulk_page_rename_job_success_and_non_fatal_meta_error() -> None:
                 assert pg2_row.name == "Dramatic Encounters 1362"
     finally:
         _clear_overrides()
+
+
+def test_assign_pages_to_token_catalog_preview_execute_sync_and_circuit_breaker() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import get_bm_client
+    from app.modules.facebook.models import (
+        FbBmConnection,
+        FbBmPage,
+        FbBmSystemUser,
+        FbTokenPageExclusion,
+    )
+
+    reset_guard_state()
+    fake = FakeMetaGraphClient()
+    tok = "EAA_ASSIGN_TOKEN_000111222"
+    fake.users[tok] = MetaSystemUser(id="su_assign_1", name="SU Assign 1")
+    fake.pages_by_token[tok] = _make_pages("asg", [1])  # Initially only pg_1
+
+    class FakeBmAssignClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.fail_on_pid: str | None = None
+
+        async def assign_page_user(
+            self,
+            admin_token: str,
+            fb_page_id: str,
+            system_user_id: str,
+            *,
+            business_id: str | None = None,
+            tasks: list[str] | None = None,
+        ):
+            self.calls.append(
+                {
+                    "admin_token": admin_token,
+                    "fb_page_id": fb_page_id,
+                    "system_user_id": system_user_id,
+                    "business_id": business_id,
+                    "tasks": list(tasks or []),
+                }
+            )
+            if self.fail_on_pid and fb_page_id == self.fail_on_pid:
+                raise MetaGraphError(
+                    "Temporarily blocked going too fast",
+                    code=368,
+                    status_code=400,
+                )
+            # Reflect newly assigned page in Meta /me/accounts so post-job auto-sync picks it up!
+            existing_ids = {p.fb_page_id for p in fake.pages_by_token[tok]}
+            if fb_page_id not in existing_ids:
+                num = int(fb_page_id.split("_")[-1])
+                fake.pages_by_token[tok].append(_make_pages("asg", [num])[0])
+            return True, UsageSnapshot(max_pct=12.0, call_count=12.0)
+
+    fake_bm = FakeBmAssignClient()
+    client, SessionLocal = _make_test_client(fake)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+    try:
+        with client:
+            t_res = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Assign 1", "access_token": tok},
+            )
+            assert t_res.status_code == 201
+            token_id = t_res.json()["token"]["id"]
+
+            # Seed BM Admin with pg_1 (assigned), pg_2 (unassigned + locally excluded), pg_3 (unassigned), pg_4 (unassigned)
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Assign Test",
+                    business_id="888000111",
+                    business_name="BM Assign Test",
+                    admin_fb_user_id="admin_su_asg",
+                    admin_fb_user_name="Admin Assign",
+                    admin_role="ADMIN",
+                    token_hash=hash_secret("EAA_ADMIN_ASG_SECRET"),
+                    encrypted_token=encrypt_secret("EAA_ADMIN_ASG_SECRET"),
+                    masked_token="EAA_...CRET",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id="su_assign_1",
+                        name="SU Assign 1",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json=_json.dumps(["pg_1"]),
+                    )
+                )
+                for n in (1, 2, 3, 4):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"pg_{n}",
+                            name=f"Fanpage {n}",
+                            ownership_type="owned",
+                            followers_count=1000 * n,
+                            assigned_users_json=_json.dumps(
+                                [{"user_id": "su_assign_1", "tasks": ["MANAGE"]}] if n == 1 else []
+                            ),
+                        )
+                    )
+                db.add(
+                    FbTokenPageExclusion(
+                        token_id=token_id,
+                        fb_page_id="pg_2",
+                        page_name="Fanpage 2",
+                        reason="Old local detach",
+                    )
+                )
+                db.commit()
+
+            # 1. Catalog lists all 4 BM pages & Token Assign 1
+            cat = client.get("/api/v1/facebook/pages/assign/catalog").json()
+            assert cat["has_active_bm_admin"] is True
+            assert len(cat["pages"]) == 4
+            assert cat["tokens"][0]["can_remote_assign"] is True
+
+            # 2. Preview for pg_1 (already assigned), pg_2 (new), pg_3 (new)
+            prev = client.post(
+                "/api/v1/facebook/pages/assign/preview",
+                json={"fb_page_ids": ["pg_1", "pg_2", "pg_3"], "token_ids": [token_id]},
+            ).json()
+            assert prev["total_requested_pairs"] == 3
+            assert prev["already_assigned_count"] == 1
+            assert prev["new_pairs_count"] == 2
+            assert prev["remote_supported_count"] == 2
+
+            # 3. Execute inline assign -> skips pg_1, assigns pg_2 & pg_3, clears exclusion, auto-syncs token!
+            r1 = client.post(
+                "/api/v1/facebook/pages/assign?inline=true",
+                json={
+                    "fb_page_ids": ["pg_1", "pg_2", "pg_3"],
+                    "token_ids": [token_id],
+                    "tasks": ["MANAGE", "CREATE_CONTENT", "ANALYZE"],
+                    "pace_preset": "safe",
+                    "auto_sync_tokens": True,
+                },
+            )
+            assert r1.status_code == 202, r1.text
+            job1 = r1.json()
+            assert job1["status"] == "completed"
+            assert job1["succeeded_items"] == 2
+            assert job1["skipped_items"] == 1
+            assert job1["failed_items"] == 0
+            assert [c["fb_page_id"] for c in fake_bm.calls] == ["pg_2", "pg_3"]
+
+            # Post-job auto-sync pulled pg_2 & pg_3 into FbTokenPage + cleared pg_2 exclusion + updated BM cache!
+            ov = client.get("/api/v1/facebook/pages").json()
+            assert {p["fb_page_id"] for p in ov["pages"]} == {"pg_1", "pg_2", "pg_3"}
+            with SessionLocal() as db:
+                assert (
+                    db.execute(
+                        select(FbTokenPageExclusion).where(
+                            FbTokenPageExclusion.token_id == token_id,
+                            FbTokenPageExclusion.fb_page_id == "pg_2",
+                        )
+                    ).scalar_one_or_none()
+                    is None
+                )
+                bsu = db.execute(
+                    select(FbBmSystemUser).where(FbBmSystemUser.fb_system_user_id == "su_assign_1")
+                ).scalar_one()
+                assert set(_json.loads(bsu.assigned_page_ids_json)) == {"pg_1", "pg_2", "pg_3"}
+
+            # 4. Circuit Breaker #368 on pg_4 stops immediately
+            fake_bm.fail_on_pid = "pg_4"
+            r2 = client.post(
+                "/api/v1/facebook/pages/assign?inline=true",
+                json={
+                    "fb_page_ids": ["pg_4", "pg_5"],
+                    "token_ids": [token_id],
+                    "auto_sync_tokens": False,
+                },
+            )
+            assert r2.status_code == 202, r2.text
+            job2 = r2.json()
+            assert job2["failed_items"] == 1
+            assert job2["skipped_items"] == 1
+            assert "circuit breaker" in (job2["error_summary"] or "").lower()
+    finally:
+        _clear_overrides()
+        reset_guard_state()

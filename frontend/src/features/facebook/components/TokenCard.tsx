@@ -13,6 +13,7 @@ import {
   Star,
   Trash2,
   Unlock,
+  UserPlus,
   XCircle,
 } from "lucide-react";
 import { fetchTokenPages, toggleTokenPage } from "../api";
@@ -38,6 +39,7 @@ interface TokenCardProps {
   onToggleSelect: (id: number) => void;
   onPromotePrimary: (tokenId: number) => void;
   onSync: (tokenId: number) => void;
+  onOpenAssignPages?: (tokenId: number) => void;
   onOpenVerify: (token: FbTokenItem, unlockFirst?: boolean) => void;
   onLock: (tokenId: number) => void;
   onUnlockOnly: (tokenId: number) => void;
@@ -52,6 +54,7 @@ export function TokenCard({
   onToggleSelect,
   onPromotePrimary,
   onSync,
+  onOpenAssignPages,
   onOpenVerify,
   onLock,
   onUnlockOnly,
@@ -166,6 +169,17 @@ export function TokenCard({
                   <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
                   Quét Page
                 </button>
+                {onOpenAssignPages && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAssignPages(token.id)}
+                    title="Gán thêm Fanpage từ BM vào System User Token này"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Thêm Page
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onLock(token.id)}

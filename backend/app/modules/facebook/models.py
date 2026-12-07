@@ -273,6 +273,7 @@ class FbPageDetachJob(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # "meta_and_local" | "local_only"
     mode: Mapped[str] = mapped_column(String(24), default="meta_and_local", nullable=False)
+    remove_from_bm: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # "safe" | "ultra_safe"
     pace_preset: Mapped[str] = mapped_column(String(24), default="safe", nullable=False)
     # "pending" | "running" | "completed" | "failed" | "cancelled"
@@ -318,3 +319,28 @@ class FbPageRenameJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+class FbPageAssignJob(Base):
+    """Background job tracking safe sequential assignment of Pages to System User Tokens."""
+
+    __tablename__ = "fb_page_assign_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # "safe" | "ultra_safe"
+    pace_preset: Mapped[str] = mapped_column(String(24), default="safe", nullable=False)
+    tasks_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    # "pending" | "running" | "completed" | "failed" | "cancelled"
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    current_page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_token_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

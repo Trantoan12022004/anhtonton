@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  Building2,
   CheckCircle2,
   Clock,
   KeyRound,
@@ -50,6 +51,7 @@ export function PageDetachModal({
   onConfirm,
 }: PageDetachModalProps) {
   const [mode, setMode] = useState<PageDetachMode>("meta_and_local");
+  const [removeFromBm, setRemoveFromBm] = useState<boolean>(false);
   const [pacePreset, setPacePreset] = useState<PageDetachPace>("safe");
   const [allTokensMode, setAllTokensMode] = useState(true);
   const [selectedTokenIds, setSelectedTokenIds] = useState<number[]>([]);
@@ -63,13 +65,15 @@ export function PageDetachModal({
 
   const preview = previewQuery.data;
 
+  const effectiveRemoveFromBm = mode === "meta_and_local" && removeFromBm;
+
   const activeTokenIdSet = useMemo(() => {
     if (!preview) return new Set<number>();
-    if (allTokensMode) {
+    if (allTokensMode || effectiveRemoveFromBm) {
       return new Set(preview.tokens.map((t) => t.token_id));
     }
     return new Set(selectedTokenIds);
-  }, [preview, allTokensMode, selectedTokenIds]);
+  }, [preview, allTokensMode, effectiveRemoveFromBm, selectedTokenIds]);
 
   const selectionStats = useMemo(() => {
     if (!preview) {
@@ -78,6 +82,9 @@ export function PageDetachModal({
         remotePairs: 0,
         missingBmPairs: 0,
         affectedPages: 0,
+        bmRemovablePages: 0,
+        bmMissingPages: 0,
+        totalMetaOps: 0,
         exceedsLimit: false,
       };
     }
@@ -92,18 +99,28 @@ export function PageDetachModal({
         pageHasMatch = true;
         if (lt.can_remote_unassign) remotePairs += 1;
       }
-      if (pageHasMatch) affectedPages += 1;
+      if (pageHasMatch || effectiveRemoveFromBm) affectedPages += 1;
     }
+    const bmRemovablePages = effectiveRemoveFromBm ? preview.bm_removable_pages_count : 0;
+    const bmMissingPages = effectiveRemoveFromBm
+      ? Math.max(0, preview.pages.length - preview.bm_removable_pages_count)
+      : 0;
+    const totalPlannedOps = totalPairs + (effectiveRemoveFromBm ? preview.pages.length : 0);
+    const totalMetaOps = remotePairs + bmRemovablePages;
     return {
       totalPairs,
       remotePairs,
       missingBmPairs: totalPairs - remotePairs,
       affectedPages,
-      exceedsLimit: totalPairs > preview.max_pairs_per_job,
+      bmRemovablePages,
+      bmMissingPages,
+      totalMetaOps,
+      exceedsLimit: totalPlannedOps > preview.max_pairs_per_job,
     };
-  }, [preview, activeTokenIdSet]);
+  }, [preview, activeTokenIdSet, effectiveRemoveFromBm]);
 
   const toggleTokenId = (tid: number) => {
+    if (effectiveRemoveFromBm) return;
     if (allTokensMode && preview) {
       const next = preview.tokens
         .map((t) => t.token_id)
@@ -120,25 +137,26 @@ export function PageDetachModal({
   const estimatedSecs = useMemo(
     () =>
       mode === "meta_and_local"
-        ? estimateMetaSeconds(selectionStats.remotePairs, pacePreset)
+        ? estimateMetaSeconds(selectionStats.totalMetaOps, pacePreset)
         : 0,
-    [mode, selectionStats.remotePairs, pacePreset],
+    [mode, selectionStats.totalMetaOps, pacePreset],
   );
 
   const canSubmit =
     Boolean(preview) &&
     !isSubmitting &&
-    selectionStats.totalPairs > 0 &&
+    (selectionStats.totalPairs > 0 || effectiveRemoveFromBm) &&
     !(mode === "meta_and_local" && selectionStats.exceedsLimit) &&
-    !(mode === "meta_and_local" && selectionStats.remotePairs === 0);
+    !(mode === "meta_and_local" && selectionStats.totalMetaOps === 0);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
     onConfirm({
       page_ids: pageIds,
-      token_ids: allTokensMode ? null : selectedTokenIds,
+      token_ids: allTokensMode || effectiveRemoveFromBm ? null : selectedTokenIds,
       mode,
+      remove_from_bm: effectiveRemoveFromBm,
       pace_preset: pacePreset,
       purge_orphan_pages: purgeOrphanPages,
       reason: reason.trim() || null,
@@ -208,7 +226,10 @@ export function PageDetachModal({
 
                 <button
                   type="button"
-                  onClick={() => setMode("local_only")}
+                  onClick={() => {
+                    setMode("local_only");
+                    setRemoveFromBm(false);
+                  }}
                   className={`flex flex-col rounded-xl border p-3 text-left transition ${
                     mode === "local_only"
                       ? "border-indigo-500 bg-indigo-500/15 text-white"
@@ -287,7 +308,56 @@ export function PageDetachModal({
 
                 <div className="text-[11px] text-zinc-400">
                   Cơ chế bảo vệ: chạy tuần tự <strong>1 lệnh/lần</strong> (không gọi song song), giới hạn tối đa{" "}
-                  <strong>{preview.max_pairs_per_job} lượt/job</strong>, tự kích hoạt <strong>Circuit Breaker</strong> dừng ngay lập tức nếu Meta báo #368 / #613 / #80001.
+                  <strong>{preview.max_pairs_per_job} lệnh/job</strong>, tự kích hoạt <strong>Circuit Breaker</strong> dừng ngay lập tức nếu Meta báo #368 / #613 / #80001.
+                </div>
+
+                {/* Optional: Remove Page straight from Business Manager */}
+                <div
+                  className={`rounded-xl border p-3 transition ${
+                    removeFromBm
+                      ? "border-rose-500/60 bg-rose-950/30"
+                      : "border-zinc-800 bg-zinc-900/60"
+                  }`}
+                >
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={removeFromBm}
+                      disabled={preview.bm_removable_pages_count === 0}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setRemoveFromBm(checked);
+                        if (checked) {
+                          setAllTokensMode(true);
+                        }
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-rose-500 disabled:opacity-40"
+                    />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold text-rose-200">
+                        <Building2 className="h-3.5 w-3.5 text-rose-400" />
+                        <span>Gỡ luôn Page khỏi Business Manager (BM)</span>
+                        <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                          {preview.bm_removable_pages_count}/{preview.pages.length} Page khớp BM Admin
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-snug text-zinc-400">
+                        {preview.bm_removable_pages_count === 0
+                          ? "Chưa có kết nối BM Admin Token khớp với các Page đã chọn (hãy kết nối ở tab Token → Quản trị BM)."
+                          : "Mặc định tắt để tránh xóa nhầm tài sản BM. Khi bật, hệ thống sẽ gỡ sạch toàn bộ Token đang gắn của từng Page rồi gọi DELETE /{business_id}/pages để gỡ thẳng Page khỏi BM."}
+                      </p>
+                      {removeFromBm && (
+                        <div className="mt-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
+                          <strong>Cảnh báo:</strong> Mọi System User / Token thuộc BM đó sẽ mất quyền trên các Page đã chọn.
+                          {preview.bm_owned_pages_count > 0 && (
+                            <span className="block mt-0.5 text-amber-200">
+                              Có <strong>{preview.bm_owned_pages_count} Page dạng Owned</strong>: nếu Meta chặn gỡ bằng API (Primary Page, gắn Instagram #42001, 2FA #415...), app sẽ giữ Token sống và hiện nút <strong>Mở Business Settings</strong> để bạn gỡ tay 1 click.
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </label>
                 </div>
               </div>
             )}
@@ -301,7 +371,8 @@ export function PageDetachModal({
                 <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-indigo-300">
                   <input
                     type="checkbox"
-                    checked={allTokensMode}
+                    checked={allTokensMode || effectiveRemoveFromBm}
+                    disabled={effectiveRemoveFromBm}
                     onChange={(e) => {
                       const checked = e.target.checked;
                       setAllTokensMode(checked);
@@ -310,7 +381,11 @@ export function PageDetachModal({
                       }
                     }}
                   />
-                  <span>Gỡ khỏi tất cả Token đang gắn</span>
+                  <span>
+                    {effectiveRemoveFromBm
+                      ? "Tự động gỡ sạch tất cả Token (bắt buộc khi gỡ khỏi BM)"
+                      : "Gỡ khỏi tất cả Token đang gắn"}
+                  </span>
                 </label>
               </div>
 
@@ -336,6 +411,7 @@ export function PageDetachModal({
                           <input
                             type="checkbox"
                             checked={checked}
+                            disabled={effectiveRemoveFromBm}
                             onChange={() => toggleTokenId(tok.token_id)}
                           />
                           <div className="min-w-0">
@@ -411,11 +487,18 @@ export function PageDetachModal({
                               Đang chạy AutoPost
                             </span>
                           )}
+                          {p.can_remove_from_bm && (
+                            <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                              BM: {p.bm_name}
+                              {p.bm_ownership_type ? ` (${p.bm_ownership_type === "owned" ? "Owned" : "Client"})` : ""}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-[10px] text-zinc-500">{p.fb_page_id}</div>
                       </div>
                       <span className="shrink-0 text-[10px] text-zinc-400">
                         Gỡ {matchedTokens.length}/{p.linked_tokens.length} Token
+                        {effectiveRemoveFromBm ? (p.can_remove_from_bm ? " + BM" : " (thiếu BM)") : ""}
                       </span>
                     </div>
                   );
@@ -525,7 +608,9 @@ export function PageDetachModal({
                 {isSubmitting
                   ? "Đang khởi tạo..."
                   : mode === "meta_and_local"
-                    ? `Gỡ thật trên Meta BM (${selectionStats.remotePairs} lượt)`
+                    ? effectiveRemoveFromBm
+                      ? `Gỡ khỏi Token + BM (${selectionStats.totalMetaOps} lệnh)`
+                      : `Gỡ thật trên Meta BM (${selectionStats.remotePairs} lượt)`
                     : `Gỡ cục bộ trên App (${selectionStats.totalPairs} lượt)`}
               </button>
             </div>

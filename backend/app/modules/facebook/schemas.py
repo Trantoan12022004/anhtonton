@@ -435,3 +435,116 @@ class BmPagesBulkExcludeRequest(BaseModel):
     fb_page_ids: list[str] = Field(..., min_length=1)
     exclude: bool = True
     reason: str | None = Field(default=None, max_length=300)
+
+
+# --- Safe Bulk Page Assign to Token (POST /{page_id}/assigned_users) ---
+
+
+PageAssignPace = Literal["safe", "ultra_safe"]
+
+
+class AssignablePageOut(BaseModel):
+    fb_page_id: str
+    page_id: int | None = None
+    name: str
+    avatar_url: str | None = None
+    followers_count: int = 0
+    bm_id: int | None = None
+    bm_name: str | None = None
+    business_id: str | None = None
+    ownership_type: str | None = None
+    is_excluded: bool = False
+    linked_token_ids: list[int] = Field(default_factory=list)
+    assigned_su_ids: list[str] = Field(default_factory=list)
+
+
+class AssignableTokenOut(BaseModel):
+    token_id: int
+    token_name: str
+    group_name: str | None = None
+    group_color: str | None = None
+    fb_user_id: str | None = None
+    is_locked: bool = False
+    page_count: int = 0
+    can_remote_assign: bool = False
+    remote_assign_via: str | None = None
+    bm_conn_id: int | None = None
+    business_id: str | None = None
+
+
+class AssignableCatalogResponse(BaseModel):
+    pages: list[AssignablePageOut] = Field(default_factory=list)
+    tokens: list[AssignableTokenOut] = Field(default_factory=list)
+    has_active_bm_admin: bool = False
+
+
+class PageAssignPreviewRequest(BaseModel):
+    fb_page_ids: list[str] = Field(..., min_length=1, max_length=200)
+    token_ids: list[int] = Field(..., min_length=1, max_length=50)
+
+
+class PageAssignPreviewPairOut(BaseModel):
+    fb_page_id: str
+    page_name: str
+    token_id: int
+    token_name: str
+    fb_user_id: str | None = None
+    already_assigned: bool = False
+    can_remote_assign: bool = False
+    remote_assign_via: str | None = None
+    business_id: str | None = None
+
+
+class PageAssignPreviewResponse(BaseModel):
+    pairs: list[PageAssignPreviewPairOut] = Field(default_factory=list)
+    total_requested_pairs: int = 0
+    new_pairs_count: int = 0
+    already_assigned_count: int = 0
+    remote_supported_count: int = 0
+    missing_bm_count: int = 0
+    max_pairs_per_job: int = 50
+    exceeds_batch_limit: bool = False
+    estimated_seconds_safe: int = 0
+    estimated_seconds_ultra_safe: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PageAssignExecuteRequest(BaseModel):
+    fb_page_ids: list[str] = Field(..., min_length=1, max_length=200)
+    token_ids: list[int] = Field(..., min_length=1, max_length=50)
+    tasks: list[str] = Field(
+        default_factory=lambda: ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
+    )
+    pace_preset: PageAssignPace = "safe"
+    auto_sync_tokens: bool = True
+
+
+class PageAssignItemResultOut(BaseModel):
+    fb_page_id: str
+    page_name: str
+    token_id: int
+    token_name: str
+    status: Literal["succeeded", "failed", "skipped"]
+    remote_assigned: bool = False
+    error_code: int | None = None
+    via: str | None = None
+    message: str
+
+
+class PageAssignJobOut(BaseModel):
+    id: int
+    pace_preset: str
+    tasks: list[str] = Field(default_factory=list)
+    status: str
+    total_items: int
+    processed_items: int
+    succeeded_items: int
+    failed_items: int
+    skipped_items: int
+    current_page_name: str | None = None
+    current_token_name: str | None = None
+    results: list[PageAssignItemResultOut] = Field(default_factory=list)
+    error_summary: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime

@@ -272,6 +272,11 @@ class PageDetachPreviewPageOut(BaseModel):
     page_name: str
     avatar_url: str | None = None
     has_active_autopost: bool = False
+    bm_conn_id: int | None = None
+    business_id: str | None = None
+    bm_name: str | None = None
+    bm_ownership_type: str | None = None
+    can_remove_from_bm: bool = False
     linked_tokens: list[PageLinkedTokenOut] = Field(default_factory=list)
 
 
@@ -293,6 +298,8 @@ class PageDetachPreviewResponse(BaseModel):
     total_pairs: int = 0
     remote_supported_pairs: int = 0
     local_only_pairs: int = 0
+    bm_removable_pages_count: int = 0
+    bm_owned_pages_count: int = 0
     max_pairs_per_job: int = 50
     exceeds_batch_limit: bool = False
     estimated_seconds_safe: int = 0
@@ -304,20 +311,25 @@ class PageDetachExecuteRequest(BaseModel):
     page_ids: list[int] = Field(..., min_length=1)
     token_ids: list[int] | None = None
     mode: PageDetachMode = "meta_and_local"
+    remove_from_bm: bool = False
     pace_preset: PageDetachPace = "safe"
     purge_orphan_pages: bool = True
     reason: str | None = Field(default=None, max_length=500)
 
 
 class PageDetachItemResultOut(BaseModel):
+    action_type: Literal["token_unassign", "bm_remove"] = "token_unassign"
     page_id: int
     fb_page_id: str
     page_name: str
-    token_id: int
+    token_id: int | None = None
     token_name: str
+    business_id: str | None = None
     status: Literal["succeeded", "failed", "skipped"]
     remote_removed: bool = False
+    bm_removed: bool = False
     page_purged: bool = False
+    error_code: int | None = None
     via: str | None = None
     message: str
 
@@ -325,6 +337,7 @@ class PageDetachItemResultOut(BaseModel):
 class PageDetachJobOut(BaseModel):
     id: int
     mode: str
+    remove_from_bm: bool = False
     pace_preset: str
     status: str
     total_items: int

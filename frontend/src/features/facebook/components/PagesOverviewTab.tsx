@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -10,20 +10,39 @@ import {
   Pencil,
   Search,
   ShieldCheck,
+  Unlink2,
+  UserPlus,
 } from "lucide-react";
+import {
+  cancelDetachPagesJob,
+  fetchLatestDetachJob,
+  startDetachPagesJob,
+} from "../../analytics/api";
+import { DetachJobBanner } from "../../analytics/components/DetachJobBanner";
+import { PageDetachModal } from "../../analytics/components/PageDetachModal";
 import { fetchPagesOverview, updatePageTokenPriorities } from "../api";
 import type { PageMasterItem } from "../types";
 import { BulkRenamePagesModal } from "./BulkRenamePagesModal";
 
 type StatusFilter = "all" | "has_backup" | "single_token" | "has_locked";
 
-export function PagesOverviewTab() {
+interface PagesOverviewTabProps {
+  onOpenAssignPages?: (fbPageIds: string[]) => void;
+  onNavigateToBmAdmin?: () => void;
+}
+
+export function PagesOverviewTab({
+  onOpenAssignPages,
+  onNavigateToBmAdmin,
+}: PagesOverviewTabProps = {}) {
   const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [renameTargetPages, setRenameTargetPages] = useState<PageMasterItem[] | null>(null);
+  const [detachModalPageIds, setDetachModalPageIds] = useState<number[] | null>(null);
+  const [dismissedDetachJobId, setDismissedDetachJobId] = useState<number | null>(null);
 
   const overviewQuery = useQuery({
     queryKey: ["fb-pages-overview", search],
@@ -33,6 +52,73 @@ export function PagesOverviewTab() {
         search,
       }),
   });
+
+  const latestDetachJobQuery = useQuery({
+    queryKey: ["analytics-latest-detach-job"],
+    queryFn: fetchLatestDetachJob,
+    refetchInterval: (query) => {
+      const job = query.state.data;
+      return job && (job.status === "pending" || job.status === "running") ? 2000 : false;
+    },
+  });
+
+  const prevDetachStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const job = latestDetachJobQuery.data;
+    const cur = job?.status ?? null;
+    if (
+      prevDetachStatusRef.current &&
+      (prevDetachStatusRef.current === "running" || prevDetachStatusRef.current === "pending") &&
+      (cur === "completed" || cur === "failed" || cur === "cancelled")
+    ) {
+      setSelectedIds([]);
+      void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-tokens-count"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-token-pages"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-bm-connections"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-bm-pages"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-bm-system-users"] });
+      void queryClient.invalidateQueries({ queryKey: ["fb-assign-catalog"] });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+      void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
+    }
+    prevDetachStatusRef.current = cur;
+  }, [latestDetachJobQuery.data?.status, latestDetachJobQuery.data?.id, queryClient]);
+
+  const detachMutation = useMutation({
+    mutationFn: startDetachPagesJob,
+    onSuccess: (job) => {
+      setDetachModalPageIds(null);
+      setDismissedDetachJobId(null);
+      setNotice(
+        job.mode === "meta_and_local"
+          ? job.remove_from_bm
+            ? `Đã bắt đầu gỡ ${job.total_items} lệnh (Token + Gỡ khỏi BM) theo nhịp chống spam.`
+            : `Đã bắt đầu gỡ ${job.total_items} lượt (Page–Token) trên Meta BM.`
+          : `Đã bắt đầu gỡ cục bộ ${job.total_items} lượt trên App.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
+    },
+  });
+
+  const cancelDetachMutation = useMutation({
+    mutationFn: cancelDetachPagesJob,
+    onSuccess: () => {
+      setNotice("Đã gửi lệnh dừng khẩn cấp tiến trình gỡ Page.");
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
+    },
+  });
+
+  const latestDetachJob = latestDetachJobQuery.data;
+  const isDetachRunning = Boolean(
+    latestDetachJob && (latestDetachJob.status === "pending" || latestDetachJob.status === "running"),
+  );
+  const showDetachBanner = Boolean(
+    latestDetachJob &&
+      (isDetachRunning || latestDetachJob.id !== dismissedDetachJobId) &&
+      (isDetachRunning || latestDetachJob.processed_items > 0 || latestDetachJob.error_summary),
+  );
 
   const reorderMutation = useMutation({
     mutationFn: ({ pageId, tokenIds }: { pageId: number; tokenIds: number[] }) =>
@@ -121,6 +207,15 @@ export function PagesOverviewTab() {
         </div>
       )}
 
+      {showDetachBanner && latestDetachJob && (
+        <DetachJobBanner
+          job={latestDetachJob}
+          isCancelling={cancelDetachMutation.isPending}
+          onCancel={(jobId) => cancelDetachMutation.mutate(jobId)}
+          onDismiss={(jobId) => setDismissedDetachJobId(jobId)}
+        />
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
@@ -156,7 +251,7 @@ export function PagesOverviewTab() {
           <span className="font-medium text-indigo-200">
             Đã chọn <strong className="text-white">{selectedPages.length}</strong> Fanpage
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setRenameTargetPages(selectedPages)}
@@ -164,6 +259,27 @@ export function PagesOverviewTab() {
             >
               <Pencil className="h-3.5 w-3.5" />
               Đổi tên Page ({selectedPages.length})
+            </button>
+            {onOpenAssignPages && (
+              <button
+                type="button"
+                onClick={() => onOpenAssignPages(selectedPages.map((p) => p.fb_page_id))}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Thêm vào Token ({selectedPages.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                detachMutation.reset();
+                setDetachModalPageIds(selectedPages.map((p) => p.id));
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
+            >
+              <Unlink2 className="h-3.5 w-3.5" />
+              Gỡ khỏi Token / BM ({selectedPages.length})
             </button>
             <button
               type="button"
@@ -338,15 +454,38 @@ export function PagesOverviewTab() {
                       </td>
 
                       <td className="px-3 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setRenameTargetPages([page])}
-                          title="Đổi tên Fanpage này"
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 hover:text-indigo-200"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          Đổi tên
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setRenameTargetPages([page])}
+                            title="Đổi tên Fanpage này"
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 hover:text-indigo-200"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            Đổi tên
+                          </button>
+                          {onOpenAssignPages && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenAssignPages([page.fb_page_id])}
+                              title="Thêm Fanpage này vào Token khác"
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+                            >
+                              <UserPlus className="h-3 w-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              detachMutation.reset();
+                              setDetachModalPageIds([page.id]);
+                            }}
+                            title="Gỡ Fanpage này khỏi Token / BM"
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20"
+                          >
+                            <Unlink2 className="h-3 w-3" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -364,6 +503,17 @@ export function PagesOverviewTab() {
           onCompleted={() => {
             setSelectedIds([]);
           }}
+        />
+      )}
+
+      {detachModalPageIds && (
+        <PageDetachModal
+          pageIds={detachModalPageIds}
+          isSubmitting={detachMutation.isPending}
+          error={detachMutation.error ? (detachMutation.error as Error).message : null}
+          onClose={() => setDetachModalPageIds(null)}
+          onNavigateToTokens={onNavigateToBmAdmin}
+          onConfirm={(payload) => detachMutation.mutate(payload)}
         />
       )}
     </div>

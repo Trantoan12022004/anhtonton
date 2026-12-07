@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2,
@@ -9,19 +9,25 @@ import {
   Plus,
   Search,
   ShieldCheck,
+  UserPlus,
 } from "lucide-react";
 import {
+  cancelAssignPagesJob,
   createToken,
   deleteToken,
+  fetchLatestAssignJob,
   fetchTokens,
   lockToken,
   promoteTokenAsPrimary,
+  startAssignPagesJob,
   syncToken,
   unlockToken,
   verifyToken,
   verifyTokensBatch,
 } from "./api";
 import { AddTokenModal } from "./components/AddTokenModal";
+import { AssignJobBanner } from "./components/AssignJobBanner";
+import { AssignPagesModal } from "./components/AssignPagesModal";
 import { BmAdminTab } from "./components/BmAdminTab";
 import { PagesOverviewTab } from "./components/PagesOverviewTab";
 import { TokenCard } from "./components/TokenCard";
@@ -49,6 +55,12 @@ export function FacebookPagesModule() {
 
   // Modals
   const [addTokenOpen, setAddTokenOpen] = useState(false);
+  const [assignModalCfg, setAssignModalCfg] = useState<{
+    initialFbPageIds?: string[];
+    initialTokenIds?: number[];
+    bmId?: number;
+  } | null>(null);
+  const [dismissedAssignJobId, setDismissedAssignJobId] = useState<number | null>(null);
   const [verifyTarget, setVerifyTarget] = useState<VerifyTarget | null>(null);
   const [singleVerifyResult, setSingleVerifyResult] = useState<TokenVerifyResponse | null>(null);
   const [batchVerifyResult, setBatchVerifyResult] = useState<TokenBatchVerifyResponse | null>(null);
@@ -69,16 +81,75 @@ export function FacebookPagesModule() {
     queryFn: () => fetchTokens(),
   });
 
+  const latestAssignJobQuery = useQuery({
+    queryKey: ["fb-latest-assign-job"],
+    queryFn: fetchLatestAssignJob,
+    refetchInterval: (query) => {
+      const job = query.state.data;
+      return job && (job.status === "pending" || job.status === "running") ? 2000 : false;
+    },
+  });
+
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens-count"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-token-pages"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-bm-connections"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-bm-pages"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-bm-system-users"] });
+    void queryClient.invalidateQueries({ queryKey: ["fb-assign-catalog"] });
     void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-page-groups"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
   };
+
+  const prevAssignStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const job = latestAssignJobQuery.data;
+    const cur = job?.status ?? null;
+    if (
+      prevAssignStatusRef.current &&
+      (prevAssignStatusRef.current === "running" || prevAssignStatusRef.current === "pending") &&
+      (cur === "completed" || cur === "failed" || cur === "cancelled")
+    ) {
+      invalidateAll();
+    }
+    prevAssignStatusRef.current = cur;
+  }, [latestAssignJobQuery.data?.status, latestAssignJobQuery.data?.id]);
+
+  const assignPagesMutation = useMutation({
+    mutationFn: startAssignPagesJob,
+    onSuccess: (job) => {
+      setAssignModalCfg(null);
+      setDismissedAssignJobId(null);
+      setBanner({
+        tone: "ok",
+        text: `Đã bắt đầu thêm Page vào Token (${job.total_items} lượt) trên Meta BM theo nhịp chống spam.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["fb-latest-assign-job"] });
+    },
+  });
+
+  const cancelAssignMutation = useMutation({
+    mutationFn: cancelAssignPagesJob,
+    onSuccess: () => {
+      setBanner({ tone: "warn", text: "Đã gửi lệnh dừng khẩn cấp tiến trình thêm Page vào Token." });
+      void queryClient.invalidateQueries({ queryKey: ["fb-latest-assign-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const latestAssignJob = latestAssignJobQuery.data;
+  const isAssignRunning = Boolean(
+    latestAssignJob && (latestAssignJob.status === "pending" || latestAssignJob.status === "running"),
+  );
+  const showAssignBanner = Boolean(
+    latestAssignJob &&
+      (isAssignRunning || latestAssignJob.id !== dismissedAssignJobId) &&
+      (isAssignRunning || latestAssignJob.processed_items > 0 || latestAssignJob.error_summary),
+  );
 
   const addTokenMutation = useMutation({
     mutationFn: createToken,
@@ -261,6 +332,17 @@ export function FacebookPagesModule() {
           <button
             type="button"
             onClick={() => {
+              assignPagesMutation.reset();
+              setAssignModalCfg({});
+            }}
+            className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2 text-sm font-medium text-emerald-200 hover:bg-emerald-500/25"
+          >
+            <UserPlus className="h-4 w-4" />
+            Thêm Page vào Token
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               addTokenMutation.reset();
               setAddTokenOpen(true);
             }}
@@ -333,10 +415,30 @@ export function FacebookPagesModule() {
         </div>
       )}
 
+      {showAssignBanner && latestAssignJob && (
+        <AssignJobBanner
+          job={latestAssignJob}
+          isCancelling={cancelAssignMutation.isPending}
+          onCancel={(jobId) => cancelAssignMutation.mutate(jobId)}
+          onDismiss={(jobId) => setDismissedAssignJobId(jobId)}
+        />
+      )}
+
       {activeTab === "pages" ? (
-        <PagesOverviewTab />
+        <PagesOverviewTab
+          onOpenAssignPages={(fbPageIds) => {
+            assignPagesMutation.reset();
+            setAssignModalCfg({ initialFbPageIds: fbPageIds });
+          }}
+          onNavigateToBmAdmin={() => setActiveTab("bm_admin")}
+        />
       ) : activeTab === "bm_admin" ? (
-        <BmAdminTab />
+        <BmAdminTab
+          onAssignPagesToToken={(fbPageIds, bmId) => {
+            assignPagesMutation.reset();
+            setAssignModalCfg({ initialFbPageIds: fbPageIds, bmId });
+          }}
+        />
       ) : (
         <div className="space-y-4">
           {/* Quick Status Filter Pills & Search / Batch Verify Toolbar */}
@@ -457,6 +559,10 @@ export function FacebookPagesModule() {
                   onToggleSelect={toggleSelectOne}
                   onPromotePrimary={(tokenId) => promotePrimaryMutation.mutate(tokenId)}
                   onSync={(tokenId) => syncTokenMutation.mutate(tokenId)}
+                  onOpenAssignPages={(tokenId) => {
+                    assignPagesMutation.reset();
+                    setAssignModalCfg({ initialTokenIds: [tokenId] });
+                  }}
                   onOpenVerify={openVerifySingle}
                   onLock={(tokenId) => lockMutation.mutate(tokenId)}
                   onUnlockOnly={(tokenId) => unlockOnlyMutation.mutate(tokenId)}
@@ -479,6 +585,19 @@ export function FacebookPagesModule() {
       )}
 
       {/* Modals */}
+      {assignModalCfg && (
+        <AssignPagesModal
+          initialFbPageIds={assignModalCfg.initialFbPageIds}
+          initialTokenIds={assignModalCfg.initialTokenIds}
+          bmId={assignModalCfg.bmId}
+          isSubmitting={assignPagesMutation.isPending}
+          error={assignPagesMutation.error ? (assignPagesMutation.error as Error).message : null}
+          onClose={() => setAssignModalCfg(null)}
+          onNavigateToBmAdmin={() => setActiveTab("bm_admin")}
+          onConfirm={(payload) => assignPagesMutation.mutate(payload)}
+        />
+      )}
+
       {addTokenOpen && (
         <AddTokenModal
           isSubmitting={addTokenMutation.isPending}

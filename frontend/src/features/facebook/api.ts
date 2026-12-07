@@ -1,11 +1,15 @@
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "../../shared/api/client";
 import type {
+  AssignableCatalogResponse,
   BmConnection,
   BmPageItem,
   BmSyncResponse,
   BmSystemUser,
   FbTokenItem,
   GroupSyncResponse,
+  PageAssignExecutePayload,
+  PageAssignJob,
+  PageAssignPreviewResponse,
   PageMasterItem,
   PageRenameJob,
   PageRenameJobCreatePayload,
@@ -237,4 +241,36 @@ export function bulkSetBmPagesExcluded(
     `/facebook/bm/connections/${bmId}/pages/bulk-exclude`,
     payload,
   );
+}
+
+// --- Safe Bulk Page Assign to Token ---
+
+export function fetchAssignableCatalog(params?: {
+  bmId?: number;
+  search?: string;
+}): Promise<AssignableCatalogResponse> {
+  const qs = new URLSearchParams();
+  if (params?.bmId !== undefined) qs.set("bm_id", String(params.bmId));
+  if (params?.search?.trim()) qs.set("search", params.search.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiGet<AssignableCatalogResponse>(`/facebook/pages/assign/catalog${suffix}`);
+}
+
+export function previewAssignPages(payload: {
+  fb_page_ids: string[];
+  token_ids: number[];
+}): Promise<PageAssignPreviewResponse> {
+  return apiPost<PageAssignPreviewResponse>("/facebook/pages/assign/preview", payload);
+}
+
+export function startAssignPagesJob(payload: PageAssignExecutePayload): Promise<PageAssignJob> {
+  return apiPost<PageAssignJob>("/facebook/pages/assign", payload);
+}
+
+export function fetchLatestAssignJob(): Promise<PageAssignJob | null> {
+  return apiGet<PageAssignJob | null>("/facebook/pages/assign/jobs/latest");
+}
+
+export function cancelAssignPagesJob(jobId: number): Promise<PageAssignJob> {
+  return apiPost<PageAssignJob>(`/facebook/pages/assign/jobs/${jobId}/cancel`);
 }

@@ -216,6 +216,11 @@ export interface PageDetachPreviewPage {
   page_name: string;
   avatar_url: string | null;
   has_active_autopost: boolean;
+  bm_conn_id: number | null;
+  business_id: string | null;
+  bm_name: string | null;
+  bm_ownership_type: string | null;
+  can_remove_from_bm: boolean;
   linked_tokens: PageLinkedToken[];
 }
 
@@ -237,6 +242,8 @@ export interface PageDetachPreviewResponse {
   total_pairs: number;
   remote_supported_pairs: number;
   local_only_pairs: number;
+  bm_removable_pages_count: number;
+  bm_owned_pages_count: number;
   max_pairs_per_job: number;
   exceeds_batch_limit: boolean;
   estimated_seconds_safe: number;
@@ -248,20 +255,25 @@ export interface PageDetachExecutePayload {
   page_ids: number[];
   token_ids?: number[] | null;
   mode: PageDetachMode;
+  remove_from_bm?: boolean;
   pace_preset: PageDetachPace;
   purge_orphan_pages?: boolean;
   reason?: string | null;
 }
 
 export interface PageDetachItemResult {
+  action_type: "token_unassign" | "bm_remove";
   page_id: number;
   fb_page_id: string;
   page_name: string;
-  token_id: number;
+  token_id: number | null;
   token_name: string;
+  business_id: string | null;
   status: "succeeded" | "failed" | "skipped";
   remote_removed: boolean;
+  bm_removed: boolean;
   page_purged: boolean;
+  error_code: number | null;
   via: string | null;
   message: string;
 }
@@ -269,6 +281,7 @@ export interface PageDetachItemResult {
 export interface PageDetachJob {
   id: number;
   mode: PageDetachMode | string;
+  remove_from_bm: boolean;
   pace_preset: PageDetachPace | string;
   status: "pending" | "running" | "completed" | "failed" | "cancelled" | string;
   total_items: number;
