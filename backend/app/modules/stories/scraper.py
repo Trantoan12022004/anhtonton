@@ -8,6 +8,10 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.modules.stories.cms_client import (
+    detect_image_mime_and_ext,
+    looks_like_markup_or_text,
+)
 from app.modules.stories.language import detect_language, translate_batch_to_english
 from app.modules.stories.parsers import (
     ContentElement,
@@ -94,13 +98,26 @@ class StoryHttpFetcher:
             if resp.status_code != 200 or not resp.content:
                 return None
             ctype = (resp.headers.get("content-type") or "").lower()
-            ext = ".jpg"
-            if "png" in ctype or url.lower().endswith(".png"):
-                ext = ".png"
-            elif "webp" in ctype or url.lower().endswith(".webp"):
-                ext = ".webp"
-            elif "gif" in ctype or url.lower().endswith(".gif"):
-                ext = ".gif"
+            detected = detect_image_mime_and_ext(resp.content)
+            if detected is not None:
+                ext = detected[1]
+            else:
+                if (
+                    "text/html" in ctype
+                    or "application/json" in ctype
+                    or "text/plain" in ctype
+                    or looks_like_markup_or_text(resp.content)
+                ):
+                    return None
+                ext = ".jpg"
+                if "png" in ctype or url.lower().endswith(".png"):
+                    ext = ".png"
+                elif "webp" in ctype or url.lower().endswith(".webp"):
+                    ext = ".webp"
+                elif "gif" in ctype or url.lower().endswith(".gif"):
+                    ext = ".gif"
+                elif "avif" in ctype or url.lower().endswith(".avif"):
+                    ext = ".avif"
             dest_dir.mkdir(parents=True, exist_ok=True)
             out = (dest_dir / f"{stem}{ext}").resolve()
             out.write_bytes(resp.content)
