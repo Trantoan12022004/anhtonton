@@ -2696,3 +2696,268 @@ def test_real_feji_admin_client_async_flow_and_put_fallback(tmp_path: Path, monk
     assert ok is True, errs
     assert deleted == 3
     assert len(deleted_ids) == 3
+
+
+def test_prepare_upload_image_and_multipart_webp_bmp_and_invalid(tmp_path: Path) -> None:
+    from PIL import Image
+    from app.modules.stories.cms_client import prepare_upload_image
+    from app.modules.stories.ttc_cms_client import _build_multipart_files
+
+    # 1. Valid WebP cover must ALWAYS report image/webp (even on Windows Python 3.10)
+    webp_bytes = b"RIFF\x20\x00\x00\x00WEBPVP8X\n\x00\x00\x00fakewebpdata"
+    webp_path = tmp_path / "cover.webp"
+    webp_path.write_bytes(webp_bytes)
+    prepared_webp = prepare_upload_image(webp_path)
+    assert prepared_webp == ("cover.webp", webp_bytes, "image/webp")
+    mp = _build_multipart_files(str(webp_path))
+    assert mp["featured_file"][0] == "cover.webp"
+    assert mp["featured_file"][2] == "image/webp"
+
+    # 2. Extension mismatch (WebP bytes stored as .jpg) must normalize filename & MIME to match bytes
+    mismatched_path = tmp_path / "cover.jpg"
+    mismatched_path.write_bytes(webp_bytes)
+    prepared_mismatch = prepare_upload_image(mismatched_path)
+    assert prepared_mismatch == ("cover.webp", webp_bytes, "image/webp")
+
+    # 3. Unsupported image format (BMP) is converted via Pillow into JPEG
+    bmp_path = tmp_path / "cover.bmp"
+    Image.new("RGB", (16, 16), color=(120, 80, 40)).save(bmp_path, format="BMP")
+    prepared_bmp = prepare_upload_image(bmp_path)
+    assert prepared_bmp is not None
+    assert prepared_bmp[0] == "cover.jpg"
+    assert prepared_bmp[2] == "image/jpeg"
+    assert prepared_bmp[1].startswith(b"\xff\xd8\xff")
+
+    # 4. HTML error page disguised as .jpg must be rejected cleanly (None) so callers fall back to remote URL
+    html_fake = tmp_path / "bad_cover.jpg"
+    html_fake.write_bytes(b"<!DOCTYPE html><html><body>403 Forbidden</body></html>")
+    assert prepare_upload_image(html_fake) is None
+    mp_bad = _build_multipart_files(str(html_fake))
+    assert mp_bad["featured_file"] == ("", b"", "application/octet-stream")
+
+
+def test_ttc_studio_webp_cover_mime_and_list_redirect_hosted_cover_reuse(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import re
+    import httpx
+    from app.modules.stories import ttc_studio_client as ttc_studio_mod
+
+    created_rows: list[tuple[int, str, str]] = []
+    create_bodies: list[bytes] = []
+    next_aid = 700
+
+    def _render_list_html() -> str:
+        trs = []
+        for aid, title, slug in reversed(created_rows):
+            trs.append(
+                f'<tr data-yield-article-row="" data-article-id="{aid}">'
+                f'<td><strong>{title}</strong></td>'
+                f'<td><a href="https://dailydramaca.zaply.live/{aid}-{slug}">View</a></td></tr>'
+            )
+        return f"<html><body><table>{''.join(trs)}</table></body></html>"
+
+    def studio_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_aid
+        path = request.url.path
+        if request.method == "GET" and path == "/login":
+            return httpx.Response(200, text='<input name="csrf_token" value="st-login" />')
+        if request.method == "POST" and path == "/login":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "/partner/yield",
+                    "Set-Cookie": "treeiq_session=mock-webp-session; Path=/",
+                },
+            )
+        if request.method == "GET" and path == "/partner/yield":
+            return httpx.Response(200, text=_render_list_html())
+        if request.method == "GET" and path == "/partner/yield/new":
+            return httpx.Response(
+                200,
+                text=(
+                    '<form><input name="csrf_token" value="st-new" />'
+                    '<select name="domain"><option value="34">Site · dailydramaca.zaply.live</option></select></form>'
+                ),
+            )
+        if request.method == "POST" and path == "/partner/yield/create":
+            raw = request.content
+            create_bodies.append(raw)
+            # Mimic live TTC Studio strict check: reject non-empty featured_file with octet-stream!
+            if b'filename="cover.webp"' in raw and b"Content-Type: image/webp" not in raw:
+                return httpx.Response(
+                    400,
+                    text="<html><body>Action not confirmed FEATURED_IMAGE_FILE_TYPE_INVALID</body></html>",
+                )
+            next_aid += 1
+            m_title = re.search(rb'name="title"\r\n\r\n([^\r\n]+)', raw)
+            m_slug = re.search(rb'name="slug"\r\n\r\n([^\r\n]+)', raw)
+            title_s = m_title.group(1).decode("utf-8") if m_title else f"Art {next_aid}"
+            slug_s = m_slug.group(1).decode("utf-8") if m_slug else f"art-{next_aid}"
+            created_rows.append((next_aid, title_s, slug_s))
+            # Mimic real TTC Studio redirect to list page with notice query param
+            return httpx.Response(
+                302,
+                headers={"Location": "/partner/yield?domain=34&notice=Article+created"},
+            )
+        if request.method == "GET" and path == "/partner/yield/edit":
+            return httpx.Response(
+                200,
+                text=(
+                    '<form><input name="slug" value="chapter-1-webp-story" />'
+                    '<input name="featured_image_url" value="https://cdn.yieldstudio.com/uploads/hosted-webp.webp" /></form>'
+                ),
+            )
+        if request.method == "POST" and path == "/partner/yield/series/preview":
+            return httpx.Response(
+                200,
+                text='<form method="post" action="/partner/yield/series/apply"><input type="hidden" name="csrf_token" value="st-apply" /></form>',
+            )
+        if request.method == "POST" and path == "/partner/yield/series/apply":
+            return httpx.Response(302, headers={"Location": "/partner/yield?domain=34&notice=DONE"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    real_async_client = httpx.AsyncClient
+
+    class MockStudioAsyncClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(studio_handler), **kwargs)
+
+    monkeypatch.setattr(ttc_studio_mod.httpx, "AsyncClient", MockStudioAsyncClient)
+
+    cover_webp = tmp_path / "cover.webp"
+    cover_webp.write_bytes(b"RIFF\x24\x00\x00\x00WEBPVP8X\n\x00\x00\x00mockwebpbytes")
+
+    res = asyncio.run(
+        ttc_studio_mod.TtcStudioClient().publish_story(
+            "https://cms.ttcnetwork.site",
+            "user@example.com",
+            "pass",
+            domain_id="34",
+            story_title="THE LITTLE GIRLS NO ONE STOPPED FOR",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "text", "text": "Part 1"}]},
+                {"chapter_number": 2, "title": "Ch 2", "elements": [{"type": "text", "text": "Part 2"}]},
+                {"chapter_number": 3, "title": "Ch 3", "elements": [{"type": "text", "text": "Part 3"}]},
+            ],
+            cover_local_path=str(cover_webp),
+            cover_image_url="https://cdnlav.maxone.media/s8123/posts/2026/12/cover.webp",
+        )
+    )
+    assert len(res["posts"]) == 3
+    assert res["linked_chapters"] is True
+    assert len(create_bodies) == 3
+    # Ch 1 uploaded cover.webp with exact image/webp MIME type
+    assert b'filename="cover.webp"' in create_bodies[0]
+    assert b"Content-Type: image/webp" in create_bodies[0]
+    # Ch 2 & Ch 3 reused the Yield CDN URL fetched from Ch 1 edit page without re-uploading or re-hosting
+    for body in create_bodies[1:]:
+        assert b"https://cdn.yieldstudio.com/uploads/hosted-webp.webp" in body
+        assert b"host_cover_url" not in body
+
+    # Also test corrupted local cover -> falls back to remote cover_image_url + host_cover_url=1
+    bad_cover = tmp_path / "broken_cover.jpg"
+    bad_cover.write_bytes(b"<html>not an image</html>")
+    create_bodies.clear()
+    res_fallback = asyncio.run(
+        ttc_studio_mod.TtcStudioClient().publish_story(
+            "https://cms.ttcnetwork.site",
+            "user@example.com",
+            "pass",
+            domain_id="34",
+            story_title="Fallback Remote Cover Story",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "text", "text": "Only ch"}]},
+            ],
+            cover_local_path=str(bad_cover),
+            cover_image_url="https://cdnlav.maxone.media/s8123/posts/2026/12/cover.webp",
+        )
+    )
+    assert len(res_fallback["posts"]) == 1
+    assert b"broken_cover" not in create_bodies[0]
+    assert b"not an image" not in create_bodies[0]
+    assert b"https://cdnlav.maxone.media/s8123/posts/2026/12/cover.webp" in create_bodies[0]
+    assert b"host_cover_url" in create_bodies[0]
+
+
+def test_feji_admin_webp_and_scraper_download_image_magic_bytes(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import json as _json
+    import httpx
+    from app.modules.stories import feji_admin_client as feji_mod
+    from app.modules.stories import scraper as scraper_mod
+
+    # 1. FejiAdminClient._upload_image_via_session must send image/webp for .webp even when mimetypes returns None
+    seen_presign_payloads: list[dict[str, Any]] = []
+
+    def feji_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "storage.example":
+            return httpx.Response(200)
+        if request.url.path == "/admin/api/v1/uploads/presigned-image-url":
+            payload = _json.loads(request.content.decode("utf-8"))
+            seen_presign_payloads.append(payload)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": {
+                        "upload": {"method": "PUT", "url": "https://storage.example/put/cover.webp", "headers": {}},
+                        "fileUrl": "https://cdn.example/cover.webp",
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected Feji request: {request.url}")
+
+    real_async_client = httpx.AsyncClient
+
+    class MockFejiClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(feji_handler), **kwargs)
+
+    monkeypatch.setattr(feji_mod.httpx, "AsyncClient", MockFejiClient)
+
+    webp_file = tmp_path / "cover.webp"
+    webp_file.write_bytes(b"RIFF\x20\x00\x00\x00WEBPVP8X\n\x00\x00\x00fejiwebp")
+
+    async def _upload_feji():
+        async with MockFejiClient() as c:
+            return await feji_mod.FejiAdminClient()._upload_image_via_session(
+                c, "https://site.feji.io", "csrf-1", webp_file
+            )
+
+    hosted_url = asyncio.run(_upload_feji())
+    assert hosted_url == "https://cdn.example/cover.webp"
+    assert seen_presign_payloads[0]["fileName"] == "cover.webp"
+    assert seen_presign_payloads[0]["contentType"] == "image/webp"
+
+    # 2. StoryHttpFetcher.download_image sniffs magic bytes (.webp served at .jpg URL) and rejects HTML pages
+    def dl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/fake-ext.jpg"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                content=b"RIFF\x20\x00\x00\x00WEBPVP8X\n\x00\x00\x00realwebp",
+            )
+        if request.url.path.endswith("/error-page.jpg"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                content=b"<!DOCTYPE html><html><body>Blocked</body></html>",
+            )
+        return httpx.Response(404)
+
+    class MockScraperClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(dl_handler), **kwargs)
+
+    monkeypatch.setattr(scraper_mod.httpx, "AsyncClient", MockScraperClient)
+
+    fetcher = scraper_mod.StoryHttpFetcher()
+    saved_webp = asyncio.run(fetcher.download_image("https://cdn.example/fake-ext.jpg", tmp_path, "sniffed"))
+    assert saved_webp is not None
+    assert saved_webp.name == "sniffed.webp"
+
+    rejected_html = asyncio.run(fetcher.download_image("https://cdn.example/error-page.jpg", tmp_path, "bad"))
+    assert rejected_html is None

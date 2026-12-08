@@ -17,6 +17,7 @@ from app.modules.stories.cms_client import (
     _format_inline_markdown,
     build_seo_metadata,
     build_suffixed_slug,
+    prepare_upload_image,
     truncate_cms_text,
 )
 from app.modules.stories.parsers import format_cms_chapter_marker, slugify
@@ -407,11 +408,16 @@ class FejiAdminClient:
         *,
         is_editor: bool = False,
     ) -> str:
-        raw_bytes = local_path.read_bytes()
-        mime, _ = mimetypes.guess_type(local_path.name)
-        content_type = mime or "image/jpeg"
+        prepared = prepare_upload_image(local_path)
+        if prepared is not None:
+            upload_name, raw_bytes, content_type = prepared
+        else:
+            raw_bytes = local_path.read_bytes()
+            mime, _ = mimetypes.guess_type(local_path.name)
+            upload_name = local_path.name
+            content_type = mime or "image/jpeg"
         presign_payload = {
-            "fileName": local_path.name,
+            "fileName": upload_name,
             "contentType": content_type,
             "size": len(raw_bytes),
             "auditContext": {

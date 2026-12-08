@@ -1,6 +1,4 @@
 import html
-import mimetypes
-from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -11,6 +9,7 @@ from app.modules.stories.cms_client import (
     CmsApiError,
     _format_inline_markdown,
     build_suffixed_slug,
+    prepare_upload_image,
     truncate_cms_text,
 )
 from app.modules.stories.parsers import slugify
@@ -45,19 +44,22 @@ def extract_csrf_token(html_text: str) -> str | None:
     return None
 
 
-def _build_multipart_files(cover_local_path: str | None) -> dict[str, Any]:
-    """Always submit multipart/form-data cleanly; attach image bytes when available."""
-    if cover_local_path:
-        path = Path(cover_local_path)
-        if path.is_file():
-            mime, _ = mimetypes.guess_type(path.name)
-            return {
-                "featured_file": (
-                    path.name,
-                    path.read_bytes(),
-                    mime or "application/octet-stream",
-                )
-            }
+def _build_multipart_files(
+    cover_local_path: str | None,
+    *,
+    prepared: tuple[str, bytes, str] | None = None,
+) -> dict[str, Any]:
+    """Always submit multipart/form-data cleanly; attach validated image bytes with accurate MIME type."""
+    upload_img = prepared if prepared is not None else prepare_upload_image(cover_local_path)
+    if upload_img is not None:
+        upload_name, raw_bytes, mime = upload_img
+        return {
+            "featured_file": (
+                upload_name,
+                raw_bytes,
+                mime,
+            )
+        }
     return {"featured_file": ("", b"", "application/octet-stream")}
 
 
@@ -251,6 +253,8 @@ class TtcCmsClient:
             actual_slug = base_slug
             last_error = ""
 
+            prepared_cover = prepare_upload_image(cover_local_path)
+
             for attempt in range(4):
                 form_data: dict[str, Any] = {
                     "csrf_token": csrf,
@@ -269,7 +273,7 @@ class TtcCmsClient:
                         if (
                             cover_image_url
                             and cover_image_url.strip().startswith("https://")
-                            and not (cover_local_path and Path(cover_local_path).is_file())
+                            and prepared_cover is None
                         )
                         else ""
                     ),
@@ -277,7 +281,7 @@ class TtcCmsClient:
                 if chosen_cat:
                     form_data["category_ids"] = [chosen_cat]
 
-                files = _build_multipart_files(cover_local_path)
+                files = _build_multipart_files(None, prepared=prepared_cover)
                 try:
                     resp = await client.post(f"{origin}/admin/posts", data=form_data, files=files)
                 except httpx.HTTPError as exc:
