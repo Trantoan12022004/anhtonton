@@ -8,6 +8,11 @@ from app.core.meta_rate_guard import (
     inspect_response_usage,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 
 CANDIDATE_INSIGHTS_METRICS = [
     "page_post_engagements",
@@ -125,7 +130,11 @@ class MetaGraphClient:
     ) -> dict[str, Any]:
         ensure_token_ready(token)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     method,
                     url,
@@ -133,10 +142,10 @@ class MetaGraphClient:
                     params=params,
                     data=data,
                 )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Graph API (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Graph API: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Graph API")
+            ) from exc
 
         inspect_response_usage(token, response.headers)
         try:

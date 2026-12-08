@@ -14,6 +14,11 @@ from app.core.meta_rate_guard import (
     parse_usage_headers,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 
@@ -89,17 +94,21 @@ class MetaBmClient:
     ) -> dict[str, Any]:
         ensure_token_ready(token)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     method,
                     url,
                     headers=self._headers(token),
                     params=params,
                 )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Business API (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API")
+            ) from exc
 
         try:
             data = self._raise_for_meta_error(response)
@@ -279,17 +288,21 @@ class MetaBmClient:
 
         url = f"{self.base_url}/{fb_page_id.strip()}/assigned_users"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     "DELETE",
                     url,
                     headers=self._headers(admin_token),
                     params=params,
                 )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Business API khi gỡ Page (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API gỡ Page: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gỡ Page")
+            ) from exc
 
         usage_snap = parse_usage_headers(response.headers)
         try:
@@ -320,19 +333,21 @@ class MetaBmClient:
         url = f"{self.base_url}/{business_id.strip()}/pages"
         params: dict[str, Any] = {"page_id": fb_page_id.strip()}
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     "DELETE",
                     url,
                     headers=self._headers(admin_token),
                     params=params,
                 )
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
             raise MetaGraphError(
-                "Hết thời gian kết nối tới Meta Business API khi gỡ Page khỏi BM (timeout)."
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gỡ Page khỏi BM")
             ) from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API gỡ Page khỏi BM: {exc}") from exc
 
         usage_snap = parse_usage_headers(response.headers)
         try:
@@ -373,19 +388,21 @@ class MetaBmClient:
 
         url = f"{self.base_url}/{fb_page_id.strip()}/assigned_users"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     "POST",
                     url,
                     headers=self._headers(admin_token),
                     data=form_data,
                 )
-        except httpx.TimeoutException as exc:
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
             raise MetaGraphError(
-                "Hết thời gian kết nối tới Meta Business API khi gán Page vào Token (timeout)."
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gán Page vào Token")
             ) from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API gán Page vào Token: {exc}") from exc
 
         usage_snap = parse_usage_headers(response.headers)
         try:

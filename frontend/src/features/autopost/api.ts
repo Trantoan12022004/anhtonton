@@ -5,6 +5,7 @@ import type {
   AutoPostItem,
   AutoPostPreviewPayload,
   AutoPostPreviewResponse,
+  AutoPostProxyTestResponse,
   AutoPostSettings,
   AutoPostSettingsUpdatePayload,
   AutoPostSingleRepostPayload,
@@ -24,6 +25,14 @@ export function updateAutoPostSettings(
   payload: AutoPostSettingsUpdatePayload,
 ): Promise<AutoPostSettings> {
   return apiPut<AutoPostSettings>("/autopost/settings", payload);
+}
+
+export function testAutoPostProxy(
+  proxyRaw?: string | null,
+): Promise<AutoPostProxyTestResponse> {
+  return apiPost<AutoPostProxyTestResponse>("/autopost/proxy/test", {
+    proxy_raw: proxyRaw?.trim() || null,
+  });
 }
 
 export function fetchAutoPostTargets(

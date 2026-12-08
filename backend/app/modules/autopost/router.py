@@ -10,6 +10,8 @@ from app.modules.autopost.schemas import (
     AutoPostItemOut,
     AutoPostPreviewRequest,
     AutoPostPreviewResponse,
+    AutoPostProxyTestRequest,
+    AutoPostProxyTestResponse,
     AutoPostSettingsOut,
     AutoPostSettingsUpdate,
     AutoPostSingleRepostRequest,
@@ -35,6 +37,13 @@ def put_settings(
     payload: AutoPostSettingsUpdate, db: Session = Depends(get_db)
 ) -> AutoPostSettingsOut:
     return service.update_settings(db, payload)
+
+
+@router.post("/proxy/test", response_model=AutoPostProxyTestResponse)
+async def post_test_proxy(
+    payload: AutoPostProxyTestRequest, db: Session = Depends(get_db)
+) -> AutoPostProxyTestResponse:
+    return await service.test_proxy_connection(db, payload)
 
 
 @router.get("/targets", response_model=AutoPostTargetsResponse)

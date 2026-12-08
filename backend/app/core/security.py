@@ -66,9 +66,13 @@ def decrypt_secret(stored_value: str) -> str:
 def mask_secret(value: str, visible_prefix: int = 4, visible_suffix: int = 4) -> str:
     if not value:
         return ""
+    if visible_prefix <= 0 and visible_suffix <= 0:
+        return "*" * len(value)
     if len(value) <= visible_prefix + visible_suffix:
         return "*" * len(value)
-    return f"{value[:visible_prefix]}...{value[-visible_suffix:]}"
+    prefix = value[:visible_prefix] if visible_prefix > 0 else ""
+    suffix = value[-visible_suffix:] if visible_suffix > 0 else ""
+    return f"{prefix}...{suffix}"
 
 
 def hash_secret(value: str) -> str:

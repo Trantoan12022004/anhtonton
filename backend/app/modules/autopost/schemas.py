@@ -49,6 +49,12 @@ class AutoPostSettingsOut(BaseModel):
     avatar_crop_mode: AvatarCropMode = "square_center"
     avatar_delay_min_seconds: int = 30
     avatar_delay_max_seconds: int = 60
+    proxy_enabled: bool = False
+    proxy_configured: bool = False
+    proxy_host: str | None = None
+    proxy_port: int | None = None
+    proxy_username: str | None = None
+    proxy_masked: str | None = None
     updated_at: datetime
 
 
@@ -66,6 +72,23 @@ class AutoPostSettingsUpdate(BaseModel):
     avatar_crop_mode: AvatarCropMode | None = None
     avatar_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
     avatar_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
+    proxy_enabled: bool | None = None
+    proxy_raw: str | None = Field(default=None, max_length=512)
+    clear_proxy: bool | None = None
+
+
+class AutoPostProxyTestRequest(BaseModel):
+    proxy_raw: str | None = Field(default=None, max_length=512)
+
+
+class AutoPostProxyTestResponse(BaseModel):
+    ok: bool
+    outbound_ip: str | None = None
+    latency_ms: int | None = None
+    meta_reachable: bool = False
+    meta_latency_ms: int | None = None
+    proxy_masked: str | None = None
+    message: str
 
 
 # --- Targets (Token Groups, Page Groups, Eligible Pages) ---

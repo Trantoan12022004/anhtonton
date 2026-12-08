@@ -15,7 +15,13 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.meta_rate_guard import meta_rate_guard
-from app.core.security import decrypt_secret
+from app.core.proxy import (
+    ProxyConfigurationError,
+    parse_proxy_string,
+    set_meta_proxy_runtime,
+    test_outbound_proxy,
+)
+from app.core.security import decrypt_secret, encrypt_secret
 from app.modules.analytics import service as analytics_service
 from app.modules.analytics.models import FbPageGroup, FbPageState, FbReel
 from app.modules.autopost.models import AutoPostCampaign, AutoPostItem, AutoPostSettings
@@ -33,6 +39,8 @@ from app.modules.autopost.schemas import (
     AutoPostPreviewRequest,
     AutoPostPreviewResponse,
     AutoPostPreviewRowOut,
+    AutoPostProxyTestRequest,
+    AutoPostProxyTestResponse,
     AutoPostSettingsOut,
     AutoPostSettingsUpdate,
     AutoPostSingleRepostRequest,
@@ -225,6 +233,24 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
 def get_settings_out(db: Session) -> AutoPostSettingsOut:
     s = get_or_create_settings(db)
     crop_mode = s.avatar_crop_mode if s.avatar_crop_mode in ("square_center", "original_frame") else "square_center"
+
+    proxy_configured = False
+    proxy_host: str | None = None
+    proxy_port: int | None = None
+    proxy_username: str | None = None
+    proxy_masked = s.proxy_masked
+    raw_proxy = decrypt_secret(s.encrypted_proxy_url or "") if s.encrypted_proxy_url else ""
+    if raw_proxy.strip():
+        try:
+            parsed = parse_proxy_string(raw_proxy)
+            proxy_configured = True
+            proxy_host = parsed.host
+            proxy_port = parsed.port
+            proxy_username = parsed.username
+            proxy_masked = parsed.masked_display
+        except ProxyConfigurationError:
+            proxy_configured = False
+
     return AutoPostSettingsOut(
         default_cooldown_hours=s.default_cooldown_hours,
         default_top_views_limit=s.default_top_views_limit,
@@ -239,6 +265,12 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         avatar_crop_mode=crop_mode,  # type: ignore[arg-type]
         avatar_delay_min_seconds=int(s.avatar_delay_min_seconds),
         avatar_delay_max_seconds=int(s.avatar_delay_max_seconds),
+        proxy_enabled=bool(s.proxy_enabled),
+        proxy_configured=proxy_configured,
+        proxy_host=proxy_host,
+        proxy_port=proxy_port,
+        proxy_username=proxy_username,
+        proxy_masked=proxy_masked,
         updated_at=s.updated_at,
     )
 
@@ -277,10 +309,64 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.avatar_delay_max_seconds = payload.avatar_delay_max_seconds
     if s.avatar_delay_max_seconds < s.avatar_delay_min_seconds:
         s.avatar_delay_max_seconds = s.avatar_delay_min_seconds
+
+    if payload.clear_proxy:
+        s.encrypted_proxy_url = None
+        s.proxy_masked = None
+        s.proxy_enabled = False
+    elif payload.proxy_raw is not None and payload.proxy_raw.strip():
+        try:
+            parsed_proxy = parse_proxy_string(payload.proxy_raw.strip())
+        except ProxyConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        s.encrypted_proxy_url = encrypt_secret(payload.proxy_raw.strip())
+        s.proxy_masked = parsed_proxy.masked_display
+
+    if payload.proxy_enabled is not None:
+        s.proxy_enabled = bool(payload.proxy_enabled)
+
+    if s.proxy_enabled:
+        effective_raw = decrypt_secret(s.encrypted_proxy_url or "") if s.encrypted_proxy_url else ""
+        if not effective_raw.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Vui lòng nhập cấu hình Proxy hợp lệ (dạng host:port:user:pass) trước khi bật Proxy.",
+            )
+        try:
+            parse_proxy_string(effective_raw)
+        except ProxyConfigurationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     s.updated_at = _utcnow()
     db.commit()
     db.refresh(s)
+    effective_proxy = decrypt_secret(s.encrypted_proxy_url or "") if s.encrypted_proxy_url else None
+    set_meta_proxy_runtime(bool(s.proxy_enabled), effective_proxy or None)
     return get_settings_out(db)
+
+
+async def test_proxy_connection(
+    db: Session, payload: AutoPostProxyTestRequest
+) -> AutoPostProxyTestResponse:
+    raw = (payload.proxy_raw or "").strip()
+    if not raw:
+        s = get_or_create_settings(db)
+        raw = (decrypt_secret(s.encrypted_proxy_url or "") if s.encrypted_proxy_url else "").strip()
+    if not raw:
+        return AutoPostProxyTestResponse(
+            ok=False,
+            message="Chưa nhập hoặc chưa lưu cấu hình Proxy để kiểm tra.",
+        )
+    res = await test_outbound_proxy(raw)
+    return AutoPostProxyTestResponse(
+        ok=res.ok,
+        outbound_ip=res.outbound_ip,
+        latency_ms=res.latency_ms,
+        meta_reachable=res.meta_reachable,
+        meta_latency_ms=res.meta_latency_ms,
+        proxy_masked=res.proxy_masked,
+        message=res.message,
+    )
 
 
 # --- Token Selection Helpers (Priority Primary -> Backup #2, #3) ---

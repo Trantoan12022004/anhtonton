@@ -29,6 +29,9 @@ class AutoPostSettings(Base):
     avatar_crop_mode: Mapped[str] = mapped_column(String(32), default="square_center", nullable=False)
     avatar_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     avatar_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    proxy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    encrypted_proxy_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proxy_masked: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )

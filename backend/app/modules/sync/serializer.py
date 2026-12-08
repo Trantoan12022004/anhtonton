@@ -54,6 +54,7 @@ SECRET_COLUMNS: dict[str, set[str]] = {
     "fb_bm_connections": {"encrypted_token"},
     "fb_bm_apps": {"encrypted_app_secret"},
     "story_cms_configs": {"encrypted_api_token", "encrypted_upload_token", "encrypted_cms_password"},
+    "auto_post_settings": {"encrypted_proxy_url"},
 }
 
 FILE_PATH_COLUMNS: dict[str, set[str]] = {
@@ -456,4 +457,7 @@ def import_workspace_snapshot(
         except Exception:
             pass
 
+    from app.core.proxy import load_meta_proxy_from_db
+
+    load_meta_proxy_from_db(db)
     return snapshot.get("manifest") or {}
