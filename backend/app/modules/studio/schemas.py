@@ -143,6 +143,40 @@ class CanvasOverlayItem(BaseModel):
     crop_y_percent: float = Field(default=50.0, ge=0.0, le=100.0)
     width_percent: float = Field(default=22.0, ge=4.0, le=100.0)
     height_percent: float | None = Field(default=None, ge=4.0, le=100.0)
+    # Optional display time window (None = full video duration)
+    start_seconds: float | None = Field(default=None, ge=0.0, le=3600.0)
+    end_seconds: float | None = Field(default=None, ge=0.0, le=3600.0)
+
+
+TargetFpsLiteral = Literal["auto", "24", "30", "60"]
+OutputResolutionLiteral = Literal["source", "1080x1920", "720x1280"]
+MotionZoomModeLiteral = Literal["none", "zoom_in", "zoom_out"]
+
+
+class VideoEditExportConfigSchema(BaseModel):
+    # Output / Delivery standardization
+    target_fps: TargetFpsLiteral = "auto"
+    output_resolution: OutputResolutionLiteral = "source"
+    quality_cq_crf: int = Field(default=20, ge=14, le=32)
+    strip_metadata: bool = True
+
+    # Visual / Color / Motion editing
+    horizontal_flip: bool = False
+    brightness: float = Field(default=0.0, ge=-0.25, le=0.25)
+    contrast: float = Field(default=1.0, ge=0.7, le=1.4)
+    saturation: float = Field(default=1.0, ge=0.5, le=1.6)
+    vignette_strength: float = Field(default=0.0, ge=0.0, le=100.0)
+    motion_zoom_mode: MotionZoomModeLiteral = "none"
+    motion_zoom_percent: float = Field(default=5.0, ge=1.0, le=15.0)
+    trim_start_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
+    trim_end_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
+    fade_in_seconds: float = Field(default=0.0, ge=0.0, le=3.0)
+    fade_out_seconds: float = Field(default=0.0, ge=0.0, le=3.0)
+
+    # Audio post-production
+    audio_volume_percent: int = Field(default=100, ge=0, le=200)
+    audio_normalize_loudness: bool = False
+    audio_voice_clarity: bool = False
 
 
 # --- Studio Presets ---
@@ -165,6 +199,7 @@ class StudioPresetCreate(BaseModel):
     subtitle_model: WhisperModelLiteral = "small.en"
     subtitle_config: SubtitleConfigSchema = Field(default_factory=SubtitleConfigSchema)
     overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+    export_config: VideoEditExportConfigSchema = Field(default_factory=VideoEditExportConfigSchema)
 
 
 class StudioPresetUpdate(BaseModel):
@@ -186,6 +221,7 @@ class StudioPresetUpdate(BaseModel):
     subtitle_model: WhisperModelLiteral | None = None
     subtitle_config: SubtitleConfigSchema | None = None
     overlays: list[CanvasOverlayItem] | None = None
+    export_config: VideoEditExportConfigSchema | None = None
 
 
 class StudioPresetOut(BaseModel):
@@ -208,6 +244,7 @@ class StudioPresetOut(BaseModel):
     subtitle_model: str
     subtitle_config: SubtitleConfigSchema
     overlays: list[CanvasOverlayItem] = Field(default_factory=list)
+    export_config: VideoEditExportConfigSchema = Field(default_factory=VideoEditExportConfigSchema)
     preview_video_path: str | None = None
     preview_thumbnail_url: str | None = None
     preview_stream_url: str | None = None

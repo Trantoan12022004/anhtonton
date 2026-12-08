@@ -12,7 +12,11 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from app.modules.media.video_utils import probe_video_metadata
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
-from app.modules.studio.schemas import CanvasOverlayItem, SubtitleConfigSchema
+from app.modules.studio.schemas import (
+    CanvasOverlayItem,
+    SubtitleConfigSchema,
+    VideoEditExportConfigSchema,
+)
 from app.modules.studio.subtitle_engine import WordTiming, generate_ass_subtitles_for_video
 from app.modules.studio.upscale_engine import (
     RenderCancelledError,
@@ -38,6 +42,7 @@ class RenderPresetSpec:
     subtitle_model: str = "small.en"
     subtitle_config: SubtitleConfigSchema | None = None
     overlays: list[CanvasOverlayItem] | None = None
+    export_config: VideoEditExportConfigSchema | None = None
     icon_paths_by_id: dict[int, Path] | None = None
     story_cover_path: Path | None = None
     outro_video_path: Path | None = None
@@ -509,14 +514,21 @@ def render_video_with_preset(
     enc_span = max(18.0, 98.0 - outro_span - enc_start)
     outro_start = enc_start + enc_span
 
-    # Keep even dimensions; if hd_fast is enabled on low-res vertical source (<1080w), upscale cleanly to 1080w
-    target_w = src_w - (src_w % 2)
-    target_h = src_h - (src_h % 2)
-    if spec.enhance_mode == "hd_fast" and target_h >= target_w and target_w < 1080:
-        scale_ratio = 1080.0 / float(target_w)
-        target_w = 1080
-        target_h = int(round(target_h * scale_ratio))
-        target_h -= target_h % 2
+    export_cfg = spec.export_config or VideoEditExportConfigSchema()
+
+    # Keep even dimensions; honor explicit output_resolution preset, or upscale vertical <1080w when hd_fast is on
+    if export_cfg.output_resolution == "1080x1920":
+        target_w, target_h = 1080, 1920
+    elif export_cfg.output_resolution == "720x1280":
+        target_w, target_h = 720, 1280
+    else:
+        target_w = src_w - (src_w % 2)
+        target_h = src_h - (src_h % 2)
+        if spec.enhance_mode == "hd_fast" and target_h >= target_w and target_w < 1080:
+            scale_ratio = 1080.0 / float(target_w)
+            target_w = 1080
+            target_h = int(round(target_h * scale_ratio))
+            target_h -= target_h % 2
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
     subtitle_count = 0
@@ -554,7 +566,7 @@ def render_video_with_preset(
                     on_process_change=on_process_change,
                 )
             up_meta = probe_video_metadata(working_video, ffprobe_path)
-            if up_meta.width and up_meta.height:
+            if export_cfg.output_resolution == "source" and up_meta.width and up_meta.height:
                 if up_meta.height >= up_meta.width and up_meta.width > 1080:
                     target_w = 1080
                     target_h = int(round(up_meta.height * (1080.0 / up_meta.width)))
@@ -606,8 +618,9 @@ def render_video_with_preset(
             if subtitle_count > 0 and cand_ass.is_file():
                 ass_path = cand_ass
 
-        # Step 3: Resolve dynamic Banner/Frame images & composite all Text + Image/Icon overlays into one RGBA PNG
-        overlay_png: Path | None = None
+        # Step 3: Resolve dynamic Banner/Frame images & composite static + timed Text/Image/Icon overlays
+        static_overlay_png: Path | None = None
+        timed_overlay_entries: list[tuple[Path, float | None, float | None]] = []
         if spec.overlays:
             _emit(enc_start, "Đang tổng hợp lớp Ảnh/Banner & Text...")
             dyn_overlay_paths: dict[str, Path] = {}
@@ -640,31 +653,97 @@ def render_video_with_preset(
                     if t_pct in frame_cache:
                         dyn_overlay_paths[ov.id] = frame_cache[t_pct]
 
-            overlay_png = render_overlays_rgba_png(
-                target_w,
-                target_h,
-                spec.overlays,
-                spec.icon_paths_by_id or {},
-                tmp_dir / "overlays.png",
-                overlay_image_paths_by_id=dyn_overlay_paths,
+            static_ovs = [
+                ov
+                for ov in spec.overlays
+                if getattr(ov, "start_seconds", None) is None and getattr(ov, "end_seconds", None) is None
+            ]
+            timed_ovs = sorted(
+                [
+                    ov
+                    for ov in spec.overlays
+                    if getattr(ov, "start_seconds", None) is not None
+                    or getattr(ov, "end_seconds", None) is not None
+                ],
+                key=lambda item: item.z_index,
             )
+            if static_ovs:
+                static_overlay_png = render_overlays_rgba_png(
+                    target_w,
+                    target_h,
+                    static_ovs,
+                    spec.icon_paths_by_id or {},
+                    tmp_dir / "overlays.png",
+                    overlay_image_paths_by_id=dyn_overlay_paths,
+                )
+            for t_idx, t_ov in enumerate(timed_ovs):
+                t_png = render_overlays_rgba_png(
+                    target_w,
+                    target_h,
+                    [t_ov],
+                    spec.icon_paths_by_id or {},
+                    tmp_dir / f"overlay_timed_{t_idx}.png",
+                    overlay_image_paths_by_id=dyn_overlay_paths,
+                )
+                timed_overlay_entries.append((t_png, t_ov.start_seconds, t_ov.end_seconds))
 
         # Step 4: Build FFmpeg filter_complex graph
         has_audio = _has_audio_stream(ffprobe_path, working_video)
         inputs: list[str] = ["-i", str(working_video)]
-        overlay_input_idx: int | None = None
-        if overlay_png is not None:
-            overlay_input_idx = 1
-            inputs.extend(["-i", str(overlay_png)])
+        static_overlay_idx: int | None = None
+        if static_overlay_png is not None:
+            static_overlay_idx = len(inputs) // 2
+            inputs.extend(["-i", str(static_overlay_png)])
+        timed_overlay_inputs: list[tuple[int, float | None, float | None]] = []
+        for t_png, t_start, t_end in timed_overlay_entries:
+            idx_in = len(inputs) // 2
+            inputs.extend(["-i", str(t_png)])
+            timed_overlay_inputs.append((idx_in, t_start, t_end))
 
         graph_parts: list[str] = []
         v_cur = "[0:v]"
+        a_cur = "[0:a]"
+        audio_modified = False
+
+        # 4a-0. Trim Start / Trim End (clamped safely to keep at least 0.5s of clip)
+        trim_start = max(0.0, float(export_cfg.trim_start_seconds or 0.0))
+        trim_end = max(0.0, float(export_cfg.trim_end_seconds or 0.0))
+        clipped_src_dur = src_duration
+        has_trim = False
+        eff_trim_start = 0.0
+        eff_trim_dur: float | None = None
+        if src_duration > 0.6 and (trim_start > 0.05 or trim_end > 0.05):
+            eff_trim_start = min(trim_start, max(0.0, src_duration - 0.5))
+            rem_after_start = max(0.5, src_duration - eff_trim_start)
+            eff_trim_dur = max(0.5, rem_after_start - trim_end) if trim_end > 0.05 else rem_after_start
+            if eff_trim_start > 0.05 or eff_trim_dur < (src_duration - 0.05):
+                has_trim = True
+                clipped_src_dur = eff_trim_dur
+                graph_parts.append(
+                    f"{v_cur}trim=start={eff_trim_start:.3f}:duration={eff_trim_dur:.3f},setpts=PTS-STARTPTS[v_trim]"
+                )
+                v_cur = "[v_trim]"
+                if has_audio:
+                    graph_parts.append(
+                        f"{a_cur}atrim=start={eff_trim_start:.3f}:duration={eff_trim_dur:.3f},asetpts=PTS-STARTPTS[a_trim]"
+                    )
+                    a_cur = "[a_trim]"
+                    audio_modified = True
 
         # 4a. Speed (video PTS)
         spd = max(0.5, min(2.0, float(spec.speed or 1.0)))
         if abs(spd - 1.0) > 0.005:
             graph_parts.append(f"{v_cur}setpts=PTS/{spd:.5f}[v_spd]")
             v_cur = "[v_spd]"
+
+        expected_out_dur = (clipped_src_dur / spd) if clipped_src_dur > 0 else 0.0
+        if spec.max_duration_seconds and (expected_out_dur <= 0 or spec.max_duration_seconds < expected_out_dur):
+            expected_out_dur = spec.max_duration_seconds
+
+        # 4a-2. Horizontal Flip (applied to video ONLY — never mirrors subtitles or overlays)
+        if export_cfg.horizontal_flip:
+            graph_parts.append(f"{v_cur}hflip[v_flip]")
+            v_cur = "[v_flip]"
 
         # 4b. Normalize base frame size & Zoom (30..300%) + Offset X/Y + Blur/Black background
         zoom = max(30.0, min(300.0, float(spec.zoom_percent or 100.0)))
@@ -702,6 +781,20 @@ def render_video_with_preset(
             )
             v_cur = "[v_pos]"
 
+        # 4b-2. Smooth Ken Burns slow zoom (zoom_in | zoom_out)
+        if export_cfg.motion_zoom_mode in ("zoom_in", "zoom_out") and expected_out_dur > 0.3:
+            z_delta = max(0.01, min(0.15, float(export_cfg.motion_zoom_percent or 5.0) / 100.0))
+            dur_safe = max(0.5, expected_out_dur)
+            if export_cfg.motion_zoom_mode == "zoom_in":
+                scale_expr = f"1+{z_delta:.4f}*min(1\\,t/{dur_safe:.3f})"
+            else:
+                scale_expr = f"1+{z_delta:.4f}*(1-min(1\\,t/{dur_safe:.3f}))"
+            graph_parts.append(
+                f"{v_cur}scale=w='trunc(iw*({scale_expr})/2)*2':h='trunc(ih*({scale_expr})/2)*2':eval=frame,"
+                f"crop={target_w}:{target_h}[v_mot]"
+            )
+            v_cur = "[v_mot]"
+
         # 4c. CapCut / Custom .cube 3D LUT + Intensity (0..100%)
         if (
             spec.filter_cube_path is not None
@@ -722,6 +815,22 @@ def render_video_with_preset(
                 graph_parts.append("[v_lut_bg][v_lut_fg]overlay=shortest=1,format=yuv420p[v_lut]")
             v_cur = "[v_lut]"
 
+        # 4c-2. Color Adjust (Brightness / Contrast / Saturation) & Vignette
+        bri = max(-0.25, min(0.25, float(export_cfg.brightness or 0.0)))
+        con = max(0.7, min(1.4, float(export_cfg.contrast if export_cfg.contrast is not None else 1.0)))
+        sat = max(0.5, min(1.6, float(export_cfg.saturation if export_cfg.saturation is not None else 1.0)))
+        if abs(bri) > 0.005 or abs(con - 1.0) > 0.005 or abs(sat - 1.0) > 0.005:
+            graph_parts.append(
+                f"{v_cur}eq=brightness={bri:.3f}:contrast={con:.3f}:saturation={sat:.3f}[v_eq]"
+            )
+            v_cur = "[v_eq]"
+
+        vig_pct = max(0.0, min(100.0, float(export_cfg.vignette_strength or 0.0)))
+        if vig_pct > 0.5:
+            vig_angle = 0.15 + (vig_pct / 100.0) * 0.80
+            graph_parts.append(f"{v_cur}vignette=angle={vig_angle:.4f}[v_vig]")
+            v_cur = "[v_vig]"
+
         # 4d. Fast HD Sharpening (hqdn3d + CAS + unsharp)
         if spec.enhance_mode == "hd_fast":
             hd_filters = build_hd_fast_ffmpeg_filters(spec.enhance_strength)
@@ -735,36 +844,91 @@ def render_video_with_preset(
             graph_parts.append(f"{v_cur}ass=filename='{escaped_ass}'[v_sub]")
             v_cur = "[v_sub]"
 
-        # 4f. Overlay composite PNG (Text boxes + Icons)
-        if overlay_input_idx is not None:
-            graph_parts.append(f"{v_cur}[{overlay_input_idx}:v]overlay=0:0:format=auto[v_ovl]")
+        # 4f. Overlay static composite PNG + optional timed overlays (Hook / CTA windows)
+        if static_overlay_idx is not None:
+            graph_parts.append(f"{v_cur}[{static_overlay_idx}:v]overlay=0:0:format=auto[v_ovl]")
             v_cur = "[v_ovl]"
+
+        for t_i, (in_idx, t_start, t_end) in enumerate(timed_overlay_inputs):
+            if t_start is not None and t_end is not None and t_end > t_start:
+                en_expr = f"between(t\\,{t_start:.2f}\\,{t_end:.2f})"
+            elif t_start is not None:
+                en_expr = f"gte(t\\,{t_start:.2f})"
+            elif t_end is not None:
+                en_expr = f"lte(t\\,{t_end:.2f})"
+            else:
+                en_expr = "1"
+            out_lbl = f"[v_tovl_{t_i}]"
+            graph_parts.append(
+                f"{v_cur}[{in_idx}:v]overlay=0:0:format=auto:enable='{en_expr}'{out_lbl}"
+            )
+            v_cur = out_lbl
+
+        # 4g. FPS Normalization (CFR: 24 | 30 | 60)
+        if export_cfg.target_fps in ("24", "30", "60"):
+            graph_parts.append(f"{v_cur}fps={export_cfg.target_fps}[v_fps]")
+            v_cur = "[v_fps]"
+
+        # 4h. Video Fade In / Fade Out
+        fade_in_s = max(0.0, min(3.0, float(export_cfg.fade_in_seconds or 0.0)))
+        fade_out_s = max(0.0, min(3.0, float(export_cfg.fade_out_seconds or 0.0)))
+        v_fades: list[str] = []
+        if fade_in_s > 0.05:
+            v_fades.append(f"fade=t=in:st=0:d={fade_in_s:.2f}")
+        if fade_out_s > 0.05 and expected_out_dur > fade_out_s + 0.15:
+            fo_start = max(0.0, expected_out_dur - fade_out_s)
+            v_fades.append(f"fade=t=out:st={fo_start:.2f}:d={fade_out_s:.2f}")
+        if v_fades:
+            graph_parts.append(f"{v_cur}{','.join(v_fades)}[v_fade]")
+            v_cur = "[v_fade]"
 
         # Final pixel format
         graph_parts.append(f"{v_cur}format=yuv420p[v_out]")
 
-        # Audio filter chain
+        # Audio filter chain (speed + volume + voice clarity + loudness normalization + fade)
         audio_map: list[str] = []
         if has_audio:
+            a_filters: list[str] = []
             if abs(spd - 1.0) > 0.005:
-                graph_parts.append(f"[0:a]{_build_atempo_chain(spd)}[a_out]")
-                audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
+                a_filters.append(_build_atempo_chain(spd))
+            vol_pct = max(0, min(200, int(export_cfg.audio_volume_percent)))
+            if vol_pct != 100:
+                a_filters.append(f"volume={vol_pct / 100.0:.3f}")
+            if export_cfg.audio_voice_clarity and vol_pct > 0:
+                a_filters.append("highpass=f=80,acompressor=threshold=-20dB:ratio=3:attack=10:release=120")
+            if export_cfg.audio_normalize_loudness and vol_pct > 0:
+                a_filters.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+            if fade_in_s > 0.05 and vol_pct > 0:
+                a_filters.append(f"afade=t=in:st=0:d={fade_in_s:.2f}")
+            if fade_out_s > 0.05 and vol_pct > 0 and expected_out_dur > fade_out_s + 0.15:
+                fo_start = max(0.0, expected_out_dur - fade_out_s)
+                a_filters.append(f"afade=t=out:st={fo_start:.2f}:d={fade_out_s:.2f}")
+
+            if a_filters or audio_modified:
+                if a_filters:
+                    graph_parts.append(f"{a_cur}{','.join(a_filters)}[a_out]")
+                    audio_map = ["-map", "[a_out]", "-c:a", "aac", "-b:a", "192k"]
+                else:
+                    audio_map = ["-map", a_cur, "-c:a", "aac", "-b:a", "192k"]
             else:
                 audio_map = ["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"]
 
         filter_complex = ";".join(graph_parts)
         duration_args = ["-t", f"{spec.max_duration_seconds:.2f}"] if spec.max_duration_seconds else []
-        expected_out_dur = (src_duration / spd) if src_duration > 0 else 0.0
-        if spec.max_duration_seconds and (expected_out_dur <= 0 or spec.max_duration_seconds < expected_out_dur):
-            expected_out_dur = spec.max_duration_seconds
+        metadata_args = (
+            ["-map_metadata", "-1", "-map_chapters", "-1"]
+            if export_cfg.strip_metadata
+            else []
+        )
+        cq_val = max(14, min(32, int(export_cfg.quality_cq_crf)))
 
         main_target_path = (tmp_dir / "main_rendered.mp4") if has_outro else output_video
 
         def _run_encode_with_progress(codec: str) -> tuple[int, str]:
             if codec == "h264_nvenc":
-                v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
+                v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(cq_val), "-b:v", "0"]
             else:
-                v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+                v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(cq_val)]
             cmd = [
                 ffmpeg_path,
                 "-y",
@@ -781,6 +945,7 @@ def render_video_with_preset(
                 "[v_out]",
                 *audio_map,
                 *v_args,
+                *metadata_args,
                 *duration_args,
                 "-movflags",
                 "+faststart",
@@ -845,7 +1010,11 @@ def render_video_with_preset(
             main_dur = max(0.1, float(main_meta.duration_seconds or expected_out_dur or 1.0))
             outro_dur = max(0.1, float(outro_meta.duration_seconds or 1.0))
             total_concat_dur = main_dur + outro_dur
-            out_fps = round(float(main_meta.fps or src_fps or 30.0), 3)
+            out_fps = (
+                float(export_cfg.target_fps)
+                if export_cfg.target_fps in ("24", "30", "60")
+                else round(float(main_meta.fps or src_fps or 30.0), 3)
+            )
 
             main_has_audio = _has_audio_stream(ffprobe_path, main_target_path)
             outro_has_audio = _has_audio_stream(ffprobe_path, spec.outro_video_path)
@@ -871,9 +1040,9 @@ def render_video_with_preset(
 
             def _run_concat(codec: str) -> tuple[int, str]:
                 if codec == "h264_nvenc":
-                    v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-b:v", "0"]
+                    v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(cq_val), "-b:v", "0"]
                 else:
-                    v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
+                    v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(cq_val)]
                 c_cmd = [
                     ffmpeg_path,
                     "-y",
@@ -894,6 +1063,7 @@ def render_video_with_preset(
                     "-map",
                     "[ac]",
                     *v_args,
+                    *metadata_args,
                     "-pix_fmt",
                     "yuv420p",
                     "-c:a",

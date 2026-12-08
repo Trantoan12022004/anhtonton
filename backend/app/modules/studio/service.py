@@ -59,6 +59,7 @@ from app.modules.studio.schemas import (
     StudioSettingsUpdate,
     SubtitleConfigSchema,
     TestRenderJobOut,
+    VideoEditExportConfigSchema,
 )
 from app.modules.studio.subtitle_engine import WordTiming, is_faster_whisper_available
 from app.modules.studio.upscale_engine import find_realesrgan_binary, install_realesrgan_windows
@@ -906,6 +907,16 @@ def _parse_overlays(raw_json: str | None) -> list[CanvasOverlayItem]:
     return []
 
 
+def _parse_export_cfg(raw_json: str | None) -> VideoEditExportConfigSchema:
+    try:
+        data = json.loads(raw_json or "{}")
+        if isinstance(data, dict):
+            return VideoEditExportConfigSchema(**data)
+    except Exception:
+        pass
+    return VideoEditExportConfigSchema()
+
+
 def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
     filter_name: str | None = None
     if row.filter_id is not None:
@@ -956,6 +967,7 @@ def _serialize_preset(db: Session, row: StudioPreset) -> StudioPresetOut:
         subtitle_model=row.subtitle_model,
         subtitle_config=_parse_subtitle_cfg(row.subtitle_config_json),
         overlays=_parse_overlays(row.overlays_json),
+        export_config=_parse_export_cfg(getattr(row, "export_config_json", "{}")),
         preview_video_path=prev_path,
         preview_thumbnail_url=prev_thumb,
         preview_stream_url=prev_stream,
@@ -1005,6 +1017,7 @@ def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
         subtitle_model=payload.subtitle_model,
         subtitle_config_json=payload.subtitle_config.model_dump_json(),
         overlays_json=json.dumps([o.model_dump() for o in payload.overlays], ensure_ascii=False),
+        export_config_json=payload.export_config.model_dump_json(),
     )
     db.add(row)
     db.commit()
@@ -1052,6 +1065,8 @@ def update_preset(db: Session, preset_id: int, payload: StudioPresetUpdate) -> S
         row.subtitle_config_json = payload.subtitle_config.model_dump_json()
     if payload.overlays is not None:
         row.overlays_json = json.dumps([o.model_dump() for o in payload.overlays], ensure_ascii=False)
+    if payload.export_config is not None:
+        row.export_config_json = payload.export_config.model_dump_json()
     db.commit()
     db.refresh(row)
     return _serialize_preset(db, row)
@@ -1076,6 +1091,7 @@ def duplicate_preset(db: Session, preset_id: int) -> StudioPresetOut:
         subtitle_model=src.subtitle_model,
         subtitle_config_json=src.subtitle_config_json,
         overlays_json=src.overlays_json,
+        export_config_json=getattr(src, "export_config_json", "{}") or "{}",
     )
     db.add(copy)
     db.commit()
@@ -1170,6 +1186,7 @@ def build_render_spec_from_preset(
         subtitle_model=preset.subtitle_model,
         subtitle_config=_parse_subtitle_cfg(preset.subtitle_config_json),
         overlays=overlays,
+        export_config=_parse_export_cfg(getattr(preset, "export_config_json", "{}")),
         icon_paths_by_id=icon_map,
         story_cover_path=story_cover_path,
         outro_video_path=outro_path,

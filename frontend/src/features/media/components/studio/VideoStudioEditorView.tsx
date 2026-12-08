@@ -5,9 +5,11 @@ import {
   ArrowUp,
   Bold,
   Check,
+  Clock,
   Copy,
   Download,
   Film,
+  FlipHorizontal2,
   Image as ImageIcon,
   Italic,
   Layers,
@@ -18,12 +20,15 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scissors,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Subtitles,
   Trash2,
   Type,
   Upload,
+  Volume2,
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, fetchVideos } from "../../../../shared/components/media";
@@ -51,16 +56,20 @@ import type {
   CanvasOverlayItem,
   EnhanceMode,
   ImageFitMode,
+  MotionZoomMode,
+  OutputResolution,
   OverlayImageSource,
   PresetTestRenderResult,
   StudioPresetItem,
   StudioPresetPayload,
   SubtitleConfig,
+  TargetFps,
   TestRenderJobStatus,
+  VideoEditExportConfig,
   WhisperModel,
 } from "./types";
 
-type EditorPanelTab = "filter" | "transform" | "enhance" | "subtitle" | "overlays";
+type EditorPanelTab = "filter" | "transform" | "audio" | "subtitle" | "overlays" | "export";
 
 const VIDEO_LAYER_ID = "__video__";
 
@@ -155,6 +164,27 @@ const DEFAULT_SUBTITLE_CFG: SubtitleConfig = {
   max_words_per_line: 4,
 };
 
+const DEFAULT_EXPORT_CFG: VideoEditExportConfig = {
+  target_fps: "auto",
+  output_resolution: "source",
+  quality_cq_crf: 20,
+  strip_metadata: true,
+  horizontal_flip: false,
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  vignette_strength: 0,
+  motion_zoom_mode: "none",
+  motion_zoom_percent: 5,
+  trim_start_seconds: 0,
+  trim_end_seconds: 0,
+  fade_in_seconds: 0,
+  fade_out_seconds: 0,
+  audio_volume_percent: 100,
+  audio_normalize_loudness: false,
+  audio_voice_clarity: false,
+};
+
 function makeEmptyDraft(defaultName = "Preset mới"): StudioPresetPayload {
   return {
     name: defaultName,
@@ -173,6 +203,7 @@ function makeEmptyDraft(defaultName = "Preset mới"): StudioPresetPayload {
     subtitle_model: "small.en",
     subtitle_config: { ...DEFAULT_SUBTITLE_CFG },
     overlays: [],
+    export_config: { ...DEFAULT_EXPORT_CFG },
   };
 }
 
@@ -194,6 +225,7 @@ function presetToDraft(p: StudioPresetItem): StudioPresetPayload {
     subtitle_model: p.subtitle_model,
     subtitle_config: { ...DEFAULT_SUBTITLE_CFG, ...p.subtitle_config },
     overlays: p.overlays.map((o) => ({ ...o })),
+    export_config: { ...DEFAULT_EXPORT_CFG, ...(p.export_config ?? {}) },
   };
 }
 
@@ -958,6 +990,49 @@ export function VideoStudioEditorView() {
 
   // Scale factor from 1080p logical render space to ~315px canvas preview width
   const previewScale = 315 / 1080;
+  const exp = draft.export_config;
+  const updateExport = (patch: Partial<VideoEditExportConfig>) => {
+    setDraft((prev) => ({
+      ...prev,
+      export_config: { ...prev.export_config, ...patch },
+    }));
+  };
+
+  const hasColorAdjust =
+    Math.abs(exp.brightness) > 0.005 ||
+    Math.abs(exp.contrast - 1) > 0.005 ||
+    Math.abs(exp.saturation - 1) > 0.005 ||
+    exp.vignette_strength > 0.5;
+  const hasTransformCustom =
+    draft.zoom_percent !== 100 ||
+    draft.offset_x_percent !== 0 ||
+    draft.offset_y_percent !== 0 ||
+    draft.speed !== 1 ||
+    exp.horizontal_flip ||
+    exp.motion_zoom_mode !== "none" ||
+    exp.trim_start_seconds > 0 ||
+    exp.trim_end_seconds > 0 ||
+    exp.fade_in_seconds > 0 ||
+    exp.fade_out_seconds > 0 ||
+    draft.outro_id != null;
+  const hasAudioCustom =
+    exp.audio_volume_percent !== 100 ||
+    exp.audio_normalize_loudness ||
+    exp.audio_voice_clarity;
+  const hasExportCustom =
+    exp.target_fps !== "auto" ||
+    exp.output_resolution !== "source" ||
+    exp.quality_cq_crf !== 20 ||
+    exp.strip_metadata ||
+    draft.enhance_mode !== "none";
+
+  const liveVideoCssFilter = [
+    Math.abs(exp.brightness) > 0.005 ? `brightness(${(1 + exp.brightness * 1.4).toFixed(2)})` : "",
+    Math.abs(exp.contrast - 1) > 0.005 ? `contrast(${exp.contrast.toFixed(2)})` : "",
+    Math.abs(exp.saturation - 1) > 0.005 ? `saturate(${exp.saturation.toFixed(2)})` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div className="space-y-4">
@@ -1007,7 +1082,7 @@ export function VideoStudioEditorView() {
       )}
 
       {/* 3-Column Studio Workspace */}
-      <div className="grid gap-4 xl:grid-cols-[230px_1fr_340px]">
+      <div className="grid gap-4 xl:grid-cols-[235px_1fr_390px]">
         {/* Column 1: Saved Presets + Sample Video Picker */}
         <div className="space-y-3">
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
@@ -1088,6 +1163,26 @@ export function VideoStudioEditorView() {
                         {p.outro_name && (
                           <span className="rounded bg-fuchsia-500/15 px-1 py-0.5 text-fuchsia-300">
                             + Outro
+                          </span>
+                        )}
+                        {p.export_config && p.export_config.target_fps !== "auto" && (
+                          <span className="rounded bg-cyan-500/15 px-1 py-0.5 text-cyan-300">
+                            {p.export_config.target_fps}fps
+                          </span>
+                        )}
+                        {p.export_config && p.export_config.output_resolution !== "source" && (
+                          <span className="rounded bg-indigo-500/15 px-1 py-0.5 text-indigo-300">
+                            {p.export_config.output_resolution === "1080x1920" ? "1080p" : "720p"}
+                          </span>
+                        )}
+                        {p.export_config && p.export_config.horizontal_flip && (
+                          <span className="rounded bg-purple-500/15 px-1 py-0.5 text-purple-300">
+                            Flip
+                          </span>
+                        )}
+                        {p.export_config && p.export_config.strip_metadata && (
+                          <span className="rounded bg-emerald-500/15 px-1 py-0.5 text-emerald-300">
+                            Clean Meta
                           </span>
                         )}
                       </div>
@@ -1330,8 +1425,23 @@ export function VideoStudioEditorView() {
                 src={framePreviewUrl}
                 alt="Canvas preview"
                 draggable={false}
+                style={{
+                  transform: exp.horizontal_flip ? "scaleX(-1)" : undefined,
+                  filter: liveVideoCssFilter || undefined,
+                }}
                 className="pointer-events-none h-full w-full object-contain"
               />
+              {exp.vignette_strength > 0.5 && (
+                <div
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    background: `radial-gradient(circle, rgba(0,0,0,0) 48%, rgba(0,0,0,${Math.min(
+                      0.75,
+                      (exp.vignette_strength / 100) * 0.72,
+                    ).toFixed(2)}) 100%)`,
+                  }}
+                />
+              )}
               {isVideoSelected && (
                 <>
                   <div className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-cyan-500/90 px-1.5 py-0.5 text-[9px] font-semibold text-black shadow">
@@ -1740,16 +1850,39 @@ export function VideoStudioEditorView() {
             )}
 
             {/* Quick status badges at bottom-left */}
-            <div className="pointer-events-none absolute bottom-2 left-2 flex flex-wrap gap-1 text-[9px]">
+            <div className="pointer-events-none absolute bottom-2 left-2 right-2 flex flex-wrap gap-1 text-[9px]">
               <span className="rounded bg-black/75 px-1.5 py-0.5 text-zinc-200">
-                Zoom {draft.zoom_percent}%
+                Zoom {Math.round(draft.zoom_percent)}%
               </span>
               <span className="rounded bg-black/75 px-1.5 py-0.5 text-zinc-200">
                 {draft.speed.toFixed(2)}x
               </span>
-              {draft.offset_y_percent !== 0 && (
-                <span className="rounded bg-black/75 px-1.5 py-0.5 text-zinc-200">
-                  Y {draft.offset_y_percent > 0 ? `+${draft.offset_y_percent}` : draft.offset_y_percent}%
+              {exp.target_fps !== "auto" && (
+                <span className="rounded bg-cyan-600/85 px-1.5 py-0.5 font-medium text-white">
+                  {exp.target_fps}fps
+                </span>
+              )}
+              {exp.output_resolution !== "source" && (
+                <span className="rounded bg-indigo-600/85 px-1.5 py-0.5 font-medium text-white">
+                  {exp.output_resolution}
+                </span>
+              )}
+              <span className="rounded bg-black/75 px-1.5 py-0.5 text-zinc-200">
+                CQ {exp.quality_cq_crf}
+              </span>
+              {exp.strip_metadata && (
+                <span className="rounded bg-emerald-700/85 px-1.5 py-0.5 font-medium text-white">
+                  Clean Meta
+                </span>
+              )}
+              {exp.horizontal_flip && (
+                <span className="rounded bg-purple-600/85 px-1.5 py-0.5 font-medium text-white">
+                  Lật ngang
+                </span>
+              )}
+              {exp.motion_zoom_mode !== "none" && (
+                <span className="rounded bg-amber-600/85 px-1.5 py-0.5 font-medium text-white">
+                  {exp.motion_zoom_mode === "zoom_in" ? "Zoom In" : "Zoom Out"} {exp.motion_zoom_percent}%
                 </span>
               )}
               {draft.outro_id != null && (
@@ -1765,17 +1898,18 @@ export function VideoStudioEditorView() {
           </p>
         </div>
 
-        {/* Column 3: 5-Tab Property Inspector */}
+        {/* Column 3: Reorganized 6-Tab Property Inspector */}
         <div className="flex flex-col rounded-xl border border-zinc-800 bg-zinc-900/50">
-          {/* Inspector Tabs */}
-          <div className="grid grid-cols-5 border-b border-zinc-800 p-1.5 text-[10px]">
+          {/* Inspector Tabs (Clean 2x3 segmented grid with active indicator dots) */}
+          <div className="grid grid-cols-3 gap-1 border-b border-zinc-800 p-2 text-[11px]">
             {(
               [
-                { id: "filter", label: "Filter", icon: Palette },
-                { id: "transform", label: "Video", icon: Sliders },
-                { id: "enhance", label: "Làm nét", icon: Sparkles },
-                { id: "subtitle", label: "Sub EN", icon: Subtitles },
-                { id: "overlays", label: "Text/Icon", icon: Layers },
+                { id: "filter", label: "Màu sắc", icon: Palette, activeDot: draft.filter_id !== null || hasColorAdjust },
+                { id: "transform", label: "Khung & Dựng", icon: Sliders, activeDot: hasTransformCustom },
+                { id: "audio", label: "Âm thanh", icon: Volume2, activeDot: hasAudioCustom },
+                { id: "subtitle", label: "Phụ đề", icon: Subtitles, activeDot: draft.subtitle_enabled },
+                { id: "overlays", label: "Lớp phủ", icon: Layers, activeDot: draft.overlays.length > 0 },
+                { id: "export", label: "Xuất & Nét", icon: Sparkles, activeDot: hasExportCustom },
               ] as const
             ).map((t) => {
               const Icon = t.icon;
@@ -1785,28 +1919,132 @@ export function VideoStudioEditorView() {
                   key={t.id}
                   type="button"
                   onClick={() => setActiveTab(t.id)}
-                  className={`flex flex-col items-center gap-1 rounded-lg py-1.5 font-medium transition ${
+                  className={`relative flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 font-medium transition ${
                     active
-                      ? "bg-indigo-600 text-white"
-                      : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-zinc-950/60 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{t.label}</span>
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{t.label}</span>
+                  {t.activeDot && (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        active ? "bg-emerald-300" : "bg-emerald-400"
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}
           </div>
 
           {/* Inspector Body */}
-          <div className="max-h-[560px] flex-1 space-y-4 overflow-y-auto p-4 text-xs">
-            {/* TAB 1: COLOR FILTER */}
+          <div className="max-h-[600px] flex-1 space-y-4 overflow-y-auto p-4 text-xs">
+            {/* TAB 1: COLOR FILTER & COLOR GRADING */}
             {activeTab === "filter" && (
-              <div className="space-y-3">
-                <div className="space-y-1">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-300">Cường độ Filter</span>
-                    <span className="font-mono text-amber-300">{draft.filter_intensity}%</span>
+              <div className="space-y-4">
+                {/* Basic Color Grading Card */}
+                <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+                      Tinh chỉnh màu nhanh
+                    </span>
+                    {hasColorAdjust && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateExport({
+                            brightness: 0,
+                            contrast: 1,
+                            saturation: 1,
+                            vignette_strength: 0,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        Reset
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Độ sáng</span>
+                        <span className="font-mono text-zinc-200">
+                          {exp.brightness > 0 ? `+${Math.round(exp.brightness * 100)}` : Math.round(exp.brightness * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-0.25}
+                        max={0.25}
+                        step={0.01}
+                        value={exp.brightness}
+                        onChange={(e) => updateExport({ brightness: Number(e.target.value) })}
+                        className="w-full accent-amber-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Tương phản</span>
+                        <span className="font-mono text-zinc-200">{Math.round(exp.contrast * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.4}
+                        step={0.02}
+                        value={exp.contrast}
+                        onChange={(e) => updateExport({ contrast: Number(e.target.value) })}
+                        className="w-full accent-amber-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Bão hòa màu</span>
+                        <span className="font-mono text-zinc-200">{Math.round(exp.saturation * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.6}
+                        step={0.02}
+                        value={exp.saturation}
+                        onChange={(e) => updateExport({ saturation: Number(e.target.value) })}
+                        className="w-full accent-amber-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Vignette (4 góc)</span>
+                        <span className="font-mono text-zinc-200">{Math.round(exp.vignette_strength)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={exp.vignette_strength}
+                        onChange={(e) => updateExport({ vignette_strength: Number(e.target.value) })}
+                        className="w-full accent-amber-400"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3D LUT Filter Picker */}
+                <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-300">
+                      Bộ lọc màu 3D LUT ({filters.length})
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-300">{draft.filter_intensity}%</span>
                   </div>
                   <input
                     type="range"
@@ -1820,179 +2058,147 @@ export function VideoStudioEditorView() {
                     }
                     className="w-full accent-amber-500 disabled:opacity-40"
                   />
-                </div>
 
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDraft((p) => ({ ...p, filter_id: null }))}
-                    className={`rounded-lg border p-1.5 text-center ${
-                      draft.filter_id === null
-                        ? "border-amber-500 bg-amber-500/15 text-white"
-                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
-                    }`}
-                  >
-                    <div className="flex aspect-square items-center justify-center rounded bg-zinc-900">
-                      <Palette className="h-5 w-5 text-zinc-600" />
-                    </div>
-                    <div className="mt-1 truncate text-[10px]">Không filter</div>
-                  </button>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDraft((p) => ({ ...p, filter_id: null }))}
+                      className={`rounded-lg border p-1.5 text-center ${
+                        draft.filter_id === null
+                          ? "border-amber-500 bg-amber-500/15 text-white"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
+                      }`}
+                    >
+                      <div className="flex aspect-square items-center justify-center rounded bg-zinc-900">
+                        <Palette className="h-5 w-5 text-zinc-600" />
+                      </div>
+                      <div className="mt-1 truncate text-[10px]">Không filter</div>
+                    </button>
 
-                  {filters.map((flt) => {
-                    const active = draft.filter_id === flt.id;
-                    return (
-                      <button
-                        key={flt.id}
-                        type="button"
-                        onClick={() => setDraft((p) => ({ ...p, filter_id: flt.id }))}
-                        className={`relative rounded-lg border p-1 text-left ${
-                          active
-                            ? "border-amber-500 bg-amber-500/15"
-                            : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
-                        }`}
-                      >
-                        <div className="relative aspect-square overflow-hidden rounded bg-zinc-900">
-                          {flt.cover_url && (
-                            <img
-                              src={`${backendUrl}${flt.cover_url}`}
-                              alt={flt.name}
-                              className="h-full w-full object-cover"
-                            />
-                          )}
-                          {active && (
-                            <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-black">
-                              <Check className="h-2.5 w-2.5 stroke-[3]" />
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 truncate text-[10px] text-white" title={flt.name}>
-                          {flt.name}
-                        </div>
-                      </button>
-                    );
-                  })}
+                    {filters.map((flt) => {
+                      const active = draft.filter_id === flt.id;
+                      return (
+                        <button
+                          key={flt.id}
+                          type="button"
+                          onClick={() => setDraft((p) => ({ ...p, filter_id: flt.id }))}
+                          className={`relative rounded-lg border p-1 text-left ${
+                            active
+                              ? "border-amber-500 bg-amber-500/15"
+                              : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div className="relative aspect-square overflow-hidden rounded bg-zinc-900">
+                            {flt.cover_url && (
+                              <img
+                                src={`${backendUrl}${flt.cover_url}`}
+                                alt={flt.name}
+                                className="h-full w-full object-cover"
+                              />
+                            )}
+                            {active && (
+                              <span className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-500 text-black">
+                                <Check className="h-2.5 w-2.5 stroke-[3]" />
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 truncate text-[10px] text-white" title={flt.name}>
+                            {flt.name}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}
 
-            {/* TAB 2: ZOOM, SPEED, OFFSET X/Y */}
+            {/* TAB 2: TRANSFORM, MOTION, TRIM/FADE & OUTRO */}
             {activeTab === "transform" && (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-[11px] text-cyan-200">
-                  <span>Mẹo: Nhấn trực tiếp vào Video trên Canvas để kéo thả 2D & kéo 4 góc phóng to/thu nhỏ như CapCut.</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDraft((p) => ({
-                        ...p,
-                        zoom_percent: 100,
-                        offset_x_percent: 0,
-                        offset_y_percent: 0,
-                      }))
-                    }
-                    className="ml-2 inline-flex shrink-0 items-center gap-1 rounded bg-cyan-500/20 px-2 py-1 text-[10px] font-medium text-cyan-100 hover:bg-cyan-500/30"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Reset
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-300">Zoom / Tỷ lệ video (%)</span>
-                    <span className="font-mono text-indigo-300">{Math.round(draft.zoom_percent)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={30}
-                    max={300}
-                    step={1}
-                    value={draft.zoom_percent}
-                    onChange={(e) =>
-                      setDraft((p) => ({ ...p, zoom_percent: Number(e.target.value) }))
-                    }
-                    className="w-full accent-indigo-500"
-                  />
-                  <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Thu nhỏ (30%)</span>
-                    <button
-                      type="button"
-                      onClick={() => setDraft((p) => ({ ...p, zoom_percent: 100 }))}
-                      className="text-indigo-400 hover:underline"
-                    >
-                      100%
-                    </button>
-                    <span>Phóng to (300%)</span>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-300">Dịch ngang trái / phải (Offset X)</span>
-                    <span className="font-mono text-indigo-300">
-                      {draft.offset_x_percent > 0
-                        ? `+${draft.offset_x_percent}`
-                        : draft.offset_x_percent}
-                      %
+              <div className="space-y-3.5">
+                {/* Section A: 2D Frame Layout & Flip */}
+                <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-cyan-300">
+                      Bố cục khung hình 2D
                     </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={-100}
-                    max={100}
-                    step={1}
-                    value={draft.offset_x_percent}
-                    onChange={(e) =>
-                      setDraft((p) => ({ ...p, offset_x_percent: Number(e.target.value) }))
-                    }
-                    className="w-full accent-indigo-500"
-                  />
-                  <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Trái (-100%)</span>
                     <button
                       type="button"
-                      onClick={() => setDraft((p) => ({ ...p, offset_x_percent: 0 }))}
-                      className="text-indigo-400 hover:underline"
+                      onClick={() =>
+                        setDraft((p) => ({
+                          ...p,
+                          zoom_percent: 100,
+                          offset_x_percent: 0,
+                          offset_y_percent: 0,
+                          export_config: { ...p.export_config, horizontal_flip: false },
+                        }))
+                      }
+                      className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700"
                     >
-                      Giữa (0%)
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      Reset
                     </button>
-                    <span>Phải (+100%)</span>
                   </div>
-                </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-300">Dịch dọc lên / xuống (Offset Y)</span>
-                    <span className="font-mono text-indigo-300">
-                      {draft.offset_y_percent > 0 ? `+${draft.offset_y_percent}` : draft.offset_y_percent}%
-                    </span>
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-300">Zoom / Tỷ lệ video</span>
+                      <span className="font-mono text-indigo-300">{Math.round(draft.zoom_percent)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={30}
+                      max={300}
+                      step={1}
+                      value={draft.zoom_percent}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, zoom_percent: Number(e.target.value) }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={-100}
-                    max={100}
-                    step={1}
-                    value={draft.offset_y_percent}
-                    onChange={(e) =>
-                      setDraft((p) => ({ ...p, offset_y_percent: Number(e.target.value) }))
-                    }
-                    className="w-full accent-indigo-500"
-                  />
-                  <div className="flex justify-between text-[10px] text-zinc-500">
-                    <span>Lên (-100%)</span>
-                    <button
-                      type="button"
-                      onClick={() => setDraft((p) => ({ ...p, offset_y_percent: 0 }))}
-                      className="text-indigo-400 hover:underline"
-                    >
-                      Giữa (0%)
-                    </button>
-                    <span>Xuống (+100%)</span>
-                  </div>
-                </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-zinc-300">Nền khoảng trống khi dịch video</label>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Dịch ngang (X)</span>
+                        <span className="font-mono text-indigo-300">
+                          {draft.offset_x_percent > 0 ? `+${draft.offset_x_percent}` : draft.offset_x_percent}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={draft.offset_x_percent}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, offset_x_percent: Number(e.target.value) }))
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Dịch dọc (Y)</span>
+                        <span className="font-mono text-indigo-300">
+                          {draft.offset_y_percent > 0 ? `+${draft.offset_y_percent}` : draft.offset_y_percent}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={draft.offset_y_percent}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, offset_y_percent: Number(e.target.value) }))
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-2">
                     {(
                       [
@@ -2004,55 +2210,178 @@ export function VideoStudioEditorView() {
                         key={m.id}
                         type="button"
                         onClick={() => setDraft((p) => ({ ...p, background_mode: m.id }))}
-                        className={`rounded-lg border py-1.5 text-xs font-medium ${
+                        className={`rounded-lg border py-1.5 text-[11px] font-medium ${
                           draft.background_mode === m.id
                             ? "border-indigo-500 bg-indigo-500/20 text-white"
-                            : "border-zinc-800 bg-zinc-950 text-zinc-400"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-400"
                         }`}
                       >
                         {m.label}
                       </button>
                     ))}
                   </div>
+
+                  <label className="flex cursor-pointer items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-200">
+                      <FlipHorizontal2 className="h-3.5 w-3.5 text-purple-400" />
+                      Lật ngang video (không lật chữ/phụ đề)
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={exp.horizontal_flip}
+                      onChange={(e) => updateExport({ horizontal_flip: e.target.checked })}
+                      className="h-4 w-4 accent-purple-500"
+                    />
+                  </label>
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-300">Tốc độ video (Speed)</span>
-                    <span className="font-mono text-emerald-300">{draft.speed.toFixed(2)}x</span>
+                {/* Section B: Speed, Slow Zoom (Ken Burns), Trim & Fade */}
+                <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+                    <Scissors className="h-3.5 w-3.5" />
+                    Nhịp độ, Chuyển động &amp; Cắt ghép
                   </div>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={2.0}
-                    step={0.05}
-                    value={draft.speed}
-                    onChange={(e) => setDraft((p) => ({ ...p, speed: Number(e.target.value) }))}
-                    className="w-full accent-emerald-500"
-                  />
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {[0.75, 1.0, 1.1, 1.25, 1.5].map((sp) => (
-                      <button
-                        key={sp}
-                        type="button"
-                        onClick={() => setDraft((p) => ({ ...p, speed: sp }))}
-                        className={`rounded px-2 py-0.5 text-[10px] ${
-                          Math.abs(draft.speed - sp) < 0.01
-                            ? "bg-emerald-600 text-white"
-                            : "bg-zinc-800 text-zinc-400 hover:text-white"
-                        }`}
-                      >
-                        {sp}x
-                      </button>
-                    ))}
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-300">Tốc độ phát (Speed)</span>
+                      <span className="font-mono text-emerald-300">{draft.speed.toFixed(2)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={draft.speed}
+                      onChange={(e) => setDraft((p) => ({ ...p, speed: Number(e.target.value) }))}
+                      className="w-full accent-emerald-500"
+                    />
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {[0.75, 0.95, 1.0, 1.05, 1.15, 1.25, 1.5].map((sp) => (
+                        <button
+                          key={sp}
+                          type="button"
+                          onClick={() => setDraft((p) => ({ ...p, speed: sp }))}
+                          className={`rounded px-2 py-0.5 text-[10px] ${
+                            Math.abs(draft.speed - sp) < 0.01
+                              ? "bg-emerald-600 text-white"
+                              : "bg-zinc-800 text-zinc-400 hover:text-white"
+                          }`}
+                        >
+                          {sp}x
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] text-zinc-300">Chuyển động khung hình nhẹ (Ken Burns)</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: "none", label: "Tắt" },
+                          { id: "zoom_in", label: "Zoom vào" },
+                          { id: "zoom_out", label: "Zoom ra" },
+                        ] as { id: MotionZoomMode; label: string }[]
+                      ).map((mz) => (
+                        <button
+                          key={mz.id}
+                          type="button"
+                          onClick={() => updateExport({ motion_zoom_mode: mz.id })}
+                          className={`rounded-lg border py-1.5 text-[11px] font-medium ${
+                            exp.motion_zoom_mode === mz.id
+                              ? "border-amber-500 bg-amber-500/20 text-white"
+                              : "border-zinc-800 bg-zinc-900 text-zinc-400"
+                          }`}
+                        >
+                          {mz.label}
+                        </button>
+                      ))}
+                    </div>
+                    {exp.motion_zoom_mode !== "none" && (
+                      <div className="space-y-1 pt-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-zinc-400">Biên độ chuyển động</span>
+                          <span className="font-mono text-amber-300">{exp.motion_zoom_percent}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={2}
+                          max={15}
+                          step={1}
+                          value={exp.motion_zoom_percent}
+                          onChange={(e) => updateExport({ motion_zoom_percent: Number(e.target.value) })}
+                          className="w-full accent-amber-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-zinc-400">Cắt đầu (giây)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        step={0.2}
+                        value={exp.trim_start_seconds}
+                        onChange={(e) =>
+                          updateExport({ trim_start_seconds: Math.max(0, Math.min(60, Number(e.target.value) || 0)) })
+                        }
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-zinc-400">Cắt đuôi (giây)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        step={0.2}
+                        value={exp.trim_end_seconds}
+                        onChange={(e) =>
+                          updateExport({ trim_end_seconds: Math.max(0, Math.min(60, Number(e.target.value) || 0)) })
+                        }
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-zinc-400">Fade In đầu (giây)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={3}
+                        step={0.1}
+                        value={exp.fade_in_seconds}
+                        onChange={(e) =>
+                          updateExport({ fade_in_seconds: Math.max(0, Math.min(3, Number(e.target.value) || 0)) })
+                        }
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-zinc-400">Fade Out cuối (giây)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={3}
+                        step={0.1}
+                        value={exp.fade_out_seconds}
+                        onChange={(e) =>
+                          updateExport({ fade_out_seconds: Math.max(0, Math.min(3, Number(e.target.value) || 0)) })
+                        }
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-white"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* Video Outro Upload & Picker */}
-                <div className="space-y-2.5 border-t border-zinc-800 pt-3">
+                {/* Section C: Video Outro Upload & Picker */}
+                <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-fuchsia-300">
-                      Video Outro (ghép tự động vào cuối)
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-fuchsia-300">
+                      Video Outro (ghép cuối)
                     </span>
                     {draft.outro_id != null && (
                       <button
@@ -2066,7 +2395,7 @@ export function VideoStudioEditorView() {
                   </div>
 
                   {/* Upload new Outro */}
-                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                  <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
                     <input
                       type="file"
                       accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.mkv,.webm"
@@ -2085,7 +2414,7 @@ export function VideoStudioEditorView() {
                         value={outroName}
                         onChange={(e) => setOutroName(e.target.value)}
                         placeholder="Tên đoạn Outro..."
-                        className="flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-white"
+                        className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-white"
                       />
                       <button
                         type="button"
@@ -2113,7 +2442,7 @@ export function VideoStudioEditorView() {
                       className={`w-full rounded-lg border px-2.5 py-1.5 text-left text-[11px] ${
                         draft.outro_id == null
                           ? "border-fuchsia-500 bg-fuchsia-500/15 text-white"
-                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
+                          : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700"
                       }`}
                     >
                       Không ghép Outro
@@ -2127,7 +2456,7 @@ export function VideoStudioEditorView() {
                           className={`flex items-center gap-2 rounded-lg border p-1.5 transition ${
                             picked
                               ? "border-fuchsia-500 bg-fuchsia-500/15"
-                              : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                              : "border-zinc-800 bg-zinc-900 hover:border-zinc-700"
                           }`}
                         >
                           <button
@@ -2195,94 +2524,393 @@ export function VideoStudioEditorView() {
               </div>
             )}
 
-            {/* TAB 3: ENHANCE / UPSCALE */}
-            {activeTab === "enhance" && (
-              <div className="space-y-3">
-                <div className="space-y-2">
-                  {(
-                    [
-                      {
-                        id: "none",
-                        title: "Tắt làm nét",
-                        desc: "Giữ nguyên độ nét video gốc (render nhanh nhất).",
-                      },
-                      {
-                        id: "hd_fast",
-                        title: "HD Nhanh — FFmpeg CAS (Khuyên dùng)",
-                        desc: "Khử nhiễu nén + scale Lanczos 1080p + AMD FidelityFX CAS giống CapCut HD (~3–5s/video).",
-                      },
-                      {
-                        id: "ai_realesrgan",
-                        title: "AI Upscale 2x — Real-ESRGAN (GPU GTX 1650)",
-                        desc: "Tái tạo chi tiết sâu qua Vulkan GPU cho video mờ (chậm hơn, ~20–60s/video).",
-                      },
-                    ] as { id: EnhanceMode; title: string; desc: string }[]
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setDraft((p) => ({ ...p, enhance_mode: opt.id }))}
-                      className={`w-full rounded-xl border p-3 text-left transition ${
-                        draft.enhance_mode === opt.id
-                          ? "border-emerald-500 bg-emerald-500/10"
-                          : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
-                      }`}
-                    >
-                      <div className="font-medium text-white">{opt.title}</div>
-                      <div className="mt-0.5 text-[11px] text-zinc-400">{opt.desc}</div>
-                    </button>
-                  ))}
-                </div>
+            {/* TAB 3: AUDIO POST-PRODUCTION */}
+            {activeTab === "audio" && (
+              <div className="space-y-3.5">
+                <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-sky-300">
+                      Âm lượng &amp; Chuẩn hóa âm thanh
+                    </span>
+                    {hasAudioCustom && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateExport({
+                            audio_volume_percent: 100,
+                            audio_normalize_loudness: false,
+                            audio_voice_clarity: false,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-700"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        Reset
+                      </button>
+                    )}
+                  </div>
 
-                {draft.enhance_mode === "hd_fast" && (
-                  <div className="space-y-1.5 pt-1">
+                  <div className="space-y-1.5">
                     <div className="flex justify-between">
-                      <span className="text-zinc-300">Cường độ làm nét HD</span>
-                      <span className="font-mono text-emerald-300">{draft.enhance_strength}%</span>
+                      <span className="text-zinc-300">Âm lượng tiếng gốc</span>
+                      <span className="font-mono text-sky-300">
+                        {exp.audio_volume_percent === 0 ? "Tắt tiếng (0%)" : `${exp.audio_volume_percent}%`}
+                      </span>
                     </div>
                     <input
                       type="range"
-                      min={10}
-                      max={100}
+                      min={0}
+                      max={200}
                       step={5}
-                      value={draft.enhance_strength}
-                      onChange={(e) =>
-                        setDraft((p) => ({ ...p, enhance_strength: Number(e.target.value) }))
+                      value={exp.audio_volume_percent}
+                      onChange={(e) => updateExport({ audio_volume_percent: Number(e.target.value) })}
+                      className="w-full accent-sky-500"
+                    />
+                    <div className="flex flex-wrap gap-1.5">
+                      {[0, 75, 100, 125, 150].map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => updateExport({ audio_volume_percent: v })}
+                          className={`rounded px-2 py-0.5 text-[10px] ${
+                            exp.audio_volume_percent === v
+                              ? "bg-sky-600 text-white"
+                              : "bg-zinc-800 text-zinc-400 hover:text-white"
+                          }`}
+                        >
+                          {v === 0 ? "Tắt" : `${v}%`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5">
+                    <div>
+                      <div className="font-medium text-white">Chuẩn hóa âm lượng Reels (-14 LUFS)</div>
+                      <div className="mt-0.5 text-[10px] text-zinc-400">
+                        Dùng FFmpeg <code>loudnorm</code> giữ âm lượng đều, không quá nhỏ hay vỡ tiếng trên điện thoại.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={exp.audio_normalize_loudness}
+                      onChange={(e) => updateExport({ audio_normalize_loudness: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 accent-sky-500"
+                    />
+                  </label>
+
+                  <label className="flex cursor-pointer items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5">
+                    <div>
+                      <div className="font-medium text-white">Làm trong thoại nhẹ (Voice Clarity)</div>
+                      <div className="mt-0.5 text-[10px] text-zinc-400">
+                        Cắt ù nền thấp (80Hz) + nén động nhẹ giúp giọng kể chuyện rõ và dễ nghe hơn.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={exp.audio_voice_clarity}
+                      onChange={(e) => updateExport({ audio_voice_clarity: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 accent-sky-500"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 6: EXPORT SETTINGS & ENHANCE / UPSCALE */}
+            {activeTab === "export" && (
+              <div className="space-y-3.5">
+                {/* Quick 1-click Export Profiles */}
+                <div className="space-y-2 rounded-xl border border-indigo-500/25 bg-indigo-950/15 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-indigo-300">
+                    Mẫu chuẩn hóa nhanh (1-Click)
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((p) => ({
+                          ...p,
+                          enhance_mode: "hd_fast",
+                          export_config: {
+                            ...p.export_config,
+                            target_fps: "30",
+                            output_resolution: "1080x1920",
+                            quality_cq_crf: 20,
+                            strip_metadata: true,
+                            audio_normalize_loudness: true,
+                          },
+                        }))
                       }
+                      className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2 py-2 text-left text-[10px] hover:bg-indigo-500/25"
+                    >
+                      <div className="font-semibold text-white">Reels Chuẩn</div>
+                      <div className="mt-0.5 text-zinc-300">1080p · 30fps · CQ20</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((p) => ({
+                          ...p,
+                          enhance_mode: "hd_fast",
+                          export_config: {
+                            ...p.export_config,
+                            target_fps: "60",
+                            output_resolution: "1080x1920",
+                            quality_cq_crf: 18,
+                            strip_metadata: true,
+                          },
+                        }))
+                      }
+                      className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-2 text-left text-[10px] hover:bg-cyan-500/20"
+                    >
+                      <div className="font-semibold text-white">Siêu Mượt</div>
+                      <div className="mt-0.5 text-zinc-300">1080p · 60fps · CQ18</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((p) => ({
+                          ...p,
+                          enhance_mode: "none",
+                          export_config: {
+                            ...p.export_config,
+                            target_fps: "auto",
+                            output_resolution: "source",
+                            quality_cq_crf: 24,
+                            strip_metadata: true,
+                          },
+                        }))
+                      }
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-2 text-left text-[10px] hover:border-zinc-600"
+                    >
+                      <div className="font-semibold text-white">Nhanh &amp; Nhẹ</div>
+                      <div className="mt-0.5 text-zinc-400">Giữ gốc · CQ24</div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Output Encoding Controls: FPS, Resolution, CQ/CRF, Strip Metadata */}
+                <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-cyan-300">
+                    Thông số xuất file MP4
+                  </div>
+
+                  {/* FPS */}
+                  <div className="space-y-1.5">
+                    <span className="text-zinc-300">Chuẩn hóa khung hình (FPS — CFR)</span>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(
+                        [
+                          { id: "auto", label: "Giữ gốc" },
+                          { id: "24", label: "24 fps" },
+                          { id: "30", label: "30 fps" },
+                          { id: "60", label: "60 fps" },
+                        ] as { id: TargetFps; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateExport({ target_fps: opt.id })}
+                          className={`rounded-lg border py-1.5 text-[11px] font-medium ${
+                            exp.target_fps === opt.id
+                              ? "border-cyan-500 bg-cyan-500/20 text-white"
+                              : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Resolution */}
+                  <div className="space-y-1.5">
+                    <span className="text-zinc-300">Khung hình đích (Resolution)</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: "source", label: "Giữ gốc" },
+                          { id: "1080x1920", label: "1080×1920" },
+                          { id: "720x1280", label: "720×1280" },
+                        ] as { id: OutputResolution; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateExport({ output_resolution: opt.id })}
+                          className={`rounded-lg border py-1.5 text-[11px] font-medium ${
+                            exp.output_resolution === opt.id
+                              ? "border-indigo-500 bg-indigo-500/20 text-white"
+                              : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* CQ / CRF Quality */}
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-300">Chất lượng nén (CQ / CRF)</span>
+                      <span className="font-mono text-emerald-300">
+                        {exp.quality_cq_crf}{" "}
+                        <span className="text-[10px] text-zinc-400">
+                          {exp.quality_cq_crf <= 18
+                            ? "(Siêu nét)"
+                            : exp.quality_cq_crf <= 21
+                              ? "(Rất nét)"
+                              : exp.quality_cq_crf <= 24
+                                ? "(Cân bằng)"
+                                : "(Nhẹ file)"}
+                        </span>
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={14}
+                      max={32}
+                      step={1}
+                      value={exp.quality_cq_crf}
+                      onChange={(e) => updateExport({ quality_cq_crf: Number(e.target.value) })}
                       className="w-full accent-emerald-500"
                     />
-                  </div>
-                )}
-
-                {draft.enhance_mode === "ai_realesrgan" && (
-                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-[11px]">
-                    {st?.realesrgan_available ? (
-                      <div className="text-emerald-300">
-                        Đã sẵn sàng Real-ESRGAN GPU tại:{" "}
-                        <span className="block truncate font-mono text-[10px] text-zinc-400">
-                          {st.realesrgan_bin_path}
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <p className="text-amber-200">
-                          Chưa có file <code>realesrgan-ncnn-vulkan.exe</code> (~40MB portable GPU Vulkan). Bấm nút bên dưới để tải và cài tự động 1 lần duy nhất:
-                        </p>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[
+                        { val: 18, label: "18 Nét" },
+                        { val: 20, label: "20 Chuẩn" },
+                        { val: 22, label: "22 Cân bằng" },
+                        { val: 25, label: "25 Nhẹ" },
+                      ].map((q) => (
                         <button
+                          key={q.val}
                           type="button"
-                          onClick={() => installEsrganMutation.mutate()}
-                          disabled={installEsrganMutation.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                          onClick={() => updateExport({ quality_cq_crf: q.val })}
+                          className={`rounded py-1 text-[10px] ${
+                            exp.quality_cq_crf === q.val
+                              ? "bg-emerald-600 text-white"
+                              : "bg-zinc-800 text-zinc-400 hover:text-white"
+                          }`}
                         >
-                          <Download className="h-3.5 w-3.5" />
-                          {installEsrganMutation.isPending
-                            ? "Đang tải từ GitHub..."
-                            : "Tải & Cài AI Real-ESRGAN (GPU)"}
+                          {q.label}
                         </button>
-                      </div>
-                    )}
+                      ))}
+                    </div>
                   </div>
-                )}
+
+                  {/* Strip Metadata */}
+                  <label className="flex cursor-pointer items-start justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-950/15 p-2.5">
+                    <div className="flex items-start gap-2">
+                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                      <div>
+                        <div className="font-medium text-emerald-200">Xóa toàn bộ Metadata cũ</div>
+                        <div className="mt-0.5 text-[10px] text-zinc-400">
+                          Gỡ sạch GPS, tên thiết bị, ngày quay, thông số phần mềm cũ (<code>-map_metadata -1</code>).
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={exp.strip_metadata}
+                      onChange={(e) => updateExport({ strip_metadata: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 accent-emerald-500"
+                    />
+                  </label>
+                </div>
+
+                {/* Sharpening / AI Upscale */}
+                <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+                    Làm nét &amp; Nâng độ phân giải
+                  </div>
+                  <div className="space-y-2">
+                    {(
+                      [
+                        {
+                          id: "none",
+                          title: "Tắt làm nét",
+                          desc: "Giữ nguyên độ nét video gốc (render nhanh nhất).",
+                        },
+                        {
+                          id: "hd_fast",
+                          title: "HD Nhanh — FFmpeg CAS (Khuyên dùng)",
+                          desc: "Khử nhiễu nén + scale Lanczos 1080p + AMD FidelityFX CAS (~3–5s/video).",
+                        },
+                        {
+                          id: "ai_realesrgan",
+                          title: "AI Upscale 2x — Real-ESRGAN (GPU)",
+                          desc: "Tái tạo chi tiết sâu qua Vulkan GPU cho video mờ (~20–60s/video).",
+                        },
+                      ] as { id: EnhanceMode; title: string; desc: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setDraft((p) => ({ ...p, enhance_mode: opt.id }))}
+                        className={`w-full rounded-xl border p-2.5 text-left transition ${
+                          draft.enhance_mode === opt.id
+                            ? "border-emerald-500 bg-emerald-500/10"
+                            : "border-zinc-800 bg-zinc-900 hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="font-medium text-white">{opt.title}</div>
+                        <div className="mt-0.5 text-[10px] text-zinc-400">{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {draft.enhance_mode === "hd_fast" && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-300">Cường độ làm nét HD</span>
+                        <span className="font-mono text-emerald-300">{draft.enhance_strength}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={draft.enhance_strength}
+                        onChange={(e) =>
+                          setDraft((p) => ({ ...p, enhance_strength: Number(e.target.value) }))
+                        }
+                        className="w-full accent-emerald-500"
+                      />
+                    </div>
+                  )}
+
+                  {draft.enhance_mode === "ai_realesrgan" && (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-[11px]">
+                      {st?.realesrgan_available ? (
+                        <div className="text-emerald-300">
+                          Đã sẵn sàng Real-ESRGAN GPU tại:{" "}
+                          <span className="block truncate font-mono text-[10px] text-zinc-400">
+                            {st.realesrgan_bin_path}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="text-amber-200">
+                            Chưa có file <code>realesrgan-ncnn-vulkan.exe</code> (~40MB portable GPU Vulkan). Bấm nút bên dưới để tải và cài tự động 1 lần duy nhất:
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => installEsrganMutation.mutate()}
+                            disabled={installEsrganMutation.isPending}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            {installEsrganMutation.isPending
+                              ? "Đang tải từ GitHub..."
+                              : "Tải & Cài AI Real-ESRGAN (GPU)"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -2699,6 +3327,66 @@ export function VideoStudioEditorView() {
                         <Trash2 className="h-3 w-3" />
                         Xóa lớp
                       </button>
+                    </div>
+
+                    {/* Display Time Window (Optional Hook / CTA timing) */}
+                    <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/80 p-2">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="inline-flex items-center gap-1 font-medium text-zinc-300">
+                          <Clock className="h-3 w-3 text-amber-400" />
+                          Thời gian hiện lớp (trống = suốt video)
+                        </span>
+                        <div className="flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateOverlay(selectedOverlay.id, { start_seconds: 0, end_seconds: 3 })
+                            }
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-300 hover:bg-amber-500/25"
+                          >
+                            Hook 0–3s
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateOverlay(selectedOverlay.id, { start_seconds: null, end_seconds: null })
+                            }
+                            className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-700"
+                          >
+                            Suốt video
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="number"
+                          min={0}
+                          max={3600}
+                          step={0.5}
+                          placeholder="Từ (s)"
+                          value={selectedOverlay.start_seconds ?? ""}
+                          onChange={(e) =>
+                            updateOverlay(selectedOverlay.id, {
+                              start_seconds: e.target.value === "" ? null : Math.max(0, Number(e.target.value)),
+                            })
+                          }
+                          className="w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-white"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={3600}
+                          step={0.5}
+                          placeholder="Đến (s)"
+                          value={selectedOverlay.end_seconds ?? ""}
+                          onChange={(e) =>
+                            updateOverlay(selectedOverlay.id, {
+                              end_seconds: e.target.value === "" ? null : Math.max(0, Number(e.target.value)),
+                            })
+                          }
+                          className="w-full rounded border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-white"
+                        />
+                      </div>
                     </div>
 
                     {selectedOverlay.kind === "text" ? (
