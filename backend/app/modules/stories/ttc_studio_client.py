@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -9,6 +8,7 @@ import httpx
 from app.modules.stories.cms_client import (
     CmsApiError,
     build_suffixed_slug,
+    prepare_upload_image,
     truncate_cms_text,
 )
 from app.modules.stories.parsers import slugify
@@ -168,6 +168,7 @@ class TtcStudioClient:
         meta_description: str,
         csrf_token: str | None = None,
         skip_host_cover: bool = False,
+        fetch_hosted_cover: bool = False,
     ) -> dict[str, Any]:
         clean_title = truncate_cms_text(title, TTC_STUDIO_MAX_TITLE_LEN) or "Untitled Chapter"
         if len(clean_title) < 4:
@@ -182,7 +183,8 @@ class TtcStudioClient:
             if not csrf:
                 raise CmsApiError("Không lấy được csrf_token trên /partner/yield/new.")
 
-        use_local_cover = bool(cover_local_path and Path(cover_local_path).is_file())
+        prepared_cover = prepare_upload_image(cover_local_path)
+        use_local_cover = prepared_cover is not None
         has_remote_cover = (
             not use_local_cover
             and bool(cover_image_url and cover_image_url.strip().startswith("https://"))
@@ -212,7 +214,7 @@ class TtcStudioClient:
             if use_host_cover_flag:
                 form_data["host_cover_url"] = "1"
 
-            files = _build_multipart_files(cover_local_path if use_local_cover else None)
+            files = _build_multipart_files(None, prepared=prepared_cover)
             try:
                 resp = await client.post(
                     f"{origin}/partner/yield/create",
@@ -254,13 +256,46 @@ class TtcStudioClient:
                 }
 
             if "/partner/yield/create" not in parsed_url.path:
-                list_resp = await client.get(
-                    f"{origin}/partner/yield", params={"domain": domain_id, "per_page": "30"}
+                rows = self._parse_article_rows(resp.text, target_host)
+                matched_row = next(
+                    (
+                        row
+                        for row in rows
+                        if candidate_slug in (row.get("slug") or "") or row.get("title") == clean_title
+                    ),
+                    None,
                 )
-                rows = self._parse_article_rows(list_resp.text, target_host)
-                for row in rows:
-                    if candidate_slug in (row.get("slug") or "") or row.get("title") == clean_title:
-                        return row
+                if matched_row is None:
+                    list_resp = await client.get(
+                        f"{origin}/partner/yield", params={"domain": domain_id, "per_page": "30"}
+                    )
+                    rows = self._parse_article_rows(list_resp.text, target_host)
+                    matched_row = next(
+                        (
+                            row
+                            for row in rows
+                            if candidate_slug in (row.get("slug") or "") or row.get("title") == clean_title
+                        ),
+                        None,
+                    )
+                if matched_row is not None:
+                    if fetch_hosted_cover and matched_row.get("postId"):
+                        try:
+                            edit_resp = await client.get(
+                                f"{origin}/partner/yield/edit",
+                                params={"domain": domain_id, "article": str(matched_row["postId"])},
+                            )
+                            if edit_resp.status_code == 200:
+                                edit_soup = BeautifulSoup(edit_resp.text, "html.parser")
+                                cover_input = edit_soup.find("input", {"name": "featured_image_url"})
+                                hosted_val = (
+                                    str(cover_input.get("value") or "").strip() if cover_input else ""
+                                )
+                                if hosted_val:
+                                    matched_row = {**matched_row, "hosted_cover_url": hosted_val}
+                        except httpx.HTTPError:
+                            pass
+                    return matched_row
 
             err_text = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)[:300]
             if "slug" in err_text.lower() or "already" in err_text.lower() or "duplicate" in err_text.lower():
@@ -608,6 +643,7 @@ class TtcStudioClient:
                     meta_description=m1,
                     csrf_token=session_csrf,
                     skip_host_cover=False,
+                    fetch_hosted_cover=bool(len(chapter_specs) > 1 and (cover_local_path or cover_image_url)),
                 )
                 hosted_cover = first_rec.pop("hosted_cover_url", None)
                 reused_cover = (
