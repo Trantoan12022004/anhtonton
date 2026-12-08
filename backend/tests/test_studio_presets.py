@@ -481,3 +481,140 @@ def test_bundled_studio_defaults_seed_filters_icons_outros_presets_once(
             assert {p["name"] for p in after_del} == {"Preset 2", "Preset 3"}
     finally:
         app.dependency_overrides.clear()
+
+
+def test_preset_export_config_fps_cq_strip_metadata_color_motion_audio_and_timed_overlay(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify full end-to-end persistence and real FFmpeg render of new Studio export & editing options."""
+    import json as _json
+
+    monkeypatch.setattr(cfg_mod.get_settings(), "media_dir", str(tmp_path / "media"))
+    ff = cfg_mod.get_settings().ffmpeg_path
+    fp = cfg_mod.get_settings().ffprobe_path
+
+    # Create a 2s 24fps vertical video with explicit legacy metadata tags
+    src_mp4 = tmp_path / "media" / "reels_download" / "meta_src.mp4"
+    src_mp4.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ff,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=360x640:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-metadata",
+            "title=OLD_SOURCE_TITLE",
+            "-metadata",
+            "artist=OLD_CAMERA_TAG",
+            str(src_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    client = _build_test_client()
+    try:
+        with client:
+            export_cfg = {
+                "target_fps": "30",
+                "output_resolution": "720x1280",
+                "quality_cq_crf": 23,
+                "strip_metadata": True,
+                "horizontal_flip": True,
+                "brightness": 0.04,
+                "contrast": 1.06,
+                "saturation": 1.1,
+                "vignette_strength": 35.0,
+                "motion_zoom_mode": "zoom_in",
+                "motion_zoom_percent": 6.0,
+                "trim_start_seconds": 0.2,
+                "trim_end_seconds": 0.2,
+                "fade_in_seconds": 0.2,
+                "fade_out_seconds": 0.2,
+                "audio_volume_percent": 110,
+                "audio_normalize_loudness": True,
+                "audio_voice_clarity": True,
+            }
+            r_create = client.post(
+                "/api/v1/studio/presets",
+                json={
+                    "name": "Reels Pro Clean 30fps",
+                    "zoom_percent": 100.0,
+                    "speed": 1.0,
+                    "overlays": [
+                        {
+                            "id": "hook_top",
+                            "kind": "text",
+                            "text": "WAIT FOR IT",
+                            "x_percent": 50,
+                            "y_percent": 18,
+                            "start_seconds": 0.0,
+                            "end_seconds": 1.0,
+                        }
+                    ],
+                    "export_config": export_cfg,
+                },
+            )
+            assert r_create.status_code == 201, r_create.text
+            created = r_create.json()
+            preset_id = created["id"]
+            assert created["export_config"]["target_fps"] == "30"
+            assert created["export_config"]["output_resolution"] == "720x1280"
+            assert created["export_config"]["quality_cq_crf"] == 23
+            assert created["export_config"]["strip_metadata"] is True
+            assert created["export_config"]["horizontal_flip"] is True
+            assert created["overlays"][0]["start_seconds"] == 0.0
+            assert created["overlays"][0]["end_seconds"] == 1.0
+
+            # Duplicate must preserve export_config & timed overlays
+            r_dup = client.post(f"/api/v1/studio/presets/{preset_id}/duplicate")
+            assert r_dup.status_code == 201
+            dup = r_dup.json()
+            assert dup["export_config"]["target_fps"] == "30"
+            assert dup["export_config"]["audio_normalize_loudness"] is True
+
+            # Real FFmpeg render via inline test-render-jobs
+            r_job = client.post(
+                f"/api/v1/studio/presets/{preset_id}/test-render-jobs?inline=true",
+                json={"video_path": str(src_mp4)},
+            )
+            assert r_job.status_code == 202, r_job.text
+            job_data = r_job.json()
+            assert job_data["status"] == "done", job_data
+            res = job_data["result"]
+            assert res is not None
+            out_path = Path(res["output_path"])
+            assert out_path.is_file()
+            assert res["width"] == 720
+            assert res["height"] == 1280
+            # 2.0s trimmed by 0.2s start + 0.2s end -> ~1.6s
+            assert 1.2 <= (res["duration_seconds"] or 0.0) <= 1.85
+
+            # Inspect rendered MP4 with ffprobe: FPS == 30 and old metadata stripped!
+            probe = subprocess.run(
+                [fp, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(out_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            pdata = _json.loads(probe.stdout)
+            tags = (pdata.get("format") or {}).get("tags") or {}
+            tags_str = _json.dumps(tags)
+            assert "OLD_SOURCE_TITLE" not in tags_str
+            assert "OLD_CAMERA_TAG" not in tags_str
+            v_stream = next(s for s in pdata["streams"] if s.get("codec_type") == "video")
+            fps_parts = str(v_stream.get("avg_frame_rate") or "0/1").split("/")
+            fps_val = float(fps_parts[0]) / max(1.0, float(fps_parts[1]))
+            assert 29.0 <= fps_val <= 31.0
+    finally:
+        app.dependency_overrides.clear()

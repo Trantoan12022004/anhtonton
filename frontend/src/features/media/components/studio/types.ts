@@ -112,11 +112,37 @@ export interface CanvasOverlayItem {
   crop_y_percent?: number;
   width_percent: number;
   height_percent?: number | null;
+  start_seconds?: number | null;
+  end_seconds?: number | null;
 }
 
 export type EnhanceMode = "none" | "hd_fast" | "ai_realesrgan";
 export type BackgroundMode = "blur" | "black";
 export type WhisperModel = "base.en" | "small.en";
+export type TargetFps = "auto" | "24" | "30" | "60";
+export type OutputResolution = "source" | "1080x1920" | "720x1280";
+export type MotionZoomMode = "none" | "zoom_in" | "zoom_out";
+
+export interface VideoEditExportConfig {
+  target_fps: TargetFps;
+  output_resolution: OutputResolution;
+  quality_cq_crf: number;
+  strip_metadata: boolean;
+  horizontal_flip: boolean;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  vignette_strength: number;
+  motion_zoom_mode: MotionZoomMode;
+  motion_zoom_percent: number;
+  trim_start_seconds: number;
+  trim_end_seconds: number;
+  fade_in_seconds: number;
+  fade_out_seconds: number;
+  audio_volume_percent: number;
+  audio_normalize_loudness: boolean;
+  audio_voice_clarity: boolean;
+}
 
 export interface StudioPresetItem {
   id: number;
@@ -138,6 +164,7 @@ export interface StudioPresetItem {
   subtitle_model: WhisperModel;
   subtitle_config: SubtitleConfig;
   overlays: CanvasOverlayItem[];
+  export_config?: VideoEditExportConfig;
   preview_video_path: string | null;
   preview_thumbnail_url: string | null;
   preview_stream_url: string | null;
@@ -166,6 +193,7 @@ export interface StudioPresetPayload {
   subtitle_model: WhisperModel;
   subtitle_config: SubtitleConfig;
   overlays: CanvasOverlayItem[];
+  export_config: VideoEditExportConfig;
 }
 
 export interface PresetTestRenderResult {
