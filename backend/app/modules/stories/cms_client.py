@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 from pathlib import Path
 import re
 from typing import Any
@@ -15,6 +16,107 @@ CMS_MAX_SEARCH_LEN = 200
 CMS_MAX_TITLE_LEN = 240
 CMS_MAX_SEO_TITLE_LEN = 160
 CMS_MAX_SLUG_LEN = 200
+CMS_MAX_COVER_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+_SUPPORTED_WEB_IMAGE_EXTS: dict[str, tuple[str, str]] = {
+    ".jpg": ("image/jpeg", ".jpg"),
+    ".jpeg": ("image/jpeg", ".jpg"),
+    ".jfif": ("image/jpeg", ".jpg"),
+    ".png": ("image/png", ".png"),
+    ".webp": ("image/webp", ".webp"),
+    ".gif": ("image/gif", ".gif"),
+}
+
+
+def detect_image_mime_and_ext(raw_bytes: bytes) -> tuple[str, str] | None:
+    """Detect supported web image (MIME, extension) from magic bytes.
+
+    Avoids Windows mimetypes.guess_type(), which returns (None, None) for .webp on Python 3.10.
+    """
+    if not raw_bytes:
+        return None
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return ("image/jpeg", ".jpg")
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("image/png", ".png")
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ("image/gif", ".gif")
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return ("image/webp", ".webp")
+    return None
+
+
+def looks_like_markup_or_text(raw_bytes: bytes) -> bool:
+    """Return True if raw_bytes clearly starts with HTML/XML/SVG markup instead of binary image data."""
+    head = raw_bytes[:256].lstrip().lower()
+    return head.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<svg", b"<?xml"))
+
+
+def prepare_upload_image(
+    local_path: str | Path | None,
+    *,
+    max_bytes: int = CMS_MAX_COVER_IMAGE_BYTES,
+) -> tuple[str, bytes, str] | None:
+    """Return (filename, bytes, mime_type) guaranteed to be JPEG/PNG/WebP/GIF within max_bytes, or None.
+
+    - Sniffs real format via magic bytes so .webp always sends 'image/webp' (even on Windows)
+      and mismatched extensions (e.g. WebP bytes saved as .jpg) get matching filename & MIME.
+    - Converts other Pillow-readable formats (e.g. AVIF/BMP/TIFF) or oversized images to JPEG/PNG.
+    - Returns None for missing, empty, HTML error pages, or unreadable files so callers can fall back.
+    """
+    if not local_path:
+        return None
+    path = Path(local_path)
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    if not raw_bytes or looks_like_markup_or_text(raw_bytes):
+        return None
+
+    stem = path.stem or "cover"
+    detected = detect_image_mime_and_ext(raw_bytes)
+    if detected is not None and len(raw_bytes) <= max_bytes:
+        mime, ext = detected
+        suffix_info = _SUPPORTED_WEB_IMAGE_EXTS.get(path.suffix.lower())
+        upload_name = path.name if suffix_info and suffix_info[0] == mime else f"{stem}{ext}"
+        return (upload_name, raw_bytes, mime)
+
+    # Unsupported format (e.g. AVIF/BMP/TIFF) or oversized (> max_bytes): attempt Pillow conversion
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if has_alpha and len(raw_bytes) <= max_bytes:
+                out_png = io.BytesIO()
+                img.convert("RGBA").save(out_png, format="PNG", optimize=True)
+                converted_png = out_png.getvalue()
+                if len(converted_png) <= max_bytes:
+                    return (f"{stem}.png", converted_png, "image/png")
+
+            rgb_img = img.convert("RGB")
+            for quality in (88, 78, 68):
+                out_jpg = io.BytesIO()
+                rgb_img.save(out_jpg, format="JPEG", quality=quality, optimize=True)
+                converted_jpg = out_jpg.getvalue()
+                if len(converted_jpg) <= max_bytes:
+                    return (f"{stem}.jpg", converted_jpg, "image/jpeg")
+
+            rgb_img.thumbnail((2048, 2048))
+            out_jpg = io.BytesIO()
+            rgb_img.save(out_jpg, format="JPEG", quality=80, optimize=True)
+            converted_jpg = out_jpg.getvalue()
+            if len(converted_jpg) <= max_bytes:
+                return (f"{stem}.jpg", converted_jpg, "image/jpeg")
+    except Exception:
+        return None
+    return None
 
 
 class CmsApiError(Exception):
