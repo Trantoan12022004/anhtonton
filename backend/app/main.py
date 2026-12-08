@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal, init_db
+from app.core.proxy import load_meta_proxy_from_db
 from app.modules.analytics import models as _analytics_models  # noqa: F401
 from app.modules.analytics import service as analytics_service
 from app.modules.analytics.router import router as analytics_router
@@ -32,6 +33,7 @@ async def lifespan(_app: FastAPI):
     _ = settings.resolved_media_dir
     init_db()
     with SessionLocal() as db:
+        load_meta_proxy_from_db(db)
         analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
         autopost_service.recover_orphaned_campaigns(db)
     analytics_scheduler.start()

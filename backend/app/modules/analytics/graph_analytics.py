@@ -10,6 +10,11 @@ from app.core.meta_rate_guard import (
     is_sync_abort_error,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 # Valid Reels video_insights metrics (post_impressions_unique was deprecated by Meta and caused 400 fallback loops)
@@ -147,9 +152,22 @@ class MetaAnalyticsClient:
         self.timeout = timeout or settings.meta_graph_timeout_seconds
         self.base_url = f"https://graph.facebook.com/{self.api_version}"
         self._client: httpx.AsyncClient | None = None
+        self._client_proxy_gen: int | None = None
+        self._active_proxy_label: str | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
+        try:
+            proxy_kwargs, proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+
+        needs_recreate = (
+            self._client is None
+            or self._client.is_closed
+            or (self._client_proxy_gen is not None and self._client_proxy_gen != proxy_gen)
+            or (bool(proxy_kwargs) and self._client_proxy_gen != proxy_gen)
+        )
+        if needs_recreate:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout, connect=8.0),
                 limits=httpx.Limits(
@@ -157,13 +175,20 @@ class MetaAnalyticsClient:
                     max_keepalive_connections=4,
                     keepalive_expiry=30.0,
                 ),
+                **proxy_kwargs,
             )
+            self._client_proxy_gen = proxy_gen
+            self._active_proxy_label = proxy_label
+        else:
+            self._active_proxy_label = proxy_label
         return self._client
 
     async def aclose(self) -> None:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
             self._client = None
+        self._client_proxy_gen = None
+        self._active_proxy_label = None
 
     def _headers(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
@@ -206,10 +231,10 @@ class MetaAnalyticsClient:
         client = self._get_client()
         try:
             response = await client.get(url, headers=self._headers(token), params=params)
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Graph API (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Graph API: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "gọi Meta Graph API")
+            ) from exc
         try:
             data = self._parse_response(response)
         except MetaGraphError as exc:

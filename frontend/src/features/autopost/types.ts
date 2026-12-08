@@ -48,6 +48,12 @@ export interface AutoPostSettings {
   avatar_crop_mode: AvatarCropMode;
   avatar_delay_min_seconds: number;
   avatar_delay_max_seconds: number;
+  proxy_enabled: boolean;
+  proxy_configured: boolean;
+  proxy_host: string | null;
+  proxy_port: number | null;
+  proxy_username: string | null;
+  proxy_masked: string | null;
   updated_at: string;
 }
 
@@ -65,6 +71,19 @@ export interface AutoPostSettingsUpdatePayload {
   avatar_crop_mode?: AvatarCropMode;
   avatar_delay_min_seconds?: number;
   avatar_delay_max_seconds?: number;
+  proxy_enabled?: boolean;
+  proxy_raw?: string | null;
+  clear_proxy?: boolean;
+}
+
+export interface AutoPostProxyTestResponse {
+  ok: boolean;
+  outbound_ip: string | null;
+  latency_ms: number | null;
+  meta_reachable: boolean;
+  meta_latency_ms: number | null;
+  proxy_masked: string | null;
+  message: string;
 }
 
 export interface AutoPostTokenGroup {

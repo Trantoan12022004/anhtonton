@@ -1469,3 +1469,187 @@ def test_first_post_auto_avatar_crop_modes_skip_rules_and_non_fatal_error(tmp_pa
             assert p2_row is not None and p2_row.avatar_auto_set_at is None
     finally:
         app.dependency_overrides.clear()
+
+
+def test_proxy_parser_fail_closed_and_client_generation_refresh() -> None:
+    import pytest
+    from app.core.proxy import (
+        ProxyConfigurationError,
+        build_meta_httpx_kwargs,
+        format_meta_proxy_network_error,
+        parse_proxy_string,
+        reset_meta_proxy_runtime,
+        sanitize_proxy_secrets,
+        set_meta_proxy_runtime,
+    )
+    from app.modules.analytics.graph_analytics import MetaAnalyticsClient
+    from app.modules.autopost.publisher import MetaReelsPublisher, classify_publish_error
+    from app.modules.facebook.graph_client import MetaGraphError
+
+    try:
+        # 1. Parse host:port:user:pass (including special characters in password)
+        p1 = parse_proxy_string("proxy.example.net:15951:demo-user:Pa@ss:123")
+        assert p1.scheme == "http"
+        assert p1.host == "proxy.example.net"
+        assert p1.port == 15951
+        assert p1.username == "demo-user"
+        assert p1.password == "Pa@ss:123"
+        assert p1.proxy_url == "http://demo-user:Pa%40ss%3A123@proxy.example.net:15951"
+        assert "Pa@ss:123" not in p1.masked_display
+        assert "proxy.example.net:15951" in p1.masked_display
+
+        # 2. Parse host:port, user:pass@host:port, and http:// URL
+        p2 = parse_proxy_string("10.0.0.5:8080")
+        assert p2.proxy_url == "http://10.0.0.5:8080"
+        assert p2.username is None
+
+        p3 = parse_proxy_string("alice:secret@proxy2.example.net:3128")
+        assert p3.proxy_url == "http://alice:secret@proxy2.example.net:3128"
+
+        p4 = parse_proxy_string("https://bob:pw@secure.example.net:443")
+        assert p4.scheme == "https"
+        assert p4.proxy_url == "https://bob:pw@secure.example.net:443"
+
+        # 3. Invalid formats rejected cleanly
+        for bad in ("", "badhost", "host:99999", "host:abc", "socks5://1.2.3.4:1080", "host:8080 with space"):
+            with pytest.raises(ProxyConfigurationError):
+                parse_proxy_string(bad)
+
+        # 4. Secret scrubbing & transient error classification
+        scrubbed = sanitize_proxy_secrets("ConnectError to http://alice:SuperSecret@1.2.3.4:8080")
+        assert "SuperSecret" not in scrubbed
+        assert "***:***@" in scrubbed
+
+        proxy_err = MetaGraphError(
+            format_meta_proxy_network_error(
+                RuntimeError("407 Proxy Authentication Required"),
+                "proxy.example.net:15951",
+                "khởi tạo phiên tải Reels",
+            )
+        )
+        assert "407" in proxy_err.message
+        assert classify_publish_error(proxy_err) == "transient"
+
+        # 5. Fail-closed when proxy enabled without valid URL
+        set_meta_proxy_runtime(True, None)
+        with pytest.raises(ProxyConfigurationError):
+            build_meta_httpx_kwargs()
+        pub = MetaReelsPublisher()
+        with pytest.raises(MetaGraphError, match="bảo vệ IP thật"):
+            pub._get_client()
+        ana = MetaAnalyticsClient()
+        with pytest.raises(MetaGraphError, match="bảo vệ IP thật"):
+            ana._get_client()
+
+        # 6. Enabling valid proxy injects proxy kwargs & changing proxy recreates httpx client
+        set_meta_proxy_runtime(True, "proxy1.example.net:8000:u1:p1")
+        kwargs1, gen1, label1 = build_meta_httpx_kwargs()
+        assert kwargs1 == {"proxy": "http://u1:p1@proxy1.example.net:8000", "trust_env": False}
+        assert label1 and "proxy1.example.net:8000" in label1
+
+        c_pub_1 = pub._get_client()
+        c_ana_1 = ana._get_client()
+        assert pub._get_client() is c_pub_1
+        assert ana._get_client() is c_ana_1
+
+        set_meta_proxy_runtime(True, "proxy2.example.net:9000:u2:p2")
+        kwargs2, gen2, _ = build_meta_httpx_kwargs()
+        assert gen2 > gen1
+        assert kwargs2["proxy"] == "http://u2:p2@proxy2.example.net:9000"
+        c_pub_2 = pub._get_client()
+        c_ana_2 = ana._get_client()
+        assert c_pub_2 is not c_pub_1
+        assert c_ana_2 is not c_ana_1
+
+        # Turning off proxy switches back to direct (no proxy kwargs)
+        set_meta_proxy_runtime(False, None)
+        kwargs3, _gen3, label3 = build_meta_httpx_kwargs()
+        assert kwargs3 == {}
+        assert label3 is None
+        assert pub._get_client() is not c_pub_2
+    finally:
+        reset_meta_proxy_runtime()
+
+
+def test_autopost_proxy_settings_api_and_test_endpoint(tmp_path: Path, monkeypatch) -> None:
+    from app.core import proxy as proxy_mod
+    from app.modules.autopost import service as autopost_svc
+
+    client, _TestingSession, _ = _build_client(tmp_path)
+    tested_inputs: list[str] = []
+
+    async def _fake_test_outbound_proxy(raw_proxy: str, *, timeout: float = 15.0):
+        tested_inputs.append(raw_proxy)
+        parsed = proxy_mod.parse_proxy_string(raw_proxy)
+        return proxy_mod.ProxyTestResult(
+            ok=True,
+            outbound_ip="203.0.113.55",
+            latency_ms=142,
+            meta_reachable=True,
+            meta_latency_ms=188,
+            proxy_masked=parsed.masked_display,
+            message=f"Kết nối Proxy thành công! IP đầu ra: 203.0.113.55 (142 ms).",
+        )
+
+    monkeypatch.setattr(autopost_svc, "test_outbound_proxy", _fake_test_outbound_proxy)
+
+    try:
+        proxy_mod.reset_meta_proxy_runtime()
+
+        # 1. Enabling proxy without configuring a proxy string must return 400
+        r_bad = client.put("/api/v1/autopost/settings", json={"proxy_enabled": True})
+        assert r_bad.status_code == 400
+
+        # 2. Save valid host:port:user:pass and enable proxy -> password NEVER returned in response
+        r_save = client.put(
+            "/api/v1/autopost/settings",
+            json={
+                "proxy_enabled": True,
+                "proxy_raw": "proxy.demo.net:15951:demo_user:VerySecret99",
+            },
+        )
+        assert r_save.status_code == 200, r_save.text
+        assert "VerySecret99" not in r_save.text
+        body = r_save.json()
+        assert body["proxy_enabled"] is True
+        assert body["proxy_configured"] is True
+        assert body["proxy_host"] == "proxy.demo.net"
+        assert body["proxy_port"] == 15951
+        assert body["proxy_username"] == "demo_user"
+        assert "proxy.demo.net:15951" in (body["proxy_masked"] or "")
+
+        # Verify runtime proxy was updated immediately
+        kw, _gen, _lbl = proxy_mod.build_meta_httpx_kwargs()
+        assert kw["proxy"] == "http://demo_user:VerySecret99@proxy.demo.net:15951"
+        assert kw["trust_env"] is False
+
+        # 3. Test saved proxy (omitting proxy_raw) -> uses DB stored proxy cleanly
+        r_test_saved = client.post("/api/v1/autopost/proxy/test", json={})
+        assert r_test_saved.status_code == 200, r_test_saved.text
+        t_data = r_test_saved.json()
+        assert t_data["ok"] is True
+        assert t_data["outbound_ip"] == "203.0.113.55"
+        assert t_data["meta_reachable"] is True
+        assert "VerySecret99" not in r_test_saved.text
+        assert tested_inputs[-1] == "proxy.demo.net:15951:demo_user:VerySecret99"
+
+        # 4. Test an unsaved candidate proxy before saving
+        r_test_cand = client.post(
+            "/api/v1/autopost/proxy/test",
+            json={"proxy_raw": "cand.demo.net:9090:u2:p2"},
+        )
+        assert r_test_cand.status_code == 200
+        assert tested_inputs[-1] == "cand.demo.net:9090:u2:p2"
+
+        # 5. Clear proxy -> disables proxy and clears runtime cache
+        r_clear = client.put("/api/v1/autopost/settings", json={"clear_proxy": True})
+        assert r_clear.status_code == 200
+        c_body = r_clear.json()
+        assert c_body["proxy_enabled"] is False
+        assert c_body["proxy_configured"] is False
+        assert c_body["proxy_masked"] is None
+        kw_after, _, _ = proxy_mod.build_meta_httpx_kwargs()
+        assert kw_after == {}
+    finally:
+        proxy_mod.reset_meta_proxy_runtime()
+        app.dependency_overrides.clear()

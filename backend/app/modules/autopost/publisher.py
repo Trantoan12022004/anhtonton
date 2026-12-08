@@ -14,6 +14,11 @@ from app.core.meta_rate_guard import (
     is_circuit_breaker_error,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 
@@ -68,7 +73,7 @@ def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_
 
     if exc.status_code is not None and exc.status_code >= 500:
         return "transient"
-    if "timeout" in msg or "lỗi mạng" in msg or "connection" in msg:
+    if "timeout" in msg or "lỗi mạng" in msg or "connection" in msg or "proxy" in msg:
         return "transient"
 
     if exc.code is not None:
@@ -86,16 +91,35 @@ class MetaReelsPublisher:
         self.rupload_base = f"https://rupload.facebook.com/video-upload/{self.graph_version}"
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        self._client_proxy_gen: int | None = None
+        self._active_proxy_label: str | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self.timeout)
+        try:
+            proxy_kwargs, proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+
+        needs_recreate = (
+            self._client is None
+            or self._client.is_closed
+            or (self._client_proxy_gen is not None and self._client_proxy_gen != proxy_gen)
+            or (bool(proxy_kwargs) and self._client_proxy_gen != proxy_gen)
+        )
+        if needs_recreate:
+            self._client = httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs)
+            self._client_proxy_gen = proxy_gen
+            self._active_proxy_label = proxy_label
+        else:
+            self._active_proxy_label = proxy_label
         return self._client
 
     async def aclose(self) -> None:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
         self._client = None
+        self._client_proxy_gen = None
+        self._active_proxy_label = None
 
     def _parse(self, response: httpx.Response) -> dict[str, Any]:
         try:
@@ -155,10 +179,10 @@ class MetaReelsPublisher:
                 headers=auth_headers,
                 data={"upload_phase": "start"},
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi khởi tạo phiên tải Reels lên Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi khởi tạo phiên tải Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "khởi tạo phiên tải Reels")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_start.headers)
         try:
@@ -211,10 +235,10 @@ class MetaReelsPublisher:
                 },
                 content=_stream_video_chunks(),
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi tải file video lên máy chủ rupload của Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi upload binary Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "upload binary Reels lên Meta")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_upload.headers)
         try:
@@ -238,10 +262,10 @@ class MetaReelsPublisher:
                     "description": description or "",
                 },
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi xác nhận xuất bản Reels trên Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi xuất bản Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "xác nhận xuất bản Reels")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_finish.headers)
         try:
@@ -343,7 +367,9 @@ class MetaReelsPublisher:
                     # Only retry transient / processing errors on next attempt (avoid spamming all targets)
                     break
                 except httpx.HTTPError as exc:
-                    last_exc = MetaGraphError(f"Lỗi mạng khi gửi bình luận đầu tiên: {exc}")
+                    last_exc = MetaGraphError(
+                        format_meta_proxy_network_error(exc, self._active_proxy_label, "gửi bình luận đầu tiên")
+                    )
                     break
 
         if isinstance(last_exc, MetaGraphError):
@@ -373,10 +399,10 @@ class MetaReelsPublisher:
                 headers=auth_headers,
                 files={"source": (image_path.name or "avatar.jpg", image_bytes, "image/jpeg")},
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi tải ảnh đại diện Fanpage lên Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi đổi ảnh đại diện Fanpage: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "đổi ảnh đại diện Fanpage")
+            ) from exc
 
         inspect_response_usage(page_access_token, resp.headers)
         try:

@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Crop,
   Gauge,
+  Globe,
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
   Save,
   ShieldCheck,
   Sliders,
+  Trash2,
   Trophy,
+  Wifi,
 } from "lucide-react";
-import { fetchAutoPostSettings, updateAutoPostSettings } from "../api";
-import type { AvatarCropMode } from "../types";
+import { fetchAutoPostSettings, testAutoPostProxy, updateAutoPostSettings } from "../api";
+import type { AutoPostProxyTestResponse, AvatarCropMode } from "../types";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -36,6 +40,9 @@ export function AutoPostSettingsPanel() {
   const [avatarCropMode, setAvatarCropMode] = useState<AvatarCropMode>("square_center");
   const [avatarDelayMin, setAvatarDelayMin] = useState<string>("30");
   const [avatarDelayMax, setAvatarDelayMax] = useState<string>("60");
+  const [proxyEnabled, setProxyEnabled] = useState<boolean>(false);
+  const [proxyRawInput, setProxyRawInput] = useState<string>("");
+  const [proxyTestResult, setProxyTestResult] = useState<AutoPostProxyTestResponse | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -54,6 +61,7 @@ export function AutoPostSettingsPanel() {
     setAvatarCropMode(s.avatar_crop_mode ?? "square_center");
     setAvatarDelayMin(String(s.avatar_delay_min_seconds ?? 30));
     setAvatarDelayMax(String(s.avatar_delay_max_seconds ?? 60));
+    setProxyEnabled(Boolean(s.proxy_enabled));
   }, [settingsQuery.data]);
 
   const saveMutation = useMutation({
@@ -72,11 +80,44 @@ export function AutoPostSettingsPanel() {
         avatar_crop_mode: avatarCropMode,
         avatar_delay_min_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMin) || 0)),
         avatar_delay_max_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMax) || 0)),
+        proxy_enabled: proxyEnabled,
+        proxy_raw: proxyRawInput.trim() ? proxyRawInput.trim() : undefined,
       }),
     onSuccess: () => {
+      setProxyRawInput("");
       void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
       setSavedNotice("Đã lưu cài đặt Auto Post thành công!");
       setTimeout(() => setSavedNotice(null), 3500);
+    },
+  });
+
+  const clearProxyMutation = useMutation({
+    mutationFn: () => updateAutoPostSettings({ clear_proxy: true, proxy_enabled: false }),
+    onSuccess: () => {
+      setProxyRawInput("");
+      setProxyEnabled(false);
+      setProxyTestResult(null);
+      void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
+      setSavedNotice("Đã xóa cấu hình Proxy và chuyển về kết nối trực tiếp.");
+      setTimeout(() => setSavedNotice(null), 3500);
+    },
+  });
+
+  const testProxyMutation = useMutation({
+    mutationFn: () => testAutoPostProxy(proxyRawInput.trim() || null),
+    onSuccess: (res) => {
+      setProxyTestResult(res);
+    },
+    onError: (err) => {
+      setProxyTestResult({
+        ok: false,
+        outbound_ip: null,
+        latency_ms: null,
+        meta_reachable: false,
+        meta_latency_ms: null,
+        proxy_masked: null,
+        message: (err as Error).message,
+      });
     },
   });
 
@@ -301,6 +342,119 @@ export function AutoPostSettingsPanel() {
               Mặc định 30–60 giây. Nếu đổi Avatar gặp lỗi không nghiêm trọng, hệ thống vẫn ghi cảnh báo và tiếp tục đăng Reels bình thường.
             </p>
           </div>
+        </div>
+
+        {/* Outbound Proxy for all Facebook / Meta API traffic */}
+        <div className="space-y-3 rounded-xl border border-sky-500/25 bg-sky-950/15 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-sky-200">
+              <input
+                type="checkbox"
+                checked={proxyEnabled}
+                onChange={(e) => setProxyEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+              />
+              <Globe className="h-3.5 w-3.5 text-sky-400" />
+              Bật Proxy đi ra Internet cho toàn bộ kết nối Facebook / Meta
+            </label>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                settingsQuery.data?.proxy_enabled && settingsQuery.data?.proxy_configured
+                  ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border border-zinc-700 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              {settingsQuery.data?.proxy_enabled && settingsQuery.data?.proxy_configured
+                ? `Đang dùng Proxy (${settingsQuery.data.proxy_host}:${settingsQuery.data.proxy_port})`
+                : "Đang đi thẳng IP máy"}
+            </span>
+          </div>
+
+          <p className="text-[11px] text-zinc-400">
+            Áp dụng cho toàn bộ luồng gọi Meta Graph API: <strong>Đăng Reels, Bình luận đầu tiên, Đổi Avatar, Đồng bộ Analytics, Kiểm tra Token &amp; BM</strong>. Chế độ <strong>Fail-closed</strong>: khi đã bật Proxy, nếu proxy lỗi/hết hạn hệ thống sẽ báo lỗi và <strong>không</strong> tự rớt về IP thật của máy.
+          </p>
+
+          {settingsQuery.data?.proxy_configured && settingsQuery.data.proxy_masked && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
+              <span>
+                Proxy đã lưu:{" "}
+                <code className="rounded bg-zinc-900 px-1.5 py-0.5 text-sky-300">
+                  {settingsQuery.data.proxy_masked}
+                </code>
+              </span>
+              <button
+                type="button"
+                onClick={() => clearProxyMutation.mutate()}
+                disabled={clearProxyMutation.isPending}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" />
+                Xóa proxy
+              </button>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-zinc-300">
+              {settingsQuery.data?.proxy_configured
+                ? "Nhập chuỗi Proxy mới để thay thế (để trống nếu giữ nguyên Proxy đã lưu)"
+                : "Chuỗi cấu hình HTTP Proxy (host:port:user:pass hoặc http://user:pass@host:port)"}
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={proxyRawInput}
+                onChange={(e) => setProxyRawInput(e.target.value)}
+                placeholder="host:port:username:password (hoặc host:port)"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => testProxyMutation.mutate()}
+                disabled={
+                  testProxyMutation.isPending ||
+                  (!proxyRawInput.trim() && !settingsQuery.data?.proxy_configured)
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                {testProxyMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="h-3.5 w-3.5" />
+                )}
+                Kiểm tra Proxy
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Hỗ trợ dán nhanh dạng <code>host:port:user:pass</code>, <code>host:port</code>, <code>user:pass@host:port</code> hoặc <code>http://user:pass@host:port</code>. Mật khẩu luôn được ẩn khỏi log và giao diện sau khi lưu.
+            </p>
+          </div>
+
+          {proxyTestResult && (
+            <div
+              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                proxyTestResult.ok
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+              }`}
+            >
+              {proxyTestResult.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <div className="space-y-0.5">
+                <div>{proxyTestResult.message}</div>
+                {proxyTestResult.ok && proxyTestResult.proxy_masked && (
+                  <div className="text-[11px] text-emerald-400/80">
+                    Endpoint: <code>{proxyTestResult.proxy_masked}</code>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Phase 1 Publish Delay & Hourly Cap */}
