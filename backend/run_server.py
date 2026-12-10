@@ -62,21 +62,77 @@ def _configure_logging() -> Path:
     return log_file
 
 
-def _run_alembic_upgrade() -> None:
+def _read_alembic_versions(db_url: str) -> list[str]:
+    """Read current revision IDs from alembic_version if the table exists."""
+    import sqlalchemy as sa
+
+    eng = sa.create_engine(db_url, future=True)
+    try:
+        with eng.connect() as conn:
+            inspector = sa.inspect(conn)
+            if "alembic_version" not in set(inspector.get_table_names()):
+                return []
+            rows = conn.execute(sa.text("SELECT version_num FROM alembic_version")).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+    finally:
+        eng.dispose()
+
+
+def _reconcile_orm_schema_on_url(db_url: str) -> list[str]:
+    """Ensure all ORM tables and columns exist on the target database URL."""
+    import sqlalchemy as sa
+    import app.main  # noqa: F401 - register all ORM models on Base.metadata
+    from app.core.database import Base, ensure_orm_schema_columns
+
+    eng = sa.create_engine(db_url, future=True)
+    try:
+        Base.metadata.create_all(bind=eng)
+        return ensure_orm_schema_columns(eng)
+    finally:
+        eng.dispose()
+
+
+def _run_alembic_upgrade(
+    alembic_dir: Path | None = None,
+    alembic_ini: Path | None = None,
+    db_url: str | None = None,
+) -> None:
     """Automatically migrate local SQLite schema to latest Alembic head on startup."""
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
     from app.core.config import get_settings
 
-    alembic_dir = BASE_DIR / "alembic"
-    alembic_ini = BASE_DIR / "alembic.ini"
-    if not alembic_dir.is_dir():
-        logging.warning("Alembic directory not found at %s; skipping auto-migration.", alembic_dir)
+    script_dir = alembic_dir or (BASE_DIR / "alembic")
+    ini_path = alembic_ini or (BASE_DIR / "alembic.ini")
+    if not script_dir.is_dir():
+        logging.warning("Alembic directory not found at %s; skipping auto-migration.", script_dir)
         return
 
-    cfg = Config(str(alembic_ini)) if alembic_ini.is_file() else Config()
-    cfg.set_main_option("script_location", str(alembic_dir))
-    cfg.set_main_option("sqlalchemy.url", get_settings().resolved_database_url)
+    target_db_url = db_url or get_settings().resolved_database_url
+    cfg = Config(str(ini_path)) if ini_path.is_file() else Config()
+    cfg.set_main_option("script_location", str(script_dir))
+    cfg.set_main_option("sqlalchemy.url", target_db_url)
+    cfg.attributes["sqlalchemy.url"] = target_db_url
+    cfg.attributes["configure_logger"] = False
+
+    known_revs = {rev.revision for rev in ScriptDirectory.from_config(cfg).walk_revisions()}
+    current_revs = _read_alembic_versions(target_db_url)
+    unknown_revs = [rev for rev in current_revs if rev not in known_revs]
+
+    if unknown_revs:
+        logging.warning(
+            "Detected incompatible Alembic revision(s) %s; reconciling ORM schema and stamping to head.",
+            unknown_revs,
+        )
+        added_cols = _reconcile_orm_schema_on_url(target_db_url)
+        command.stamp(cfg, "head", purge=True)
+        logging.info(
+            "Schema reconciliation completed (added %d column(s)) and stamped to head.",
+            len(added_cols),
+        )
+        return
+
     command.upgrade(cfg, "head")
     logging.info("Alembic upgrade head completed cleanly.")
 

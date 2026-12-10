@@ -16,10 +16,11 @@ from app.modules.sync import models as _sync_models  # noqa: F401
 # Import ORM models here as modules are added so Alembic autogenerate detects them.
 
 config = context.config
-if config.config_file_name is not None:
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().resolved_database_url)
+override_url = config.attributes.get("sqlalchemy.url")
+config.set_main_option("sqlalchemy.url", override_url or get_settings().resolved_database_url)
 target_metadata = Base.metadata
 
 
