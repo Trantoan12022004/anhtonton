@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Check, Copy, ExternalLink, FolderOpen, Link2, Save, Sparkles, X } from "lucide-react";
-import { openUrlInAppBrowser, updateContentItem } from "../api";
+import { fetchContentProjects, openUrlInAppBrowser, updateContentItem } from "../api";
 import type { ContentItem, ContentStatus, ContentUpdatePayload } from "../types";
 
 interface ContentEditModalProps {
@@ -19,8 +19,15 @@ export function ContentEditModal({ item, onClose, onSaved }: ContentEditModalPro
     item.total_chapters !== null ? String(item.total_chapters) : "",
   );
   const [status, setStatus] = useState<ContentStatus>(item.status);
+  const [projectId, setProjectId] = useState<string>(item.project_id ? String(item.project_id) : "");
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const projectsQuery = useQuery({
+    queryKey: ["content-projects"],
+    queryFn: fetchContentProjects,
+  });
+  const projects = projectsQuery.data ?? [];
 
   const updateMutation = useMutation({
     mutationFn: (payload: ContentUpdatePayload) => updateContentItem(item.id, payload),
@@ -52,6 +59,8 @@ export function ContentEditModal({ item, onClose, onSaved }: ContentEditModalPro
     }
 
     updateMutation.mutate({
+      project_id: projectId ? Number(projectId) : null,
+      clear_project: !projectId,
       title: title.trim() || item.video_stem || item.video_filename,
       caption,
       first_chapter_url: firstChapterUrl.trim(),
@@ -268,6 +277,22 @@ export function ContentEditModal({ item, onClose, onSaved }: ContentEditModalPro
                 className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-300">Dự án</label>
+            <select
+              value={projectId}
+              onChange={(e) => setProjectId(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+            >
+              <option value="">Chưa phân loại</option>
+              {projects.map((p) => (
+                <option key={p.id} value={String(p.id)}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
           </div>
 
           {(item.source_reels_url || item.source_story_url) && (

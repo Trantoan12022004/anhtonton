@@ -36,6 +36,7 @@ class StoryConfigOut(BaseModel):
     story_output_dir: str
     auto_download_images: bool
     auto_translate_en: bool
+    default_max_chapters: int | None = None
     updated_at: datetime
 
 
@@ -61,6 +62,8 @@ class StoryConfigUpdate(BaseModel):
     story_output_dir: str | None = None
     auto_download_images: bool | None = None
     auto_translate_en: bool | None = None
+    default_max_chapters: int | None = Field(default=None, ge=1, le=250)
+    clear_default_max_chapters: bool = False
 
 
 class CmsCategoryOut(BaseModel):
@@ -127,6 +130,12 @@ class StoryScrapeRequest(BaseModel):
         description="Bật/tắt tự dịch sang tiếng Anh (false = giữ nguyên ngôn ngữ gốc, null = theo cấu hình mặc định).",
     )
     delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
+    max_chapters: int | None = Field(
+        default=None,
+        ge=1,
+        le=250,
+        description="Giới hạn tối đa số chương cào (null = lấy theo cấu hình mặc định hoặc cào hết).",
+    )
 
 
 class StorySummaryOut(BaseModel):
@@ -204,6 +213,12 @@ class StoryScrapeAndPublishRequest(BaseModel):
     apply_image_to_all: bool = True
     upload_images_to_cdn: bool = True
     delay_seconds: float = Field(default=0.4, ge=0.0, le=10.0)
+    max_chapters: int | None = Field(
+        default=None,
+        ge=1,
+        le=250,
+        description="Giới hạn tối đa số chương cào (null = lấy theo cấu hình mặc định hoặc cào hết).",
+    )
 
 
 class StoryScrapeAndPublishOut(BaseModel):

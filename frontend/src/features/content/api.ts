@@ -1,10 +1,17 @@
 import { apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../shared/api/client";
 import type {
   ContentBulkActionResponse,
+  ContentBundleExportPayload,
+  ContentBundleExportResponse,
   ContentCreatePayload,
+  ContentExportPayload,
   ContentFilterParams,
   ContentItem,
   ContentListResponse,
+  ContentProject,
+  ContentProjectCreatePayload,
+  ContentProjectUpdatePayload,
+  ContentSortBy,
   ContentSource,
   ContentSourceAttachResponse,
   ContentSourceCreatePayload,
@@ -14,6 +21,47 @@ import type {
   ContentStatus,
   ContentUpdatePayload,
 } from "./types";
+
+// --- Content Projects ---
+
+export function fetchContentProjects(): Promise<ContentProject[]> {
+  return apiGet<ContentProject[]>("/content/projects");
+}
+
+export function createContentProject(
+  payload: ContentProjectCreatePayload,
+): Promise<ContentProject> {
+  return apiPost<ContentProject>("/content/projects", payload);
+}
+
+export function updateContentProject(
+  projectId: number,
+  payload: ContentProjectUpdatePayload,
+): Promise<ContentProject> {
+  return apiPatch<ContentProject>(`/content/projects/${projectId}`, payload);
+}
+
+export async function deleteContentProject(
+  projectId: number,
+  opts?: { deleteContents?: boolean; deleteVideoFiles?: boolean },
+): Promise<ContentBulkActionResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const qs = new URLSearchParams();
+  if (opts?.deleteContents) qs.set("delete_contents", "true");
+  if (opts?.deleteVideoFiles) qs.set("delete_video_files", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetch(`${baseUrl}/api/v1/content/projects/${projectId}${suffix}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new Error(raw || `Lỗi xóa Dự án (${resp.status})`);
+  }
+  return (await resp.json()) as ContentBulkActionResponse;
+}
+
+// --- Content Items ---
 
 export function fetchContentItems(
   params: ContentFilterParams = {},
@@ -31,6 +79,10 @@ export function fetchContentItems(
   }
   if (params.source_id !== undefined) qs.set("source_id", String(params.source_id));
   if (params.owner_page_id !== undefined) qs.set("owner_page_id", String(params.owner_page_id));
+  if (params.project_id && params.project_id !== "all") {
+    qs.set("project_id", params.project_id);
+  }
+  if (params.sort_by) qs.set("sort_by", params.sort_by);
   if (params.unassigned_only) qs.set("unassigned_only", "true");
   if (params.search && params.search.trim()) {
     qs.set("search", params.search.trim());
@@ -86,14 +138,75 @@ export function bulkDeleteContentItems(
   });
 }
 
+export function bulkDeleteContentMixed(payload: {
+  item_ids: number[];
+  source_ids: number[];
+  delete_video_files: boolean;
+}): Promise<ContentBulkActionResponse> {
+  return apiPost<ContentBulkActionResponse>("/content/bulk-delete-mixed", payload);
+}
+
+export function bulkAssignContentProject(payload: {
+  item_ids: number[];
+  source_ids: number[];
+  project_id: number | null;
+}): Promise<ContentBulkActionResponse> {
+  return apiPost<ContentBulkActionResponse>("/content/bulk-assign-project", payload);
+}
+
+export function reorderContentEntries(
+  entries: Array<{ kind: "item" | "source"; id: number }>,
+): Promise<ContentBulkActionResponse> {
+  return apiPost<ContentBulkActionResponse>("/content/reorder", { entries });
+}
+
+// --- Excel & Folder Bundle Export ---
+
+export async function downloadContentExcel(payload: ContentExportPayload): Promise<void> {
+  const baseUrl = await getBackendBaseUrl();
+  const resp = await fetch(`${baseUrl}/api/v1/content/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new Error(raw || `Lỗi xuất Excel (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const cd = resp.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/i);
+  const filename = match?.[1] || payload.filename || "content_export.xlsx";
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function exportContentBundle(
+  payload: ContentBundleExportPayload,
+): Promise<ContentBundleExportResponse> {
+  return apiPost<ContentBundleExportResponse>("/content/export-bundle", payload);
+}
+
 // --- Content Sources ---
 
 export function fetchContentSources(params?: {
   status?: ContentSourceStatus | "all";
+  project_id?: string;
+  sort_by?: ContentSortBy;
   search?: string;
 }): Promise<ContentSourceListResponse> {
   const qs = new URLSearchParams();
   if (params?.status && params.status !== "all") qs.set("status", params.status);
+  if (params?.project_id && params.project_id !== "all") {
+    qs.set("project_id", params.project_id);
+  }
+  if (params?.sort_by) qs.set("sort_by", params.sort_by);
   if (params?.search?.trim()) qs.set("search", params.search.trim());
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return apiGet<ContentSourceListResponse>(`/content/sources${suffix}`);

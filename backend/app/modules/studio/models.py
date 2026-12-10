@@ -123,6 +123,9 @@ class StudioBatchJob(Base):
     failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     output_dir: Mapped[str] = mapped_column(Text, nullable=False)
     max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    project_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("content_projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
@@ -165,17 +168,23 @@ class StudioAutoJob(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     batch_slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    # queued | running | waiting_input | completed | partial | failed
+    # queued | running | pausing | paused | waiting_input | completed | partial | failed | cancelled
     status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False, index=True)
     preset_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     pause_before_scrape: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     translate_to_en: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    max_chapters: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    project_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("content_projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     waiting_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     output_dir: Mapped[str] = mapped_column(Text, nullable=False)
+    excel_export_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)
@@ -195,8 +204,11 @@ class StudioAutoItem(Base):
     )
     index_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     reels_url: Mapped[str] = mapped_column(Text, nullable=False)
-    # pending | downloading | download_failed | waiting_story_url | scraping_story | waiting_chapter_url | rendering | completed | failed
+    # pending | paused | downloading | download_failed | waiting_story_url | scraping_story | waiting_chapter_url | rendering | completed | failed | cancelled
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False, index=True)
+    # download | scrape | render | done
+    checkpoint_stage: Mapped[str] = mapped_column(String(24), default="download", nullable=False)
+    content_source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     progress_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     progress_message: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

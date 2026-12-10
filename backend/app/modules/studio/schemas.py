@@ -28,7 +28,7 @@ class StudioSettingsUpdate(BaseModel):
     realesrgan_bin_path: str | None = None
     whisper_model_default: WhisperModelLiteral | None = None
     use_nvenc: bool | None = None
-    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=4)
+    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=8)
 
 
 class ColorFilterOut(BaseModel):
@@ -297,7 +297,8 @@ class TestRenderJobOut(BaseModel):
 class BatchRenderCreateRequest(BaseModel):
     video_paths: list[str] = Field(..., min_length=1)
     preset_ids: list[int] = Field(..., min_length=1)
-    max_concurrency: int | None = Field(default=None, ge=1, le=4)
+    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    project_id: int | None = None
 
 
 class BatchRenderItemOut(BaseModel):
@@ -335,6 +336,7 @@ class BatchRenderJobOut(BaseModel):
     overall_progress_percent: float = 0.0
     output_dir: str
     max_concurrency: int
+    project_id: int | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime
@@ -347,6 +349,7 @@ class BatchRenderJobOut(BaseModel):
 
 AutoItemStatusLiteral = Literal[
     "pending",
+    "paused",
     "downloading",
     "download_failed",
     "waiting_story_url",
@@ -355,15 +358,19 @@ AutoItemStatusLiteral = Literal[
     "rendering",
     "completed",
     "failed",
+    "cancelled",
 ]
 
 AutoJobStatusLiteral = Literal[
     "queued",
     "running",
+    "pausing",
+    "paused",
     "waiting_input",
     "completed",
     "partial",
     "failed",
+    "cancelled",
 ]
 
 
@@ -379,6 +386,31 @@ class AutoPipelineCreateRequest(BaseModel):
         default=None,
         description="Bật/tắt tự dịch truyện sang tiếng Anh (false = giữ ngôn ngữ gốc, null = theo cấu hình Cào truyện).",
     )
+    max_chapters: int | None = Field(
+        default=None,
+        ge=1,
+        le=250,
+        description="Giới hạn tối đa số chương cào (null = theo cấu hình mặc định).",
+    )
+    max_concurrency: int | None = Field(
+        default=None,
+        ge=1,
+        le=8,
+        description="Số luồng song song (1..8, null = theo Cài đặt).",
+    )
+    project_id: int | None = None
+
+
+class AutoPipelineJobResumeRequest(BaseModel):
+    max_concurrency: int | None = Field(default=None, ge=1, le=8)
+    max_chapters: int | None = Field(default=None, ge=1, le=250)
+    retry_failed: bool = False
+
+
+class AutoPipelineBundleExportRequest(BaseModel):
+    target_dir: str = Field(..., min_length=1)
+    prefix_sequence: bool = True
+    excel_filename: str | None = None
 
 
 class AutoPipelineResumeRequest(BaseModel):
@@ -409,6 +441,8 @@ class AutoPipelineItemOut(BaseModel):
     index_number: int
     reels_url: str
     status: AutoItemStatusLiteral
+    checkpoint_stage: str = "download"
+    content_source_id: int | None = None
     progress_percent: float = 0.0
     progress_message: str = ""
     error_message: str | None = None
@@ -443,13 +477,20 @@ class AutoPipelineJobOut(BaseModel):
     preset_names: list[str] = Field(default_factory=list)
     pause_before_scrape: bool = False
     translate_to_en: bool | None = None
+    max_chapters: int | None = None
+    project_id: int | None = None
+    project_name: str | None = None
     total_items: int
     completed_items: int
     waiting_items: int
+    paused_items: int = 0
     failed_items: int
+    cancelled_items: int = 0
     max_concurrency: int = 2
     overall_progress_percent: float = 0.0
     output_dir: str
+    excel_export_path: str | None = None
+    paused_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime

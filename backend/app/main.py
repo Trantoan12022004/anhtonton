@@ -22,7 +22,9 @@ from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
 from app.modules.stories import models as _stories_models  # noqa: F401
 from app.modules.stories.router import router as stories_router
+from app.modules.studio import auto_pipeline as studio_auto_pipeline
 from app.modules.studio import models as _studio_models  # noqa: F401
+from app.modules.studio import pipeline as studio_batch_pipeline
 from app.modules.studio.router import router as studio_router
 from app.modules.sync import models as _sync_models  # noqa: F401
 
@@ -36,6 +38,8 @@ async def lifespan(_app: FastAPI):
         load_meta_proxy_from_db(db)
         analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
         autopost_service.recover_orphaned_campaigns(db)
+        studio_batch_pipeline.recover_orphaned_batch_jobs(db, force_all=True)
+        studio_auto_pipeline.recover_orphaned_auto_jobs(db, force_all=True)
     analytics_scheduler.start()
     autopost_scheduler.start()
     try:

@@ -7,7 +7,7 @@ import {
   formatDuration,
   formatFileSize,
 } from "../../../shared/components/media";
-import { createContentItem } from "../api";
+import { createContentItem, fetchContentProjects } from "../api";
 import type { ContentCreatePayload, ContentItem, ContentStatus } from "../types";
 
 interface ContentCreateModalProps {
@@ -27,8 +27,15 @@ export function ContentCreateModal({
   const [caption, setCaption] = useState("");
   const [firstChapterUrl, setFirstChapterUrl] = useState("");
   const [presetName, setPresetName] = useState("");
+  const [projectId, setProjectId] = useState<string>("");
   const [status, setStatus] = useState<ContentStatus>("ready");
   const [error, setError] = useState<string | null>(null);
+
+  const projectsQuery = useQuery({
+    queryKey: ["content-projects"],
+    queryFn: fetchContentProjects,
+  });
+  const projects = projectsQuery.data ?? [];
 
   const foldersQuery = useQuery({
     queryKey: ["media-folders"],
@@ -68,6 +75,7 @@ export function ContentCreateModal({
       return;
     }
     createMutation.mutate({
+      project_id: projectId ? Number(projectId) : null,
       title: title.trim(),
       video_path: videoPath.trim(),
       caption,
@@ -256,6 +264,22 @@ export function ContentCreateModal({
                   <option value="archived">Lưu trữ (archived)</option>
                 </select>
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">Dự án (tuỳ chọn)</label>
+              <select
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="">Chưa phân loại</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={String(p.id)}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
             {error && (

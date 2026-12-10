@@ -9,12 +9,35 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class ContentProject(Base):
+    """Logical folder/project grouping ContentItems and ContentSources."""
+
+    __tablename__ = "content_projects"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    color: Mapped[str] = mapped_column(String(24), nullable=False, default="#6366F1")
+    # active | archived
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class ContentSource(Base):
     """Parent content package (1 story/source -> 1 sample reference video + 0..N publishable videos)."""
 
     __tablename__ = "content_sources"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("content_projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     caption: Mapped[str] = mapped_column(Text, nullable=False, default="")
     first_chapter_url: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -53,6 +76,10 @@ class ContentItem(Base):
     __tablename__ = "content_items"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("content_projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
     source_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("content_sources.id", ondelete="SET NULL"), nullable=True, index=True
     )

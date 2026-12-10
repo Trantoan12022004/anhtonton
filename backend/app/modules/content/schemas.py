@@ -5,9 +5,42 @@ from pydantic import BaseModel, Field
 ContentOriginMode = Literal["option1_batch", "option2_auto", "type2_caption_only", "manual"]
 ContentStatus = Literal["ready", "used", "archived"]
 ContentSourceStatus = Literal["waiting_video", "ready", "used", "archived"]
+ContentProjectStatus = Literal["active", "archived"]
+ContentSortBy = Literal["order_asc", "newest", "oldest", "title_asc", "title_desc"]
+
+
+# --- Content Projects ---
+
+
+class ContentProjectCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    description: str | None = None
+    color: str = Field(default="#6366F1", max_length=24)
+
+
+class ContentProjectUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = None
+    color: str | None = Field(default=None, max_length=24)
+    status: ContentProjectStatus | None = None
+
+
+class ContentProjectOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    color: str
+    status: ContentProjectStatus
+    item_count: int = 0
+    waiting_source_count: int = 0
+    total_count: int = 0
+    created_at: datetime
+    updated_at: datetime
 
 
 class ContentItemCreate(BaseModel):
+    project_id: int | None = None
+    sort_order: int | None = None
     source_id: int | None = None
     owner_page_id: int | None = None
     title: str = Field(default="", max_length=255)
@@ -27,6 +60,9 @@ class ContentItemCreate(BaseModel):
 
 
 class ContentItemUpdate(BaseModel):
+    project_id: int | None = None
+    clear_project: bool = False
+    sort_order: int | None = None
     title: str | None = Field(default=None, max_length=255)
     video_path: str | None = Field(default=None, min_length=1)
     original_video_path: str | None = None
@@ -50,8 +86,63 @@ class ContentBulkDeleteRequest(BaseModel):
     delete_video_files: bool = False
 
 
+class ContentBulkDeleteMixedRequest(BaseModel):
+    item_ids: list[int] = Field(default_factory=list)
+    source_ids: list[int] = Field(default_factory=list)
+    delete_video_files: bool = False
+
+
+class ContentBulkAssignProjectRequest(BaseModel):
+    item_ids: list[int] = Field(default_factory=list)
+    source_ids: list[int] = Field(default_factory=list)
+    project_id: int | None = None
+
+
+class ContentReorderEntry(BaseModel):
+    kind: Literal["item", "source"]
+    id: int
+
+
+class ContentReorderRequest(BaseModel):
+    entries: list[ContentReorderEntry] = Field(..., min_length=1)
+
+
+class ContentExportRequest(BaseModel):
+    item_ids: list[int] | None = None
+    source_ids: list[int] | None = None
+    status: str | None = None
+    origin_mode: str | None = None
+    preset_name: str | None = None
+    batch_id: str | None = None
+    project_id: str | None = None
+    search: str | None = None
+    sort_by: ContentSortBy = "order_asc"
+    include_waiting_sources: bool = True
+    filename: str | None = None
+
+
+class ContentBundleExportRequest(ContentExportRequest):
+    target_dir: str = Field(..., min_length=1)
+    prefix_sequence: bool = True
+    excel_filename: str | None = None
+
+
+class ContentBundleExportResponse(BaseModel):
+    target_dir: str
+    excel_path: str
+    total_rows: int
+    exported_videos_count: int
+    skipped_no_video_count: int = 0
+    missing_files: list[str] = Field(default_factory=list)
+    message: str
+
+
 class ContentItemOut(BaseModel):
     id: int
+    project_id: int | None = None
+    project_name: str | None = None
+    project_color: str | None = None
+    sort_order: int = 0
     source_id: int | None = None
     owner_page_id: int | None = None
     owner_page_name: str | None = None
@@ -130,6 +221,8 @@ class ContentBulkActionResponse(BaseModel):
 
 
 class ContentSourceCreate(BaseModel):
+    project_id: int | None = None
+    sort_order: int | None = None
     title: str = Field(default="", max_length=255)
     caption: str = Field(default="")
     first_chapter_url: str = Field(default="")
@@ -143,6 +236,9 @@ class ContentSourceCreate(BaseModel):
 
 
 class ContentSourceUpdate(BaseModel):
+    project_id: int | None = None
+    clear_project: bool = False
+    sort_order: int | None = None
     title: str | None = Field(default=None, max_length=255)
     caption: str | None = None
     first_chapter_url: str | None = None
@@ -162,6 +258,10 @@ class ContentSourceAttachVideosRequest(BaseModel):
 
 class ContentSourceOut(BaseModel):
     id: int
+    project_id: int | None = None
+    project_name: str | None = None
+    project_color: str | None = None
+    sort_order: int = 0
     title: str
     caption: str
     first_chapter_url: str
