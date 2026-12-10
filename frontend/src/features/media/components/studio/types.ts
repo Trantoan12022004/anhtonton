@@ -263,6 +263,7 @@ export interface BatchRenderJob {
   overall_progress_percent: number;
   output_dir: string;
   max_concurrency: number;
+  project_id?: number | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
@@ -272,6 +273,7 @@ export interface BatchRenderJob {
 
 export type AutoItemStatus =
   | "pending"
+  | "paused"
   | "downloading"
   | "download_failed"
   | "waiting_story_url"
@@ -279,15 +281,19 @@ export type AutoItemStatus =
   | "waiting_chapter_url"
   | "rendering"
   | "completed"
-  | "failed";
+  | "failed"
+  | "cancelled";
 
 export type AutoJobStatus =
   | "queued"
   | "running"
+  | "pausing"
+  | "paused"
   | "waiting_input"
   | "completed"
   | "partial"
-  | "failed";
+  | "failed"
+  | "cancelled";
 
 export interface AutoRenderedOutput {
   preset_id: number | null;
@@ -308,6 +314,8 @@ export interface AutoPipelineItem {
   index_number: number;
   reels_url: string;
   status: AutoItemStatus;
+  checkpoint_stage?: string;
+  content_source_id?: number | null;
   progress_percent: number;
   progress_message: string;
   error_message: string | null;
@@ -342,13 +350,20 @@ export interface AutoPipelineJob {
   preset_names: string[];
   pause_before_scrape: boolean;
   translate_to_en?: boolean | null;
+  max_chapters?: number | null;
+  project_id?: number | null;
+  project_name?: string | null;
   total_items: number;
   completed_items: number;
   waiting_items: number;
+  paused_items?: number;
   failed_items: number;
+  cancelled_items?: number;
   max_concurrency: number;
   overall_progress_percent: number;
   output_dir: string;
+  excel_export_path?: string | null;
+  paused_at?: string | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;

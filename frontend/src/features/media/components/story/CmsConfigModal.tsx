@@ -69,6 +69,9 @@ export function CmsConfigModal({
   const [storyOutputDir, setStoryOutputDir] = useState(config.story_output_dir);
   const [autoDownloadImages, setAutoDownloadImages] = useState(config.auto_download_images);
   const [autoTranslateEn, setAutoTranslateEn] = useState(config.auto_translate_en);
+  const [defaultMaxChapters, setDefaultMaxChapters] = useState<string>(
+    config.default_max_chapters ? String(config.default_max_chapters) : "",
+  );
 
   const profilesQuery = useQuery({
     queryKey: ["story-site-profiles"],
@@ -144,6 +147,12 @@ export function CmsConfigModal({
     story_output_dir: storyOutputDir.trim(),
     auto_download_images: autoDownloadImages,
     auto_translate_en: autoTranslateEn,
+    ...(defaultMaxChapters.trim()
+      ? {
+          default_max_chapters: Math.max(1, Math.min(250, Number(defaultMaxChapters.trim()) || 1)),
+          clear_default_max_chapters: false,
+        }
+      : { clear_default_max_chapters: true }),
   });
 
   const testConnectMutation = useMutation({
@@ -699,6 +708,26 @@ export function CmsConfigModal({
                 />
                 <span>Tự dịch sang Tiếng Anh (chỉ khi khác EN)</span>
               </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
+              <div>
+                <div className="text-xs font-medium text-zinc-200">
+                  Giới hạn số chương cào mặc định
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  Để trống = cào hết toàn bộ truyện (tối đa 250 chương). Có thể thay đổi nhanh ở từng lần cào hoặc Auto Pipeline.
+                </div>
+              </div>
+              <input
+                type="number"
+                min={1}
+                max={250}
+                value={defaultMaxChapters}
+                onChange={(e) => setDefaultMaxChapters(e.target.value)}
+                placeholder="Không giới hạn"
+                className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
             </div>
           </div>
 

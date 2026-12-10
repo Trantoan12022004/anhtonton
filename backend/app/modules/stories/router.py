@@ -162,6 +162,7 @@ async def post_scrape_and_publish_story(
         download_images=payload.download_images,
         translate_to_en=payload.translate_to_en,
         delay_seconds=payload.delay_seconds,
+        max_chapters=payload.max_chapters,
     )
     story = service.create_scrape_record(db, scrape_req)
     story_id = story.id

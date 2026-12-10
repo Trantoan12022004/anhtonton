@@ -55,6 +55,8 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
   const [urlInput, setUrlInput] = useState("");
   const [translateToEn, setTranslateToEn] = useState<boolean>(true);
   const [translateTouched, setTranslateTouched] = useState(false);
+  const [maxChaptersInput, setMaxChaptersInput] = useState<string>("");
+  const [maxChaptersTouched, setMaxChaptersTouched] = useState(false);
   const [selectedStoryId, setSelectedStoryId] = useState<number | null>(null);
   const [activeChapterIdx, setActiveChapterIdx] = useState(0);
   const [configModalOpen, setConfigModalOpen] = useState(false);
@@ -137,8 +139,13 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
       if (!translateTouched) {
         setTranslateToEn(configQuery.data.auto_translate_en);
       }
+      if (!maxChaptersTouched) {
+        setMaxChaptersInput(
+          configQuery.data.default_max_chapters ? String(configQuery.data.default_max_chapters) : "",
+        );
+      }
     }
-  }, [configQuery.data, translateTouched]);
+  }, [configQuery.data, translateTouched, maxChaptersTouched]);
 
   const invalidateStories = () => {
     void queryClient.invalidateQueries({ queryKey: ["stories-list"] });
@@ -246,9 +253,15 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
   const handleStartScrape = (e: React.FormEvent) => {
     e.preventDefault();
     if (!urlInput.trim()) return;
+    const parsedMax = maxChaptersInput.trim() ? Number(maxChaptersInput.trim()) : null;
+    const validMax =
+      parsedMax !== null && Number.isFinite(parsedMax) && parsedMax >= 1
+        ? Math.min(250, Math.floor(parsedMax))
+        : null;
     scrapeMutation.mutate({
       url: urlInput.trim(),
       translate_to_en: translateToEn,
+      max_chapters: validMax,
     });
   };
 
@@ -388,6 +401,21 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                   ({translateToEn ? "Bật · chỉ dịch khi khác EN" : "Đang tắt · giữ ngôn ngữ gốc"})
                 </span>
               </span>
+            </label>
+            <label className="flex items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-950/70 px-2 py-0.5 text-zinc-200">
+              <span>Giới hạn chap:</span>
+              <input
+                type="number"
+                min={1}
+                max={250}
+                value={maxChaptersInput}
+                onChange={(e) => {
+                  setMaxChaptersTouched(true);
+                  setMaxChaptersInput(e.target.value);
+                }}
+                placeholder="Hết"
+                className="w-16 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-white placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
             </label>
           </div>
         </div>

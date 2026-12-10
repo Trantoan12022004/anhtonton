@@ -107,7 +107,7 @@ def update_studio_settings(db: Session, payload: StudioSettingsUpdate) -> Studio
     if payload.use_nvenc is not None:
         row.use_nvenc = payload.use_nvenc
     if payload.max_concurrent_video_jobs is not None:
-        row.max_concurrent_video_jobs = max(1, min(int(payload.max_concurrent_video_jobs), 4))
+        row.max_concurrent_video_jobs = max(1, min(int(payload.max_concurrent_video_jobs), 8))
     db.commit()
     db.refresh(row)
     return get_studio_settings_out(db)
