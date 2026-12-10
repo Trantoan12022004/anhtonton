@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
+from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.modules.media.video_utils import probe_video_metadata
@@ -13,8 +15,10 @@ from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
 from app.modules.studio.schemas import CanvasOverlayItem, SubtitleConfigSchema
 from app.modules.studio.subtitle_engine import WordTiming, generate_ass_subtitles_for_video
 from app.modules.studio.upscale_engine import (
+    RenderCancelledError,
     build_hd_fast_ffmpeg_filters,
     find_realesrgan_binary,
+    terminate_subprocess_safely,
     upscale_video_realesrgan_vulkan,
 )
 
@@ -470,8 +474,15 @@ def render_video_with_preset(
     spec: RenderPresetSpec,
     precomputed_words: list[WordTiming] | None = None,
     on_progress: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_process_change: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> RenderVideoResult:
     """Execute the full local video render pipeline from a StudioPreset specification."""
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Tiến trình render đã bị hủy bởi người dùng.")
+
+    _check_cancelled()
     if not input_video.is_file():
         raise RuntimeError(f"Không tìm thấy video nguồn: {input_video}")
 
@@ -526,6 +537,7 @@ def render_video_with_preset(
             with acquire_heavy_ai_slot(
                 on_wait=lambda: _emit(ai_start, "Đang chờ lượt GPU AI (Real-ESRGAN)...")
             ):
+                _check_cancelled()
                 _emit(ai_start, "Đang làm nét AI 2x bằng GPU Real-ESRGAN...")
                 working_video = upscale_video_realesrgan_vulkan(
                     ffmpeg_path,
@@ -538,6 +550,8 @@ def render_video_with_preset(
                         ai_start + ai_span * frac,
                         f"Đang làm nét AI GPU Real-ESRGAN ({int(round(frac * 100))}%)...",
                     ),
+                    cancel_event=cancel_event,
+                    on_process_change=on_process_change,
                 )
             up_meta = probe_video_metadata(working_video, ffprobe_path)
             if up_meta.width and up_meta.height:
@@ -550,6 +564,7 @@ def render_video_with_preset(
                     target_h = up_meta.height - (up_meta.height % 2)
 
         # Step 2: Optional Offline English Subtitles (.ass) via faster-whisper
+        _check_cancelled()
         ass_path: Path | None = None
         if has_sub:
             sub_cfg = spec.subtitle_config or SubtitleConfigSchema()
@@ -558,6 +573,7 @@ def render_video_with_preset(
                 with acquire_heavy_ai_slot(
                     on_wait=lambda: _emit(sub_start, "Đang chờ lượt tạo phụ đề AI (Whisper)...")
                 ):
+                    _check_cancelled()
                     _emit(sub_start, f"Đang nhận diện thoại tiếng Anh offline ({spec.subtitle_model})...")
                     subtitle_count = generate_ass_subtitles_for_video(
                         working_video,
@@ -770,6 +786,7 @@ def render_video_with_preset(
                 "+faststart",
                 str(main_target_path),
             ]
+            _check_cancelled()
             _emit(enc_start, f"Đang xuất video chính ({codec})...")
             proc = subprocess.Popen(
                 cmd,
@@ -779,23 +796,33 @@ def render_video_with_preset(
                 encoding="utf-8",
                 errors="ignore",
             )
+            if on_process_change:
+                on_process_change(proc)
             last_pct = enc_start
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if line.startswith("out_time_us=") and expected_out_dur > 0.05:
-                        val_str = line.split("=", 1)[1].strip()
-                        if val_str.isdigit():
-                            cur_sec = int(val_str) / 1_000_000.0
-                            frac = min(1.0, max(0.0, cur_sec / expected_out_dur))
-                            pct = enc_start + enc_span * frac
-                            if pct - last_pct >= 1.0 or frac >= 0.99:
-                                last_pct = pct
-                                _emit(pct, f"Đang xuất video ({codec}) — {int(round(pct))}%")
-                    elif line == "progress=end":
-                        _emit(enc_start + enc_span, "Hoàn tất video chính...")
-            _, stderr_txt = proc.communicate(timeout=120)
-            return proc.returncode, (stderr_txt or "").strip()
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        if cancel_event is not None and cancel_event.is_set():
+                            terminate_subprocess_safely(proc)
+                            raise RenderCancelledError("Tiến trình render đã bị hủy bởi người dùng.")
+                        line = raw_line.strip()
+                        if line.startswith("out_time_us=") and expected_out_dur > 0.05:
+                            val_str = line.split("=", 1)[1].strip()
+                            if val_str.isdigit():
+                                cur_sec = int(val_str) / 1_000_000.0
+                                frac = min(1.0, max(0.0, cur_sec / expected_out_dur))
+                                pct = enc_start + enc_span * frac
+                                if pct - last_pct >= 1.0 or frac >= 0.99:
+                                    last_pct = pct
+                                    _emit(pct, f"Đang xuất video ({codec}) — {int(round(pct))}%")
+                        elif line == "progress=end":
+                            _emit(enc_start + enc_span, "Hoàn tất video chính...")
+                _, stderr_txt = proc.communicate(timeout=120)
+                _check_cancelled()
+                return proc.returncode, (stderr_txt or "").strip()
+            finally:
+                if on_process_change:
+                    on_process_change(None)
 
         encoder_used = "libx264"
         if spec.use_nvenc and is_nvenc_available(ffmpeg_path):
@@ -877,6 +904,7 @@ def render_video_with_preset(
                     "+faststart",
                     str(output_video),
                 ]
+                _check_cancelled()
                 proc = subprocess.Popen(
                     c_cmd,
                     stdout=subprocess.PIPE,
@@ -885,20 +913,30 @@ def render_video_with_preset(
                     encoding="utf-8",
                     errors="ignore",
                 )
+                if on_process_change:
+                    on_process_change(proc)
                 last_pct = outro_start
-                if proc.stdout is not None:
-                    for raw_line in proc.stdout:
-                        line = raw_line.strip()
-                        if line.startswith("out_time_us=") and total_concat_dur > 0.1:
-                            val_str = line.split("=", 1)[1].strip()
-                            if val_str.isdigit():
-                                frac = min(1.0, max(0.0, (int(val_str) / 1_000_000.0) / total_concat_dur))
-                                pct = outro_start + outro_span * frac
-                                if pct - last_pct >= 1.0 or frac >= 0.99:
-                                    last_pct = pct
-                                    _emit(pct, f"Đang ghép Outro — {int(round(pct))}%")
-                _, stderr_txt = proc.communicate(timeout=180)
-                return proc.returncode, (stderr_txt or "").strip()
+                try:
+                    if proc.stdout is not None:
+                        for raw_line in proc.stdout:
+                            if cancel_event is not None and cancel_event.is_set():
+                                terminate_subprocess_safely(proc)
+                                raise RenderCancelledError("Tiến trình render đã bị hủy bởi người dùng.")
+                            line = raw_line.strip()
+                            if line.startswith("out_time_us=") and total_concat_dur > 0.1:
+                                val_str = line.split("=", 1)[1].strip()
+                                if val_str.isdigit():
+                                    frac = min(1.0, max(0.0, (int(val_str) / 1_000_000.0) / total_concat_dur))
+                                    pct = outro_start + outro_span * frac
+                                    if pct - last_pct >= 1.0 or frac >= 0.99:
+                                        last_pct = pct
+                                        _emit(pct, f"Đang ghép Outro — {int(round(pct))}%")
+                    _, stderr_txt = proc.communicate(timeout=180)
+                    _check_cancelled()
+                    return proc.returncode, (stderr_txt or "").strip()
+                finally:
+                    if on_process_change:
+                        on_process_change(None)
 
             c_rc, c_err = _run_concat(encoder_used)
             if (c_rc != 0 or not output_video.is_file()) and encoder_used == "h264_nvenc":

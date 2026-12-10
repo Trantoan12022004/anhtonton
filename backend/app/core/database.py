@@ -13,10 +13,13 @@ class Base(DeclarativeBase):
 def _build_engine() -> Engine:
     settings = get_settings()
     db_url = settings.resolved_database_url
-    connect_args = (
-        {"check_same_thread": False, "timeout": 30} if db_url.startswith("sqlite") else {}
-    )
-    eng = create_engine(db_url, connect_args=connect_args, future=True)
+    is_sqlite = db_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+    engine_kwargs: dict = {"connect_args": connect_args, "future": True}
+    if is_sqlite and ":memory:" not in db_url:
+        engine_kwargs["pool_size"] = 16
+        engine_kwargs["max_overflow"] = 24
+    eng = create_engine(db_url, **engine_kwargs)
 
     if db_url.startswith("sqlite"):
         @event.listens_for(eng, "connect")

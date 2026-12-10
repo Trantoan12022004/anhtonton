@@ -4,11 +4,38 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from typing import Any
 import zipfile
 import httpx
 
 from app.core.config import get_settings
+
+
+class RenderCancelledError(Exception):
+    """Raised when a studio render/upscale job is cancelled by the user."""
+
+
+def terminate_subprocess_safely(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 REALESRGAN_WIN_RELEASE_URL = (
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/"
@@ -90,13 +117,52 @@ def upscale_video_realesrgan_vulkan(
     scale: int = 2,
     use_nvenc: bool = True,
     on_progress: Callable[[float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_process_change: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> Path:
     """Upscale video frames 2x locally on Vulkan GPU (e.g. GTX 1650) and remux with original audio."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RenderCancelledError("Tiến trình render đã bị hủy.")
     if not realesrgan_bin.is_file():
         raise RuntimeError(
             "Chưa cài gói AI Upscale (realesrgan-ncnn-vulkan.exe). "
             "Hãy bấm nút 'Cài AI Upscale GPU' trong bảng Làm nét."
         )
+
+    def _run_cancellable_cmd(
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        timeout_sec: float = 600.0,
+    ) -> tuple[int, str, str]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Tiến trình render đã bị hủy.")
+        p = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+        )
+        if on_process_change:
+            on_process_change(p)
+        started = time.monotonic()
+        try:
+            while p.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    terminate_subprocess_safely(p)
+                    raise RenderCancelledError("Tiến trình render đã bị hủy.")
+                if time.monotonic() - started > timeout_sec:
+                    terminate_subprocess_safely(p)
+                    raise RuntimeError("Tiến trình phụ AI Upscale quá thời gian cho phép (timeout).")
+                time.sleep(0.2)
+            out_s, err_s = p.communicate(timeout=15)
+            return p.returncode, out_s or "", err_s or ""
+        finally:
+            if on_process_change:
+                on_process_change(None)
 
     out_video.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="anhtonton_esrgan_") as tmp_str:
@@ -119,15 +185,17 @@ def upscale_video_realesrgan_vulkan(
             "2",
             str(in_frames / "frame_%06d.jpg"),
         ]
-        r1 = subprocess.run(ext_cmd, capture_output=True, text=True, timeout=300)
-        if r1.returncode != 0:
-            raise RuntimeError(f"Lỗi tách frame để AI Upscale: {r1.stderr.strip()}")
+        r1_rc, _r1_out, r1_err = _run_cancellable_cmd(ext_cmd, timeout_sec=300.0)
+        if r1_rc != 0:
+            raise RuntimeError(f"Lỗi tách frame để AI Upscale: {r1_err.strip()}")
 
         total_frames = max(1, sum(1 for _ in in_frames.glob("frame_*.jpg")))
         if on_progress:
             on_progress(0.1)
 
         # 2. Run Real-ESRGAN-ncnn-vulkan on GPU with live frame progress polling
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Tiến trình render đã bị hủy.")
         esr_cmd = [
             str(realesrgan_bin),
             "-i",
@@ -148,13 +216,24 @@ def upscale_video_realesrgan_vulkan(
             stderr=subprocess.PIPE,
             text=True,
         )
-        while proc.poll() is None:
-            if on_progress:
-                done_frames = sum(1 for _ in out_frames.glob("frame_*.jpg"))
-                frac = 0.1 + 0.8 * min(1.0, done_frames / float(total_frames))
-                on_progress(frac)
-            time.sleep(0.4)
-        stdout_txt, stderr_txt = proc.communicate(timeout=30)
+        if on_process_change:
+            on_process_change(proc)
+        try:
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    terminate_subprocess_safely(proc)
+                    raise RenderCancelledError("Tiến trình render đã bị hủy.")
+                if on_progress:
+                    done_frames = sum(1 for _ in out_frames.glob("frame_*.jpg"))
+                    frac = 0.1 + 0.8 * min(1.0, done_frames / float(total_frames))
+                    on_progress(frac)
+                time.sleep(0.35)
+            stdout_txt, stderr_txt = proc.communicate(timeout=30)
+        finally:
+            if on_process_change:
+                on_process_change(None)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RenderCancelledError("Tiến trình render đã bị hủy.")
         if proc.returncode != 0:
             raise RuntimeError(f"Real-ESRGAN Vulkan lỗi: {stderr_txt.strip() or stdout_txt.strip()}")
         if on_progress:
@@ -191,8 +270,8 @@ def upscale_video_realesrgan_vulkan(
             "-shortest",
             str(out_video),
         ]
-        r3 = subprocess.run(mux_cmd, capture_output=True, text=True, timeout=600)
-        if r3.returncode != 0 and use_nvenc:
+        r3_rc, _r3_out, r3_err = _run_cancellable_cmd(mux_cmd, timeout_sec=600.0)
+        if r3_rc != 0 and use_nvenc:
             # Fallback to libx264 if NVENC failed
             mux_cmd = [
                 ffmpeg_path,
@@ -223,8 +302,8 @@ def upscale_video_realesrgan_vulkan(
                 "-shortest",
                 str(out_video),
             ]
-            r3 = subprocess.run(mux_cmd, capture_output=True, text=True, timeout=600)
-        if r3.returncode != 0 or not out_video.is_file():
-            raise RuntimeError(f"Lỗi ghép video sau AI Upscale: {r3.stderr.strip()}")
+            r3_rc, _r3_out, r3_err = _run_cancellable_cmd(mux_cmd, timeout_sec=600.0)
+        if r3_rc != 0 or not out_video.is_file():
+            raise RuntimeError(f"Lỗi ghép video sau AI Upscale: {r3_err.strip()}")
 
     return out_video

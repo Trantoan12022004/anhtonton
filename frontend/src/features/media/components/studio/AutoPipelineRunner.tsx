@@ -9,22 +9,29 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  FileSpreadsheet,
   Film,
   Flag,
+  FolderDown,
+  FolderKanban,
   FolderOpen,
   Link2,
   Loader2,
+  Pause,
   PauseCircle,
   Play,
   RefreshCw,
+  RotateCcw,
   Settings,
   Sparkles,
+  Square,
   Trash2,
   Wand2,
   Wrench,
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
+import { fetchContentProjects } from "../../../content/api";
 import {
   createStorySiteIssue,
   fetchStoryConfig,
@@ -36,12 +43,17 @@ import {
   type ReportSiteIssueDefaults,
 } from "../story/ReportSiteIssueModal";
 import {
+  cancelAutoPipelineJob,
   deleteAutoPipelineJob,
+  downloadAutoPipelineExcel,
+  exportAutoPipelineBundle,
   fetchAutoPipelineJobDetail,
   fetchAutoPipelineJobs,
   fetchStudioPresets,
   fetchStudioSettings,
+  pauseAutoPipelineJob,
   resumeAutoPipelineItem,
+  resumeAutoPipelineJob,
   startAutoPipelineJob,
 } from "./api";
 import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./types";
@@ -92,6 +104,13 @@ export function AutoPipelineRunner({
   const [pauseBeforeScrape, setPauseBeforeScrape] = useState(false);
   const [translateToEn, setTranslateToEn] = useState(true);
   const [translateTouched, setTranslateTouched] = useState(false);
+  const [maxChaptersInput, setMaxChaptersInput] = useState<string>("");
+  const [maxChaptersTouched, setMaxChaptersTouched] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [selectedConcurrency, setSelectedConcurrency] = useState<number>(2);
+  const [concurrencyTouched, setConcurrencyTouched] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
 
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [storyUrlDrafts, setStoryUrlDrafts] = useState<Record<number, string>>({});
@@ -141,10 +160,25 @@ export function AutoPipelineRunner({
   });
 
   useEffect(() => {
-    if (storyConfigQuery.data && !translateTouched) {
-      setTranslateToEn(storyConfigQuery.data.auto_translate_en);
+    if (storyConfigQuery.data) {
+      if (!translateTouched) {
+        setTranslateToEn(storyConfigQuery.data.auto_translate_en);
+      }
+      if (!maxChaptersTouched) {
+        setMaxChaptersInput(
+          storyConfigQuery.data.default_max_chapters
+            ? String(storyConfigQuery.data.default_max_chapters)
+            : "",
+        );
+      }
     }
-  }, [storyConfigQuery.data, translateTouched]);
+  }, [storyConfigQuery.data, translateTouched, maxChaptersTouched]);
+
+  const projectsQuery = useQuery({
+    queryKey: ["content-projects"],
+    queryFn: fetchContentProjects,
+  });
+  const projects = projectsQuery.data ?? [];
 
   const presetsQuery = useQuery({
     queryKey: ["studio-presets"],
@@ -156,6 +190,12 @@ export function AutoPipelineRunner({
     queryFn: fetchStudioSettings,
   });
   const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
+
+  useEffect(() => {
+    if (studioSettingsQuery.data && !concurrencyTouched) {
+      setSelectedConcurrency(studioSettingsQuery.data.max_concurrent_video_jobs ?? 2);
+    }
+  }, [studioSettingsQuery.data, concurrencyTouched]);
 
   const jobsQuery = useQuery({
     queryKey: ["studio-auto-jobs"],
@@ -177,7 +217,7 @@ export function AutoPipelineRunner({
     enabled: activeJobId !== null,
     refetchInterval: (query) => {
       const st = query.state.data?.status;
-      return st === "queued" || st === "running" ? 1200 : false;
+      return st === "queued" || st === "running" || st === "pausing" ? 1200 : false;
     },
   });
 
@@ -214,6 +254,8 @@ export function AutoPipelineRunner({
       activeJob.status === "completed" ||
       activeJob.status === "partial" ||
       activeJob.status === "waiting_input" ||
+      activeJob.status === "paused" ||
+      activeJob.status === "cancelled" ||
       activeJob.status === "failed"
     ) {
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
@@ -240,14 +282,23 @@ export function AutoPipelineRunner({
   }, [reelsText]);
 
   const startMutation = useMutation({
-    mutationFn: () =>
-      startAutoPipelineJob({
+    mutationFn: () => {
+      const parsedMax = maxChaptersInput.trim() ? Number(maxChaptersInput.trim()) : null;
+      const validMax =
+        parsedMax !== null && Number.isFinite(parsedMax) && parsedMax >= 1
+          ? Math.min(250, Math.floor(parsedMax))
+          : null;
+      return startAutoPipelineJob({
         reels_urls: parsedReelsUrls,
         preset_ids: pipelineMode === "caption_only_wait_video" ? [] : selectedPresetIds,
         pipeline_mode: pipelineMode,
         pause_before_scrape: pauseBeforeScrape,
         translate_to_en: translateToEn,
-      }),
+        max_chapters: validMax,
+        max_concurrency: selectedConcurrency,
+        project_id: selectedProjectId ? Number(selectedProjectId) : null,
+      });
+    },
     onSuccess: (created) => {
       setActiveJobId(created.id);
       setReelsText("");
@@ -255,15 +306,110 @@ export function AutoPipelineRunner({
         tone: "ok",
         text:
           pipelineMode === "caption_only_wait_video"
-            ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (tải Video mẫu + cào truyện + tạo Caption chờ gắn video)!`
+            ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (${created.max_concurrency} luồng)!`
             : SHOW_PIPELINE_TYPE2
-              ? `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`
-              : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset!`,
+              ? `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`
+              : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
+
+  const pauseJobMutation = useMutation({
+    mutationFn: pauseAutoPipelineJob,
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["studio-auto-job", updated.id], updated);
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      setBanner({
+        tone: "ok",
+        text:
+          updated.status === "pausing"
+            ? "Đã kích hoạt Dừng êm: các dòng đang xử lý sẽ chạy nốt rồi tự động tạm dừng và lưu trạng thái."
+            : "Đã tạm dừng tiến trình và lưu trạng thái — bấm Tiếp tục bất kỳ lúc nào để chạy tiếp.",
+      });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const resumeJobMutation = useMutation({
+    mutationFn: ({ jobId, retryFailed }: { jobId: number; retryFailed?: boolean }) =>
+      resumeAutoPipelineJob(jobId, {
+        max_concurrency: selectedConcurrency,
+        retry_failed: retryFailed ?? false,
+      }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["studio-auto-job", updated.id], updated);
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã tiếp tục tiến trình '${updated.batch_slug}' từ trạng thái đã lưu (${updated.max_concurrency} luồng).`,
+      });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const cancelJobMutation = useMutation({
+    mutationFn: cancelAutoPipelineJob,
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["studio-auto-job", updated.id], updated);
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+      void queryClient.invalidateQueries({ queryKey: ["content-sources"] });
+      setBanner({
+        tone: "ok",
+        text: `Đã hủy tiến trình '${updated.batch_slug}'. Các dòng đã hoàn thành trước đó vẫn được giữ nguyên trong Kho Content.`,
+      });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const handleExportJobExcel = async (job: AutoPipelineJob) => {
+    setExportingExcel(true);
+    try {
+      await downloadAutoPipelineExcel(job.id, `export_${job.batch_slug}.xlsx`);
+      setBanner({ tone: "ok", text: `Đã tải file Excel 'export_${job.batch_slug}.xlsx'.` });
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Không thể xuất Excel.",
+      });
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleExportJobBundle = async (job: AutoPipelineJob) => {
+    let targetDir: string | null = null;
+    if (window.desktopApi?.selectDirectory) {
+      targetDir = await window.desktopApi.selectDirectory();
+    } else {
+      targetDir = window.prompt(
+        "Nhập đường dẫn thư mục đích để xuất trọn gói Video + Excel:",
+        job.output_dir,
+      );
+    }
+    if (!targetDir || !targetDir.trim()) return;
+    setExportingBundle(true);
+    try {
+      const res = await exportAutoPipelineBundle(job.id, {
+        target_dir: targetDir.trim(),
+        prefix_sequence: true,
+        excel_filename: `export_${job.batch_slug}.xlsx`,
+      });
+      setBanner({ tone: "ok", text: res.message });
+      if (window.desktopApi?.openLocalFolder) {
+        void window.desktopApi.openLocalFolder(res.target_dir);
+      }
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Không thể xuất trọn gói thư mục.",
+      });
+    } finally {
+      setExportingBundle(false);
+    }
+  };
 
   const deleteJobMutation = useMutation({
     mutationFn: deleteAutoPipelineJob,
@@ -611,6 +757,48 @@ export function AutoPipelineRunner({
               </span>
             </span>
           </label>
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <BookOpen className="h-3.5 w-3.5 text-violet-400" />
+                Giới hạn chap cào
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={250}
+                value={maxChaptersInput}
+                onChange={(e) => {
+                  setMaxChaptersTouched(true);
+                  setMaxChaptersInput(e.target.value);
+                }}
+                placeholder="Cào hết"
+                className="w-24 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-right text-xs text-white placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <FolderKanban className="h-3.5 w-3.5 text-indigo-400" />
+                Dự án đích
+              </span>
+              <select
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+                className="max-w-[170px] rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-white focus:border-amber-500 focus:outline-none"
+              >
+                <option value="">Chưa gán dự án</option>
+                {projects
+                  .filter((p) => p.status === "active")
+                  .map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {p.name} ({p.total_count})
+                    </option>
+                  ))}
+              </select>
+            </label>
+          </div>
         </div>
 
         {/* Right: Multi-select Presets */}
@@ -751,19 +939,30 @@ export function AutoPipelineRunner({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200">
+          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200">
             <Settings className="h-3.5 w-3.5 text-amber-400" />
-            <span>
-              Theo Cài đặt:{" "}
-              <strong className="text-white">{configuredConcurrency} luồng song song</strong>
-            </span>
+            <span>Luồng song song:</span>
+            <select
+              value={selectedConcurrency}
+              onChange={(e) => {
+                setConcurrencyTouched(true);
+                setSelectedConcurrency(Number(e.target.value));
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-xs font-semibold text-white focus:border-amber-500 focus:outline-none"
+            >
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                <option key={n} value={n}>
+                  {n} luồng{n === configuredConcurrency ? " (Cài đặt)" : ""}
+                </option>
+              ))}
+            </select>
             {onOpenSettingsTab && (
               <button
                 type="button"
                 onClick={onOpenSettingsTab}
                 className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
               >
-                Đổi
+                Cài đặt
               </button>
             )}
           </div>
@@ -809,7 +1008,8 @@ export function AutoPipelineRunner({
             ) : (
               jobs.map((job) => {
                 const selected = activeJob?.id === job.id;
-                const isRunning = job.status === "running" || job.status === "queued";
+                const isRunning =
+                  job.status === "running" || job.status === "queued" || job.status === "pausing";
                 return (
                   <div
                     key={job.id}
@@ -824,7 +1024,7 @@ export function AutoPipelineRunner({
                       <div className="flex items-center gap-1.5">
                         {isRunning ? (
                           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
-                        ) : job.status === "waiting_input" ? (
+                        ) : job.status === "paused" || job.status === "waiting_input" ? (
                           <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                         ) : job.status === "completed" ? (
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -836,6 +1036,7 @@ export function AutoPipelineRunner({
                       <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-400">
                         <span>
                           {job.completed_items}/{job.total_items} xong
+                          {(job.paused_items ?? 0) > 0 ? ` · ${job.paused_items} dừng` : ""}
                           {job.waiting_items > 0 ? ` · ${job.waiting_items} chờ` : ""}
                           {job.failed_items > 0 ? ` · ${job.failed_items} lỗi` : ""}
                         </span>
@@ -887,26 +1088,147 @@ export function AutoPipelineRunner({
                       </span>
                     ))}
                   </div>
-                  <div className="mt-1 text-[11px] text-zinc-400">
-                    Xong: <strong className="text-emerald-300">{activeJob.completed_items}</strong> /{" "}
-                    {activeJob.total_items}
-                    {" "}· {activeJob.max_concurrency ?? 2} luồng song song
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-400">
+                    <span>
+                      Xong: <strong className="text-emerald-300">{activeJob.completed_items}</strong> /{" "}
+                      {activeJob.total_items}
+                    </span>
+                    <span>· {activeJob.max_concurrency ?? 2} luồng song song</span>
+                    {activeJob.max_chapters && (
+                      <span>· Tối đa {activeJob.max_chapters} chap</span>
+                    )}
+                    {activeJob.project_name && (
+                      <span className="text-indigo-300">· Dự án: {activeJob.project_name}</span>
+                    )}
+                    {(activeJob.paused_items ?? 0) > 0 && (
+                      <span>
+                        · Tạm dừng:{" "}
+                        <strong className="text-amber-300">{activeJob.paused_items}</strong>
+                      </span>
+                    )}
                     {activeJob.waiting_items > 0 && (
-                      <>
-                        {" "}· Chờ nhập tay:{" "}
+                      <span>
+                        · Chờ nhập tay:{" "}
                         <strong className="text-amber-300">{activeJob.waiting_items}</strong>
-                      </>
+                      </span>
                     )}
                     {activeJob.failed_items > 0 && (
-                      <>
-                        {" "}· Lỗi:{" "}
+                      <span>
+                        · Lỗi:{" "}
                         <strong className="text-rose-300">{activeJob.failed_items}</strong>
-                      </>
+                      </span>
+                    )}
+                    {activeJob.excel_export_path && (
+                      <span className="text-emerald-300/90">· Đã tự xuất .xlsx trong thư mục</span>
                     )}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Graceful Pause */}
+                  {(activeJob.status === "queued" ||
+                    activeJob.status === "running" ||
+                    activeJob.status === "waiting_input") && (
+                    <button
+                      type="button"
+                      disabled={pauseJobMutation.isPending}
+                      onClick={() => pauseJobMutation.mutate(activeJob.id)}
+                      title="Dừng êm: hoàn thành nốt các dòng đang chạy dở rồi tạm dừng & lưu state"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                    >
+                      <Pause className="h-3.5 w-3.5" />
+                      Tạm dừng
+                    </button>
+                  )}
+
+                  {activeJob.status === "pausing" && (
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Đang chờ xong dòng dở...
+                    </span>
+                  )}
+
+                  {/* Resume Paused / Retry Failed/Cancelled */}
+                  {activeJob.status === "paused" && (
+                    <button
+                      type="button"
+                      disabled={resumeJobMutation.isPending}
+                      onClick={() =>
+                        resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: false })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      Tiếp tục ({activeJob.paused_items || "từ state"})
+                    </button>
+                  )}
+
+                  {(activeJob.status === "partial" ||
+                    activeJob.status === "failed" ||
+                    activeJob.status === "cancelled") &&
+                    activeJob.completed_items < activeJob.total_items && (
+                      <button
+                        type="button"
+                        disabled={resumeJobMutation.isPending}
+                        onClick={() =>
+                          resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: true })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Chạy lại dòng chưa xong
+                      </button>
+                    )}
+
+                  {/* Immediate Cancel */}
+                  {(activeJob.status === "queued" ||
+                    activeJob.status === "running" ||
+                    activeJob.status === "pausing" ||
+                    activeJob.status === "paused" ||
+                    activeJob.status === "waiting_input") && (
+                    <button
+                      type="button"
+                      disabled={cancelJobMutation.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            "Hủy ngay tiến trình Auto này? Các dòng đã hoàn thành vẫn được giữ nguyên trong Kho Content.",
+                          )
+                        ) {
+                          cancelJobMutation.mutate(activeJob.id);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Hủy Job
+                    </button>
+                  )}
+
+                  {/* Excel & Bundle Export */}
+                  {activeJob.completed_items > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={exportingExcel}
+                        onClick={() => void handleExportJobExcel(activeJob)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5" />
+                        {exportingExcel ? "Đang xuất..." : "Xuất Excel"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportingBundle}
+                        onClick={() => void handleExportJobBundle(activeJob)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50"
+                      >
+                        <FolderDown className="h-3.5 w-3.5" />
+                        {exportingBundle ? "Đang đóng gói..." : "Xuất trọn gói"}
+                      </button>
+                    </>
+                  )}
+
                   {window.desktopApi && (
                     <button
                       type="button"
@@ -1446,12 +1768,15 @@ function AutoJobBadge({ status }: { status: AutoPipelineJob["status"] }) {
   const map: Record<AutoPipelineJob["status"], { label: string; cls: string }> = {
     queued: { label: "Đang chờ", cls: "border-zinc-700 bg-zinc-800 text-zinc-300" },
     running: { label: "Đang chạy tự động", cls: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300" },
+    pausing: { label: "Đang dừng êm...", cls: "border-amber-500/50 bg-amber-500/20 text-amber-200" },
+    paused: { label: "Đã tạm dừng", cls: "border-amber-500/50 bg-amber-500/15 text-amber-300" },
     waiting_input: { label: "Cần nhập tay", cls: "border-amber-500/50 bg-amber-500/15 text-amber-300" },
     completed: { label: "Hoàn thành", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
     partial: { label: "Hoàn thành 1 phần", cls: "border-amber-500/40 bg-amber-500/15 text-amber-300" },
     failed: { label: "Thất bại", cls: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+    cancelled: { label: "Đã hủy", cls: "border-zinc-700 bg-zinc-800/80 text-zinc-400" },
   };
-  const info = map[status];
+  const info = map[status] ?? map.queued;
   return (
     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${info.cls}`}>
       {info.label}
@@ -1462,6 +1787,7 @@ function AutoJobBadge({ status }: { status: AutoPipelineJob["status"] }) {
 function AutoItemBadge({ status }: { status: AutoPipelineItem["status"] }) {
   const map: Record<AutoPipelineItem["status"], { label: string; cls: string }> = {
     pending: { label: "Đang chờ", cls: "bg-zinc-800 text-zinc-400" },
+    paused: { label: "Đã tạm dừng", cls: "bg-amber-500/20 text-amber-300" },
     downloading: { label: "Đang tải Reels", cls: "bg-sky-500/20 text-sky-300" },
     download_failed: { label: "Lỗi tải (Đã dừng)", cls: "bg-rose-500/20 text-rose-300" },
     waiting_story_url: { label: "Chờ Link Truyện", cls: "bg-amber-500/20 text-amber-300" },
@@ -1470,8 +1796,9 @@ function AutoItemBadge({ status }: { status: AutoPipelineItem["status"] }) {
     rendering: { label: "Đang render Preset", cls: "bg-fuchsia-500/20 text-fuchsia-300" },
     completed: { label: "Hoàn thành", cls: "bg-emerald-500/20 text-emerald-300" },
     failed: { label: "Lỗi render", cls: "bg-rose-500/20 text-rose-300" },
+    cancelled: { label: "Đã hủy", cls: "bg-zinc-800 text-zinc-400" },
   };
-  const info = map[status];
+  const info = map[status] ?? map.pending;
   return (
     <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${info.cls}`}>
       {info.label}

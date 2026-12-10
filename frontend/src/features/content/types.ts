@@ -3,9 +3,71 @@ import type { VideoFileItem } from "../../shared/components/media";
 export type ContentOriginMode = "option1_batch" | "option2_auto" | "type2_caption_only" | "manual";
 export type ContentStatus = "ready" | "used" | "archived";
 export type ContentSourceStatus = "waiting_video" | "ready" | "used" | "archived";
+export type ContentProjectStatus = "active" | "archived";
+export type ContentSortBy = "order_asc" | "newest" | "oldest" | "title_asc" | "title_desc";
+
+export interface ContentProject {
+  id: number;
+  name: string;
+  description: string | null;
+  color: string;
+  status: ContentProjectStatus;
+  item_count: number;
+  waiting_source_count: number;
+  total_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContentProjectCreatePayload {
+  name: string;
+  description?: string | null;
+  color?: string;
+}
+
+export interface ContentProjectUpdatePayload {
+  name?: string;
+  description?: string | null;
+  color?: string;
+  status?: ContentProjectStatus;
+}
+
+export interface ContentBundleExportResponse {
+  target_dir: string;
+  excel_path: string;
+  total_rows: number;
+  exported_videos_count: number;
+  skipped_no_video_count: number;
+  missing_files: string[];
+  message: string;
+}
+
+export interface ContentExportPayload {
+  item_ids?: number[] | null;
+  source_ids?: number[] | null;
+  status?: string | null;
+  origin_mode?: string | null;
+  preset_name?: string | null;
+  batch_id?: string | null;
+  project_id?: string | null;
+  search?: string | null;
+  sort_by?: ContentSortBy;
+  include_waiting_sources?: boolean;
+  filename?: string | null;
+}
+
+export interface ContentBundleExportPayload extends ContentExportPayload {
+  target_dir: string;
+  prefix_sequence?: boolean;
+  excel_filename?: string | null;
+}
 
 export interface ContentItem {
   id: number;
+  project_id?: number | null;
+  project_name?: string | null;
+  project_color?: string | null;
+  sort_order?: number;
   source_id: number | null;
   owner_page_id: number | null;
   owner_page_name: string | null;
@@ -60,12 +122,16 @@ export type UnifiedContentEntry =
       kind: "item";
       key: string;
       createdAt: string;
+      sortOrder: number;
+      title: string;
       item: ContentItem;
     }
   | {
       kind: "waiting_source";
       key: string;
       createdAt: string;
+      sortOrder: number;
+      title: string;
       source: ContentSource;
     };
 
@@ -95,6 +161,8 @@ export interface ContentFilterParams {
   batch_id?: string;
   source_id?: number;
   owner_page_id?: number;
+  project_id?: string;
+  sort_by?: ContentSortBy;
   unassigned_only?: boolean;
   search?: string;
   limit?: number;
@@ -102,6 +170,8 @@ export interface ContentFilterParams {
 }
 
 export interface ContentCreatePayload {
+  project_id?: number | null;
+  sort_order?: number | null;
   source_id?: number | null;
   owner_page_id?: number | null;
   title?: string;
@@ -121,6 +191,9 @@ export interface ContentCreatePayload {
 }
 
 export interface ContentUpdatePayload {
+  project_id?: number | null;
+  clear_project?: boolean;
+  sort_order?: number | null;
   title?: string;
   video_path?: string;
   original_video_path?: string | null;
@@ -144,6 +217,10 @@ export interface ContentBulkActionResponse {
 
 export interface ContentSource {
   id: number;
+  project_id?: number | null;
+  project_name?: string | null;
+  project_color?: string | null;
+  sort_order?: number;
   title: string;
   caption: string;
   first_chapter_url: string;
@@ -186,6 +263,8 @@ export interface ContentSourceListResponse {
 }
 
 export interface ContentSourceCreatePayload {
+  project_id?: number | null;
+  sort_order?: number | null;
   title?: string;
   caption?: string;
   first_chapter_url?: string;
@@ -199,6 +278,9 @@ export interface ContentSourceCreatePayload {
 }
 
 export interface ContentSourceUpdatePayload {
+  project_id?: number | null;
+  clear_project?: boolean;
+  sort_order?: number | null;
   title?: string;
   caption?: string;
   first_chapter_url?: string;

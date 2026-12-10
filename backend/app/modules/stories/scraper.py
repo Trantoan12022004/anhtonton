@@ -417,9 +417,17 @@ async def scrape_full_story(
     download_images: bool = True,
     translate_to_en: bool = True,
     delay_seconds: float = 0.4,
+    max_chapters: int | None = None,
     cancel_event: asyncio.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
+    effective_max_chapters = (
+        min(max(1, int(max_chapters)), MAX_CHAPTERS_SAFETY)
+        if (max_chapters is not None and int(max_chapters) > 0)
+        else MAX_CHAPTERS_SAFETY
+    )
+    has_user_chapter_limit = max_chapters is not None and int(max_chapters) > 0
+    reached_chapter_limit = False
     def _report(msg: str) -> None:
         if on_progress:
             on_progress(msg)
@@ -553,7 +561,9 @@ async def scrape_full_story(
     visited_urls: set[str] = set()
 
     if meta.cached_chapters:
-        chapters = meta.cached_chapters
+        if len(meta.cached_chapters) > effective_max_chapters:
+            reached_chapter_limit = has_user_chapter_limit
+        chapters = list(meta.cached_chapters[:effective_max_chapters])
     else:
         queue_urls = list(meta.chapter_urls) if meta.chapter_urls else [meta.first_chapter_url]
         idx_in_queue = 0
@@ -561,14 +571,15 @@ async def scrape_full_story(
         consecutive_errors = 0
         chapter_num = 1
 
-        while next_url and chapter_num <= MAX_CHAPTERS_SAFETY:
+        while next_url and chapter_num <= effective_max_chapters:
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Người dùng đã dừng cào.")
             if next_url in visited_urls:
                 break
             visited_urls.add(next_url)
 
-            _report(f"Đang cào Chương {chapter_num}...")
+            limit_label = f"/{effective_max_chapters}" if has_user_chapter_limit else ""
+            _report(f"Đang cào Chương {chapter_num}{limit_label}...")
             try:
                 if next_url in html_cache:
                     ch_html = html_cache[next_url]
@@ -613,7 +624,9 @@ async def scrape_full_story(
             if chapter_num == 1 and meta.is_single_page:
                 split_parts = split_single_page_parts(parsed_ch.elements, next_url, meta.title)
                 if split_parts:
-                    chapters.extend(split_parts)
+                    if len(split_parts) > effective_max_chapters:
+                        reached_chapter_limit = has_user_chapter_limit
+                    chapters.extend(split_parts[:effective_max_chapters])
                     break
 
             ch_hash = _chapter_content_hash(parsed_ch.title, parsed_ch.elements)
@@ -645,6 +658,12 @@ async def scrape_full_story(
                 next_url = parsed_ch.next_url
             else:
                 next_url = None
+
+        if has_user_chapter_limit and len(chapters) >= effective_max_chapters and next_url is not None:
+            reached_chapter_limit = True
+            _report(
+                f"Đã cào đủ giới hạn {effective_max_chapters} chương (dừng theo cấu hình)."
+            )
 
     if not chapters:
         raise StoryFetchError("Không cào được chương nào từ đường dẫn đã nhập.")
@@ -742,6 +761,8 @@ async def scrape_full_story(
         "output_dir": str(story_dir),
         "ai_assisted": False,
         "learned_recipe": None,
+        "reached_chapter_limit": reached_chapter_limit,
+        "max_chapters_applied": effective_max_chapters if has_user_chapter_limit else None,
         "chapters": [
             {
                 "chapter_number": ch.chapter_number,

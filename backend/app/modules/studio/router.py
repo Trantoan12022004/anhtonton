@@ -1,17 +1,21 @@
 from pathlib import Path
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.modules.content.schemas import ContentBundleExportResponse
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.studio import auto_pipeline, pipeline, service
 from app.modules.studio.schemas import (
+    AutoPipelineBundleExportRequest,
     AutoPipelineCreateRequest,
     AutoPipelineItemOut,
     AutoPipelineJobOut,
+    AutoPipelineJobResumeRequest,
     AutoPipelineResumeRequest,
     BatchRenderCreateRequest,
     BatchRenderJobOut,
@@ -363,6 +367,71 @@ def get_auto_pipeline_job_detail(
     db: Session = Depends(get_db),
 ) -> AutoPipelineJobOut:
     return auto_pipeline.get_auto_job(db, job_id)
+
+
+@router.post("/jobs/auto-pipeline/{job_id}/pause", response_model=AutoPipelineJobOut)
+def post_pause_auto_pipeline_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> AutoPipelineJobOut:
+    return auto_pipeline.pause_auto_pipeline_job(db, job_id)
+
+
+@router.post("/jobs/auto-pipeline/{job_id}/resume", response_model=AutoPipelineJobOut)
+async def post_resume_auto_pipeline_job(
+    job_id: int,
+    payload: AutoPipelineJobResumeRequest | None = None,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+    fetcher: StoryHttpFetcher = Depends(get_story_fetcher),
+    cms_client: CmsApiClient = Depends(get_cms_client),
+) -> AutoPipelineJobOut:
+    return await auto_pipeline.resume_auto_pipeline_job(
+        db,
+        job_id,
+        payload,
+        inline=inline,
+        downloader=downloader,
+        fetcher=fetcher,
+        cms_client=cms_client,
+    )
+
+
+@router.post("/jobs/auto-pipeline/{job_id}/cancel", response_model=AutoPipelineJobOut)
+def post_cancel_auto_pipeline_job(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> AutoPipelineJobOut:
+    return auto_pipeline.cancel_auto_pipeline_job(db, job_id)
+
+
+@router.get("/jobs/auto-pipeline/{job_id}/export-excel")
+def get_export_auto_pipeline_excel(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> Response:
+    data, filename = auto_pipeline.export_auto_job_excel_bytes(db, job_id)
+    encoded = quote(filename)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{encoded}",
+        },
+    )
+
+
+@router.post(
+    "/jobs/auto-pipeline/{job_id}/export-bundle",
+    response_model=ContentBundleExportResponse,
+)
+def post_export_auto_pipeline_bundle(
+    job_id: int,
+    payload: AutoPipelineBundleExportRequest,
+    db: Session = Depends(get_db),
+) -> ContentBundleExportResponse:
+    return auto_pipeline.export_auto_job_bundle(db, job_id, payload)
 
 
 @router.post(
