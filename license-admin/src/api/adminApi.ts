@@ -4,6 +4,9 @@ import type {
   AdminDashboardResponse,
   AdminLicenseRecord,
   AdminPlanItem,
+  AdminUserUsageDetailResponse,
+  LicenseTier,
+  PlanEntitlements,
 } from "../types";
 
 async function postAppsScript<T extends { ok?: boolean; error?: string }>(
@@ -60,11 +63,28 @@ export function fetchAdminDashboard(
   });
 }
 
+export function fetchUserUsageDetail(
+  creds: AdminCredentials,
+  machineId: string,
+  days = 30,
+): Promise<AdminUserUsageDetailResponse> {
+  return postAppsScript<AdminUserUsageDetailResponse>(creds.sheetUrl, {
+    action: "admin_user_usage_detail",
+    admin_passcode: creds.passcode,
+    machine_id: machineId,
+    days,
+  });
+}
+
 export function approveLicense(
   creds: AdminCredentials,
   machineId: string,
   durationDays: number,
   adminNote: string,
+  options?: {
+    plan_code?: string;
+    upgrade_mode?: "keep_expiry" | "extend_from_current" | "reset_from_now";
+  },
 ): Promise<{ ok: boolean; license: AdminLicenseRecord }> {
   return postAppsScript(creds.sheetUrl, {
     action: "admin_approve",
@@ -72,6 +92,25 @@ export function approveLicense(
     machine_id: machineId,
     duration_days: durationDays,
     admin_note: adminNote,
+    plan_code: options?.plan_code,
+    upgrade_mode: options?.upgrade_mode || "extend_from_current",
+  });
+}
+
+export function updateLicenseAdmin(
+  creds: AdminCredentials,
+  input: {
+    machine_id: string;
+    plan_code?: string;
+    tier?: LicenseTier;
+    custom_entitlements_json?: string;
+    admin_note?: string;
+  },
+): Promise<{ ok: boolean; license: AdminLicenseRecord }> {
+  return postAppsScript(creds.sheetUrl, {
+    action: "admin_update_license",
+    admin_passcode: creds.passcode,
+    ...input,
   });
 }
 
@@ -125,6 +164,8 @@ export function createManualLicense(
     duration_days: number;
     app_edition: string;
     admin_note: string;
+    plan_code?: string;
+    tier?: LicenseTier;
   },
 ): Promise<{ ok: boolean; license: AdminLicenseRecord }> {
   return postAppsScript(creds.sheetUrl, {
@@ -142,6 +183,19 @@ export function savePlan(
     action: "admin_save_plan",
     admin_passcode: creds.passcode,
     plan,
+  });
+}
+
+export function saveTierEntitlements(
+  creds: AdminCredentials,
+  tier: LicenseTier,
+  entitlements: PlanEntitlements,
+): Promise<{ ok: boolean; tier: LicenseTier; entitlements: PlanEntitlements; plans: AdminPlanItem[] }> {
+  return postAppsScript(creds.sheetUrl, {
+    action: "admin_save_tier_entitlements",
+    admin_passcode: creds.passcode,
+    tier,
+    entitlements,
   });
 }
 
