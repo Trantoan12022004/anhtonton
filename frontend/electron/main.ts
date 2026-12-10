@@ -582,6 +582,7 @@ async function startPackagedBackend(): Promise<boolean> {
     TOOLS_DIR: toolsDir,
     FFMPEG_PATH: fs.existsSync(bundledFfmpeg) ? bundledFfmpeg : "ffmpeg",
     FFPROBE_PATH: fs.existsSync(bundledFfprobe) ? bundledFfprobe : "ffprobe",
+    LEGACY_LITE_USER_DATA_DIR: path.join(app.getPath("appData"), "anhtonton-frontend"),
   };
 
   backendProcess = spawn(backendExe, [], {
@@ -650,9 +651,7 @@ async function prepareForCleanShutdown(reason: "exit" | "update"): Promise<void>
   }
 }
 
-if (!app.isPackaged) {
-  app.setName("AutoReel Studio Lite Dev");
-}
+app.setName(app.isPackaged ? "AutoReel Studio Lite" : "AutoReel Studio Lite Dev");
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
