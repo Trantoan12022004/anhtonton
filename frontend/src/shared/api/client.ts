@@ -27,12 +27,25 @@ async function request<T>(
 
   if (!response.ok) {
     let message = response.statusText;
+    let errorCode: string | undefined;
     const raw = await response.text().catch(() => "");
     if (raw) {
       try {
-        const parsed = JSON.parse(raw) as { detail?: string | Array<{ msg?: string }> };
+        const parsed = JSON.parse(raw) as {
+          detail?:
+            | string
+            | { message?: string; code?: string }
+            | Array<{ msg?: string }>;
+        };
         if (typeof parsed.detail === "string") {
           message = parsed.detail;
+        } else if (
+          parsed.detail &&
+          !Array.isArray(parsed.detail) &&
+          typeof parsed.detail === "object"
+        ) {
+          message = parsed.detail.message || raw;
+          errorCode = parsed.detail.code;
         } else if (Array.isArray(parsed.detail) && parsed.detail[0]?.msg) {
           message = parsed.detail.map((item) => item.msg).filter(Boolean).join("; ");
         } else {
@@ -42,7 +55,11 @@ async function request<T>(
         message = raw;
       }
     }
-    throw new Error(message || `API ${response.status}`);
+    const err = new Error(message || `API ${response.status}`) as Error & { code?: string };
+    if (errorCode) {
+      err.code = errorCode;
+    }
+    throw err;
   }
 
   if (response.status === 204) {

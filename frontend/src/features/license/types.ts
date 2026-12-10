@@ -6,6 +6,27 @@ export type LicenseStatusCode =
   | "revoked"
   | "rejected";
 
+export type LicenseTier = "trial" | "basic" | "pro" | "studio";
+
+export interface LicenseEntitlements {
+  auto_reels_daily_limit: number;
+  auto_reels_max_urls_per_job: number;
+  auto_reels_max_presets_per_job: number;
+  max_concurrency: number;
+  allow_enhance_hd_fast: boolean;
+  allow_ai_subtitles: boolean;
+  stories_daily_limit: number;
+  offline_grace_hours: number;
+}
+
+export interface LicenseUsageToday {
+  date_vn: string;
+  auto_reels_links: number;
+  auto_reels_jobs: number;
+  stories_scraped: number;
+  videos_rendered: number;
+}
+
 export interface LicensePlan {
   plan_code: string;
   name: string;
@@ -14,6 +35,8 @@ export interface LicensePlan {
   description: string;
   is_active: boolean;
   sort_order: number;
+  tier: LicenseTier;
+  entitlements: LicenseEntitlements;
 }
 
 export interface LicensePlansResponse {
@@ -37,6 +60,9 @@ export interface LicenseStatus {
   plan_code: string | null;
   plan_name: string | null;
   plan_days: number | null;
+  tier: LicenseTier | null;
+  entitlements: LicenseEntitlements | null;
+  usage_today: LicenseUsageToday | null;
   user_name: string | null;
   contact: string | null;
   user_note: string | null;
@@ -57,4 +83,51 @@ export interface LicenseRequestPayload {
   user_name: string;
   contact: string;
   user_note?: string;
+}
+
+export const TIER_BADGE_META: Record<
+  LicenseTier,
+  { label: string; badgeCls: string; borderCls: string }
+> = {
+  trial: {
+    label: "Trial",
+    badgeCls: "bg-zinc-700/80 text-zinc-200 border border-zinc-600/60",
+    borderCls: "border-zinc-700",
+  },
+  basic: {
+    label: "Basic",
+    badgeCls: "bg-sky-500/20 text-sky-300 border border-sky-500/40",
+    borderCls: "border-sky-500/40",
+  },
+  pro: {
+    label: "Pro",
+    badgeCls: "bg-amber-500/20 text-amber-300 border border-amber-500/40",
+    borderCls: "border-amber-500/40",
+  },
+  studio: {
+    label: "Studio",
+    badgeCls: "bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40",
+    borderCls: "border-fuchsia-500/40",
+  },
+};
+
+export function formatLimitLabel(val: number, unit = ""): string {
+  if (val < 0) return "Không giới hạn";
+  return unit ? `${val} ${unit}` : String(val);
+}
+
+export function parseVndAmount(priceLabel: string | null | undefined): number | null {
+  const raw = (priceLabel || "").trim().toLowerCase();
+  if (!raw) return null;
+  if (raw.includes("miễn phí") || raw === "free" || raw === "0đ" || raw === "0") {
+    return 0;
+  }
+  const digits = raw.replace(/\D+/g, "");
+  if (!digits) return null;
+  const parsed = Number(digits);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function formatVnd(amount: number): string {
+  return `${Math.round(amount).toLocaleString("vi-VN")}đ`;
 }

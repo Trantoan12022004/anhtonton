@@ -106,7 +106,13 @@ def update_studio_settings(db: Session, payload: StudioSettingsUpdate) -> Studio
     if payload.use_nvenc is not None:
         row.use_nvenc = payload.use_nvenc
     if payload.max_concurrent_video_jobs is not None:
-        row.max_concurrent_video_jobs = max(1, min(int(payload.max_concurrent_video_jobs), 8))
+        from app.modules.license.service import get_effective_entitlements
+
+        _, ent = get_effective_entitlements(db)
+        row.max_concurrent_video_jobs = max(
+            1,
+            min(int(payload.max_concurrent_video_jobs), min(8, int(ent.max_concurrency))),
+        )
     db.commit()
     db.refresh(row)
     return get_studio_settings_out(db)
@@ -1009,6 +1015,13 @@ def get_preset_out(db: Session, preset_id: int) -> StudioPresetOut:
 
 
 def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
+    from app.modules.license.service import enforce_studio_feature_entitlements
+
+    enforce_studio_feature_entitlements(
+        db,
+        subtitle_enabled=bool(payload.subtitle_enabled),
+        enhance_mode=payload.enhance_mode or "none",
+    )
     if payload.filter_id is not None:
         get_filter_or_404(db, payload.filter_id)
     if payload.outro_id is not None:
@@ -1038,7 +1051,19 @@ def create_preset(db: Session, payload: StudioPresetCreate) -> StudioPresetOut:
 
 
 def update_preset(db: Session, preset_id: int, payload: StudioPresetUpdate) -> StudioPresetOut:
+    from app.modules.license.service import enforce_studio_feature_entitlements
+
     row = get_preset_or_404(db, preset_id)
+    next_sub = row.subtitle_enabled if payload.subtitle_enabled is None else bool(payload.subtitle_enabled)
+    next_enh = row.enhance_mode if payload.enhance_mode is None else payload.enhance_mode
+    if (payload.subtitle_enabled is True and not row.subtitle_enabled) or (
+        payload.enhance_mode is not None and payload.enhance_mode != row.enhance_mode
+    ):
+        enforce_studio_feature_entitlements(
+            db,
+            subtitle_enabled=next_sub,
+            enhance_mode=next_enh or "none",
+        )
     if payload.name is not None:
         row.name = payload.name.strip() or row.name
     if payload.description is not None:

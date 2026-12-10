@@ -34,6 +34,8 @@ import {
   updateStoryConfig,
   verifyStoryPublication,
 } from "./api";
+import { fetchLicenseStatus } from "../../../license/api";
+import { formatLimitLabel, TIER_BADGE_META, type LicenseTier } from "../../../license/types";
 import { CmsConfigModal } from "./CmsConfigModal";
 import {
   ReportSiteIssueModal,
@@ -47,9 +49,10 @@ import {
 
 interface StoryScraperViewProps {
   onOpenIssuesTab?: () => void;
+  onOpenLicenseTab?: () => void;
 }
 
-export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}) {
+export function StoryScraperView({ onOpenIssuesTab, onOpenLicenseTab }: StoryScraperViewProps = {}) {
   const queryClient = useQueryClient();
   const [reportDefaults, setReportDefaults] = useState<ReportSiteIssueDefaults | null>(null);
   const [urlInput, setUrlInput] = useState("");
@@ -104,6 +107,18 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
       return list.some((s) => s.status === "extracting" || s.status === "publishing") ? 1500 : 12000;
     },
   });
+
+  const licenseQuery = useQuery({
+    queryKey: ["license-status"],
+    queryFn: () => fetchLicenseStatus(false),
+    staleTime: 20_000,
+  });
+  const licEnt = licenseQuery.data?.entitlements ?? null;
+  const licUsage = licenseQuery.data?.usage_today ?? null;
+  const licTier = (licenseQuery.data?.tier as LicenseTier) || "basic";
+  const storyDailyLimit = licEnt?.stories_daily_limit ?? -1;
+  const storyDailyUsed = licUsage?.stories_scraped ?? 0;
+  const isStoryLimitReached = storyDailyLimit >= 0 && storyDailyUsed >= storyDailyLimit;
 
   const stories = storiesQuery.data ?? [];
   const activeId = selectedStoryId ?? stories[0]?.id ?? null;
@@ -189,6 +204,7 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
       setUrlInput("");
       setBanner({ tone: "ok", text: "Đã bắt đầu cào trọn bộ truyện từ Chương 1..." });
       invalidateStories();
+      void queryClient.invalidateQueries({ queryKey: ["license-status"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -307,6 +323,32 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {licEnt && (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                isStoryLimitReached
+                  ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-200"
+              }`}
+            >
+              <span>
+                Hạng {TIER_BADGE_META[licTier]?.label || licTier}:{" "}
+                <strong>
+                  {storyDailyUsed}/{formatLimitLabel(storyDailyLimit, "truyện")}
+                </strong>{" "}
+                hôm nay
+              </span>
+              {onOpenLicenseTab && isStoryLimitReached && (
+                <button
+                  type="button"
+                  onClick={onOpenLicenseTab}
+                  className="ml-1 rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500"
+                >
+                  Nâng cấp
+                </button>
+              )}
+            </span>
+          )}
           <span
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
               isStoryCmsConfigured(cfg)

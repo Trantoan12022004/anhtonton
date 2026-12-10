@@ -55,12 +55,14 @@ interface MediaStudioModuleProps {
   onOpenContentTab?: () => void;
   onOpenSettingsTab?: () => void;
   onOpenIssuesTab?: () => void;
+  onOpenLicenseTab?: () => void;
 }
 
 export function MediaStudioModule({
   onOpenContentTab,
   onOpenSettingsTab,
   onOpenIssuesTab,
+  onOpenLicenseTab,
 }: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
   const [section, setSection] = useState<StudioSection>({ kind: "auto_option2" });
@@ -457,6 +459,7 @@ export function MediaStudioModule({
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
               onOpenSiteIssues={onOpenIssuesTab}
               onOpenSettingsTab={onOpenSettingsTab}
+              onOpenLicenseTab={onOpenLicenseTab}
             />
           ) : section?.kind === "batch_option1" ? (
             <BatchPresetRunner
@@ -471,7 +474,10 @@ export function MediaStudioModule({
           ) : section?.kind === "api_docs" ? (
             <MediaApiDocsView />
           ) : section?.kind === "story_scraper" ? (
-            <StoryScraperView onOpenIssuesTab={onOpenIssuesTab} />
+            <StoryScraperView
+              onOpenIssuesTab={onOpenIssuesTab}
+              onOpenLicenseTab={onOpenLicenseTab}
+            />
           ) : section?.kind === "reels_downloader" ? (
             <ReelsDownloaderView onOpenFolderList={handleOpenFolderFromDownloader} />
           ) : section?.kind === "dir_path" ? (

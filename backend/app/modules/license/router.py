@@ -7,6 +7,7 @@ from app.modules.license.schemas import (
     LicensePlansResponse,
     LicenseRequestIn,
     LicenseStatusOut,
+    LicenseUsageTodayOut,
 )
 
 router = APIRouter(prefix="/license", tags=["license"])
@@ -23,6 +24,11 @@ async def get_license_status(
 @router.get("/plans", response_model=LicensePlansResponse)
 async def get_license_plans() -> LicensePlansResponse:
     return await service.list_license_plans()
+
+
+@router.get("/usage/today", response_model=LicenseUsageTodayOut)
+def get_license_usage_today(db: Session = Depends(get_db)) -> LicenseUsageTodayOut:
+    return service.get_today_usage_out(db)
 
 
 @router.post("/request", response_model=LicenseStatusOut)

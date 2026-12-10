@@ -38,6 +38,40 @@ def compute_license_hmac(
     ).hexdigest()
 
 
+def compute_license_hmac_v2(
+    secret: str,
+    machine_id: str,
+    status: str,
+    plan_code: str | None,
+    tier: str | None,
+    entitlements_canonical: str | None,
+    activated_at: str | None,
+    expires_at: str | None,
+    revoked_at: str | None,
+    server_time: str | None,
+) -> str:
+    if not secret:
+        return ""
+    canonical = "|".join(
+        [
+            str(machine_id or "").strip(),
+            str(status or "").strip(),
+            str(plan_code or "").strip(),
+            str(tier or "").strip(),
+            str(entitlements_canonical or "").strip(),
+            str(activated_at or "").strip(),
+            str(expires_at or "").strip(),
+            str(revoked_at or "").strip(),
+            str(server_time or "").strip(),
+        ]
+    )
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def verify_license_hmac(
     secret: str,
     signature: str | None,
@@ -48,22 +82,68 @@ def verify_license_hmac(
     expires_at: str | None,
     revoked_at: str | None,
     server_time: str | None,
+    *,
+    tier: str | None = None,
+    entitlements_canonical: str | None = None,
+    sig_version: int = 1,
 ) -> bool:
     if not secret:
         return True
     if not signature:
         return False
-    expected = compute_license_hmac(
-        secret=secret,
-        machine_id=machine_id,
-        status=status,
-        plan_code=plan_code,
-        activated_at=activated_at,
-        expires_at=expires_at,
-        revoked_at=revoked_at,
-        server_time=server_time,
-    )
+    if sig_version >= 2:
+        expected = compute_license_hmac_v2(
+            secret=secret,
+            machine_id=machine_id,
+            status=status,
+            plan_code=plan_code,
+            tier=tier,
+            entitlements_canonical=entitlements_canonical,
+            activated_at=activated_at,
+            expires_at=expires_at,
+            revoked_at=revoked_at,
+            server_time=server_time,
+        )
+    else:
+        expected = compute_license_hmac(
+            secret=secret,
+            machine_id=machine_id,
+            status=status,
+            plan_code=plan_code,
+            activated_at=activated_at,
+            expires_at=expires_at,
+            revoked_at=revoked_at,
+            server_time=server_time,
+        )
     return hmac.compare_digest(expected, str(signature).strip().lower())
+
+
+def compute_usage_report_hmac(
+    secret: str,
+    machine_id: str,
+    date_vn: str,
+    auto_reels_links: int,
+    auto_reels_jobs: int,
+    stories_scraped: int,
+    videos_rendered: int,
+) -> str:
+    if not secret:
+        return ""
+    canonical = "|".join(
+        [
+            str(machine_id or "").strip().upper(),
+            str(date_vn or "").strip(),
+            str(max(0, int(auto_reels_links))),
+            str(max(0, int(auto_reels_jobs))),
+            str(max(0, int(stories_scraped))),
+            str(max(0, int(videos_rendered))),
+        ]
+    )
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def compute_autoreels_log_hmac(
@@ -207,6 +287,34 @@ class LicenseSheetClient:
         if not isinstance(data, dict) or data.get("ok") is not True:
             err = data.get("error") if isinstance(data, dict) else "Ghi log AutoReels thất bại."
             raise LicenseSheetError(str(err or "Ghi log AutoReels thất bại."))
+
+        return data
+
+    async def report_usage(
+        self,
+        sheet_url: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        body = {"action": "report_usage", **payload}
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                resp = await client.post(sheet_url, json=body)
+        except httpx.HTTPError as exc:
+            raise LicenseSheetError(f"Không gửi được thống kê sử dụng tới Google Sheets: {exc}") from exc
+
+        if resp.is_error:
+            raise LicenseSheetError(f"Google Sheets trả lỗi HTTP {resp.status_code}")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LicenseSheetError(
+                "Phản hồi từ Google Apps Script không phải JSON hợp lệ."
+            ) from exc
+
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            err = data.get("error") if isinstance(data, dict) else "Báo cáo lưu lượng thất bại."
+            raise LicenseSheetError(str(err or "Báo cáo lưu lượng thất bại."))
 
         return data
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.modules.health.schemas import (
+    ActiveJobsResponse,
     ClearCacheResponse,
     DatabaseStatus,
     FfmpegStatus,
@@ -382,4 +383,43 @@ def clear_temp_cache() -> ClearCacheResponse:
         freed_bytes=freed_bytes,
         removed_files=removed_files,
         message=msg,
+    )
+
+
+def get_active_jobs_status(db: Session) -> ActiveJobsResponse:
+    from sqlalchemy import func, select
+    from app.modules.stories.models import ScrapedStory
+    from app.modules.studio.models import StudioAutoJob, StudioBatchJob
+
+    auto_active = int(
+        db.execute(
+            select(func.count(StudioAutoJob.id)).where(
+                StudioAutoJob.status.in_(("queued", "running", "pausing"))
+            )
+        ).scalar_one()
+        or 0
+    )
+    batch_active = int(
+        db.execute(
+            select(func.count(StudioBatchJob.id)).where(
+                StudioBatchJob.status.in_(("queued", "running"))
+            )
+        ).scalar_one()
+        or 0
+    )
+    story_active = int(
+        db.execute(
+            select(func.count(ScrapedStory.id)).where(
+                ScrapedStory.status.in_(("extracting", "scraping", "publishing"))
+            )
+        ).scalar_one()
+        or 0
+    )
+    total = auto_active + batch_active + story_active
+    return ActiveJobsResponse(
+        has_active_jobs=total > 0,
+        total_active_jobs=total,
+        auto_pipeline_active=auto_active,
+        batch_render_active=batch_active,
+        story_scrape_active=story_active,
     )

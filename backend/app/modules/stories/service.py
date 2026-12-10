@@ -995,7 +995,12 @@ def delete_story(db: Session, story_id: int) -> None:
 # --- Scraping Execution ---
 
 
-def create_scrape_record(db: Session, payload: StoryScrapeRequest) -> ScrapedStory:
+def create_scrape_record(
+    db: Session,
+    payload: StoryScrapeRequest,
+    *,
+    consume_quota: bool = True,
+) -> ScrapedStory:
     url = payload.url.strip()
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -1003,6 +1008,11 @@ def create_scrape_record(db: Session, payload: StoryScrapeRequest) -> ScrapedSto
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Link truyện phải là URL HTTP/HTTPS hợp lệ.",
         )
+
+    if consume_quota:
+        from app.modules.license.service import enforce_story_scrape_entitlements, record_usage_delta
+
+        enforce_story_scrape_entitlements(db, count=1)
 
     ensure_story_config(db)
     story = ScrapedStory(
@@ -1016,6 +1026,12 @@ def create_scrape_record(db: Session, payload: StoryScrapeRequest) -> ScrapedSto
     db.add(story)
     db.commit()
     db.refresh(story)
+
+    if consume_quota:
+        from app.modules.license.service import record_usage_delta
+
+        record_usage_delta(db, stories_scraped=1)
+
     return story
 
 

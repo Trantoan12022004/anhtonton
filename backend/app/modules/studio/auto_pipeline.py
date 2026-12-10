@@ -31,7 +31,12 @@ from app.modules.content.schemas import (
     ContentItemCreate,
     ContentSourceCreate,
 )
-from app.modules.license.service import schedule_autoreels_usage_report
+from app.modules.license.service import (
+    enforce_auto_pipeline_entitlements,
+    get_effective_entitlements,
+    record_usage_delta,
+    schedule_autoreels_usage_report,
+)
 from app.modules.media.downloader import (
     VideoDownloadCancelledError,
     VideoDownloadError,
@@ -1029,7 +1034,11 @@ async def _run_item_from_stage(
                         translate_to_en=effective_translate_to_en,
                         max_chapters=effective_max_chapters,
                     )
-                    story_row = stories_service.create_scrape_record(db_cms, scrape_req)
+                    story_row = stories_service.create_scrape_record(
+                        db_cms,
+                        scrape_req,
+                        consume_quota=False,
+                    )
                     story_id = story_row.id
 
                 with _auto_stories_lock:
@@ -1416,6 +1425,11 @@ async def _run_item_from_stage(
                         }
                         results_by_pid[pid] = entry_ok
                         await _persist_incremental_outputs()
+                        try:
+                            with session_factory() as db_vid:
+                                record_usage_delta(db_vid, videos_rendered=1)
+                        except Exception:
+                            pass
                         return entry_ok
                     except (RenderCancelledError, asyncio.CancelledError):
                         if out_file is not None:
@@ -1708,6 +1722,7 @@ async def start_auto_pipeline_job(
             detail="Vui lòng nhập ít nhất 1 link Reels hợp lệ.",
         )
 
+    preset_objs = []
     if payload.pipeline_mode == "caption_only_wait_video":
         unique_preset_ids: list[int] = []
     else:
@@ -1718,7 +1733,7 @@ async def start_auto_pipeline_job(
                 detail="Kiểu 1 cần chọn ít nhất 1 Preset (hoặc chuyển sang Kiểu 2 nếu muốn chờ gắn video sau).",
             )
         for pid in unique_preset_ids:
-            studio_service.get_preset_or_404(db, pid)
+            preset_objs.append(studio_service.get_preset_or_404(db, pid))
 
     if payload.project_id is not None:
         proj = db.get(ContentProject, payload.project_id)
@@ -1730,11 +1745,22 @@ async def start_auto_pipeline_job(
 
     studio_cfg = studio_service.ensure_studio_settings(db)
     configured_concurrency = _clamp_concurrency(studio_cfg.max_concurrent_video_jobs)
-    effective_concurrency = (
-        _clamp_concurrency(payload.max_concurrency)
-        if payload.max_concurrency is not None
-        else configured_concurrency
+    uses_ai_subtitles = any(bool(p.subtitle_enabled) for p in preset_objs)
+    uses_hd_fast = any((p.enhance_mode or "none") == "hd_fast" for p in preset_objs)
+    effective_concurrency = enforce_auto_pipeline_entitlements(
+        db,
+        urls_count=len(cleaned_urls),
+        presets_count=len(unique_preset_ids),
+        requested_concurrency=(
+            _clamp_concurrency(payload.max_concurrency)
+            if payload.max_concurrency is not None
+            else None
+        ),
+        uses_ai_subtitles=uses_ai_subtitles,
+        uses_hd_fast=uses_hd_fast,
     )
+    if payload.max_concurrency is None:
+        effective_concurrency = min(effective_concurrency, configured_concurrency)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_slug = f"auto-{stamp}-{uuid.uuid4().hex[:4]}"
@@ -1775,6 +1801,11 @@ async def start_auto_pipeline_job(
     db.commit()
     db.refresh(job)
     job_id = job.id
+
+    try:
+        record_usage_delta(db, auto_reels_links=len(cleaned_urls), auto_reels_jobs=1)
+    except Exception:
+        pass
 
     # Best-effort fire-and-forget log of AutoReels source links to daily Google Sheet (Lite)
     try:
@@ -1839,8 +1870,11 @@ async def resume_auto_pipeline_job(
         )
 
     req = payload or AutoPipelineJobResumeRequest()
+    _, ent = get_effective_entitlements(db)
     if req.max_concurrency is not None:
-        job.max_concurrency = _clamp_concurrency(req.max_concurrency)
+        job.max_concurrency = max(1, min(_clamp_concurrency(req.max_concurrency), ent.max_concurrency))
+    else:
+        job.max_concurrency = max(1, min(_clamp_concurrency(job.max_concurrency), ent.max_concurrency))
     if req.max_chapters is not None:
         job.max_chapters = req.max_chapters
 

@@ -180,9 +180,10 @@ export function UpdateNotificationBanner({
       {status.phase === "downloaded" && (
         <div className="mt-3 space-y-2.5">
           <p className="text-[11px] text-emerald-200/90">
-            {status.autoInstallAfterDownload
-              ? "Đã tải xong! Ứng dụng sẽ tự lưu dữ liệu, tắt để cài bản mới và mở lại ngay..."
-              : "Đã tải xong bản cập nhật. Bấm nút bên dưới để tắt app, cài đặt và khởi động lại."}
+            {status.statusNotice ||
+              (status.autoInstallAfterDownload
+                ? "Đã tải xong! Ứng dụng sẽ tự lưu dữ liệu, tắt để cài bản mới và mở lại ngay..."
+                : "Đã tải sẵn bản cập nhật mới — ứng dụng sẽ tự cài khi bạn đóng app hoặc bấm nút bên dưới.")}
           </p>
           <div className="flex justify-end">
             <button

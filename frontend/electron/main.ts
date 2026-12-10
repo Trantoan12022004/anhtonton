@@ -4,7 +4,13 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, WebContentsView } from "electron";
-import { initAutoUpdater, stopAutoUpdaterTimers } from "./updater";
+import {
+  hasDownloadedUpdate,
+  initAutoUpdater,
+  installDownloadedUpdateOnQuit,
+  scheduleStartupUpdateCheck,
+  stopAutoUpdaterTimers,
+} from "./updater";
 
 const DEFAULT_BACKEND_URL = process.env.BACKEND_URL || "http://127.0.0.1:8766";
 const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || "http://127.0.0.1:5174";
@@ -662,6 +668,7 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     registerIpcHandlers();
     initAutoUpdater({
+      backendUrl: DEFAULT_BACKEND_URL,
       getMainWindow: () => mainWindow,
       prepareBeforeUpdateInstall: () => prepareForCleanShutdown("update"),
       markInstallingUpdate: () => {
@@ -684,6 +691,7 @@ if (!gotSingleInstanceLock) {
     }
 
     createMainWindow();
+    scheduleStartupUpdateCheck();
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -697,6 +705,12 @@ if (!gotSingleInstanceLock) {
     isShuttingDown = true;
     event.preventDefault();
     void (async () => {
+      if (hasDownloadedUpdate()) {
+        const installed = await installDownloadedUpdateOnQuit();
+        if (installed) {
+          return;
+        }
+      }
       await prepareForCleanShutdown("exit");
       app.quit();
     })();

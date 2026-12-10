@@ -29,6 +29,8 @@ import {
   Wand2,
   Wrench,
 } from "lucide-react";
+import { fetchLicenseStatus } from "../../../license/api";
+import { formatLimitLabel, TIER_BADGE_META, type LicenseTier } from "../../../license/types";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
 import { fetchContentProjects } from "../../../content/api";
@@ -63,6 +65,7 @@ interface AutoPipelineRunnerProps {
   onOpenPresetEditor?: () => void;
   onOpenSiteIssues?: () => void;
   onOpenSettingsTab?: () => void;
+  onOpenLicenseTab?: () => void;
 }
 
 async function openInApp(url: string, title: string): Promise<void> {
@@ -92,6 +95,7 @@ export function AutoPipelineRunner({
   onOpenPresetEditor,
   onOpenSiteIssues,
   onOpenSettingsTab,
+  onOpenLicenseTab,
 }: AutoPipelineRunnerProps) {
   const queryClient = useQueryClient();
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8766");
@@ -189,13 +193,27 @@ export function AutoPipelineRunner({
     queryKey: ["studio-settings"],
     queryFn: fetchStudioSettings,
   });
-  const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
+  const licenseQuery = useQuery({
+    queryKey: ["license-status"],
+    queryFn: () => fetchLicenseStatus(false),
+    staleTime: 20_000,
+  });
+  const licEnt = licenseQuery.data?.entitlements ?? null;
+  const licUsage = licenseQuery.data?.usage_today ?? null;
+  const licTier = (licenseQuery.data?.tier as LicenseTier) || "studio";
+  const maxAllowedConcurrency = licEnt?.max_concurrency ?? 8;
+  const configuredConcurrency = Math.min(
+    studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2,
+    maxAllowedConcurrency,
+  );
 
   useEffect(() => {
     if (studioSettingsQuery.data && !concurrencyTouched) {
-      setSelectedConcurrency(studioSettingsQuery.data.max_concurrent_video_jobs ?? 2);
+      setSelectedConcurrency(configuredConcurrency);
+    } else if (selectedConcurrency > maxAllowedConcurrency) {
+      setSelectedConcurrency(maxAllowedConcurrency);
     }
-  }, [studioSettingsQuery.data, concurrencyTouched]);
+  }, [studioSettingsQuery.data, concurrencyTouched, configuredConcurrency, maxAllowedConcurrency, selectedConcurrency]);
 
   const jobsQuery = useQuery({
     queryKey: ["studio-auto-jobs"],
@@ -312,6 +330,7 @@ export function AutoPipelineRunner({
               : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["license-status"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -416,6 +435,7 @@ export function AutoPipelineRunner({
     onSuccess: (_data, deletedId) => {
       if (activeJobId === deletedId) setActiveJobId(null);
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["license-status"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -622,6 +642,59 @@ export function AutoPipelineRunner({
           )}
         </div>
       </div>
+
+      {/* License Quota Strip */}
+      {licEnt && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                TIER_BADGE_META[licTier]?.badgeCls || "bg-zinc-800 text-zinc-200"
+              }`}
+            >
+              Gói {TIER_BADGE_META[licTier]?.label || licTier}
+            </span>
+            <span className="text-zinc-300">
+              Hôm nay:{" "}
+              <strong className="text-white">
+                {licUsage?.auto_reels_links ?? 0}/{formatLimitLabel(licEnt.auto_reels_daily_limit, "link")}
+              </strong>
+            </span>
+            <span className="text-zinc-500">·</span>
+            <span className="text-zinc-400">
+              Tối đa/job:{" "}
+              <strong className="text-zinc-200">
+                {formatLimitLabel(licEnt.auto_reels_max_urls_per_job, "link")}
+              </strong>
+            </span>
+            <span className="text-zinc-500">·</span>
+            <span className="text-zinc-400">
+              Preset/Reels:{" "}
+              <strong className="text-zinc-200">
+                {formatLimitLabel(licEnt.auto_reels_max_presets_per_job, "preset")}
+              </strong>
+            </span>
+            <span className="text-zinc-500">·</span>
+            <span className="text-zinc-400">
+              Tối đa: <strong className="text-amber-300">{licEnt.max_concurrency} luồng</strong>
+            </span>
+            {!licEnt.allow_ai_subtitles && (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                Không hỗ trợ Whisper
+              </span>
+            )}
+          </div>
+          {onOpenLicenseTab && (
+            <button
+              type="button"
+              onClick={onOpenLicenseTab}
+              className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+            >
+              Xem hạn mức / Nâng cấp
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Mode Switcher: Kiểu 1 vs Kiểu 2 */}
       <div className={SHOW_PIPELINE_TYPE2 ? "grid gap-3 md:grid-cols-2" : "grid grid-cols-1 gap-3"}>
@@ -950,11 +1023,19 @@ export function AutoPipelineRunner({
               }}
               className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-xs font-semibold text-white focus:border-amber-500 focus:outline-none"
             >
-              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-                <option key={n} value={n}>
-                  {n} luồng{n === configuredConcurrency ? " (Cài đặt)" : ""}
-                </option>
-              ))}
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => {
+                const lockedConc = n > maxAllowedConcurrency;
+                return (
+                  <option key={n} value={n} disabled={lockedConc}>
+                    {n} luồng
+                    {lockedConc
+                      ? ` (Khóa · Cần gói ${n <= 5 ? "Pro" : "Studio"})`
+                      : n === configuredConcurrency
+                        ? " (Cài đặt)"
+                        : ""}
+                  </option>
+                );
+              })}
             </select>
             {onOpenSettingsTab && (
               <button

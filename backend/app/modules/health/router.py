@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.modules.health.schemas import (
+    ActiveJobsResponse,
     ClearCacheResponse,
     HealthResponse,
     SystemSettingsOut,
@@ -10,6 +11,7 @@ from app.modules.health.schemas import (
 )
 from app.modules.health.service import (
     clear_temp_cache,
+    get_active_jobs_status,
     get_health_status,
     get_system_settings,
     update_system_settings,
@@ -22,6 +24,11 @@ system_router = APIRouter(prefix="/system", tags=["System Settings"])
 @router.get("", response_model=HealthResponse)
 def read_health(db: Session = Depends(get_db)) -> HealthResponse:
     return get_health_status(db)
+
+
+@router.get("/active-jobs", response_model=ActiveJobsResponse)
+def read_active_jobs(db: Session = Depends(get_db)) -> ActiveJobsResponse:
+    return get_active_jobs_status(db)
 
 
 @system_router.get("/settings", response_model=SystemSettingsOut)

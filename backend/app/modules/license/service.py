@@ -6,22 +6,34 @@ import logging
 import math
 from typing import Any
 from fastapi import Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.modules.license.entitlements import (
+    TIER_DEFAULT_ENTITLEMENTS,
+    TIER_LABELS,
+    canonicalize_entitlements_json,
+    migrate_legacy_plan_code,
+    normalize_tier,
+    resolve_entitlements_dict,
+)
 from app.modules.license.machine_id import get_machine_identity
-from app.modules.license.models import LicenseState
+from app.modules.license.models import LicenseState, LicenseUsageDaily
 from app.modules.license.schemas import (
+    LicenseEntitlementsOut,
     LicensePlanOut,
     LicensePlansResponse,
     LicenseRequestIn,
     LicenseStatusOut,
+    LicenseUsageTodayOut,
 )
 from app.modules.license.sheets_license_client import (
     LicenseSheetClient,
     LicenseSheetError,
     compute_autoreels_log_hmac,
+    compute_usage_report_hmac,
     get_license_sheet_client,
     verify_license_hmac,
 )
@@ -29,16 +41,124 @@ from app.modules.license.sheets_license_client import (
 logger = logging.getLogger(__name__)
 _telemetry_tasks: set[asyncio.Task[Any]] = set()
 
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def _ent_out(tier: str, raw: Any = None) -> LicenseEntitlementsOut:
+    return LicenseEntitlementsOut(**resolve_entitlements_dict(tier, raw))
+
+
 DEFAULT_PLANS: list[LicensePlanOut] = [
     LicensePlanOut(
-        plan_code="plan_30d",
-        name="Gói 30 ngày",
-        duration_days=30,
-        price_label="Liên hệ Admin",
-        description="Mở khóa toàn bộ tính năng AutoReel Studio trong 30 ngày",
+        plan_code="trial_1d",
+        name="Dùng thử (Trial)",
+        duration_days=1,
+        price_label="Miễn phí",
+        description="Trải nghiệm nhanh Auto Reels trong 24h",
         is_active=True,
         sort_order=1,
-    )
+        tier="trial",
+        entitlements=_ent_out("trial"),
+    ),
+    LicensePlanOut(
+        plan_code="basic_30d",
+        name="Basic · 1 Tháng",
+        duration_days=30,
+        price_label="299.000đ",
+        description="Phù hợp cá nhân (50 link/ngày, 2 luồng)",
+        is_active=True,
+        sort_order=2,
+        tier="basic",
+        entitlements=_ent_out("basic"),
+    ),
+    LicensePlanOut(
+        plan_code="basic_90d",
+        name="Basic · 3 Tháng",
+        duration_days=90,
+        price_label="687.000đ",
+        description="Tiết kiệm 210.000đ (~229k/tháng)",
+        is_active=True,
+        sort_order=3,
+        tier="basic",
+        entitlements=_ent_out("basic"),
+    ),
+    LicensePlanOut(
+        plan_code="basic_180d",
+        name="Basic · 6 Tháng",
+        duration_days=180,
+        price_label="1.134.000đ",
+        description="Tiết kiệm 660.000đ (~189k/tháng)",
+        is_active=True,
+        sort_order=4,
+        tier="basic",
+        entitlements=_ent_out("basic"),
+    ),
+    LicensePlanOut(
+        plan_code="pro_30d",
+        name="Pro · 1 Tháng",
+        duration_days=30,
+        price_label="599.000đ",
+        description="Gói chủ lực (150 link/ngày, 5 luồng)",
+        is_active=True,
+        sort_order=5,
+        tier="pro",
+        entitlements=_ent_out("pro"),
+    ),
+    LicensePlanOut(
+        plan_code="pro_90d",
+        name="Pro · 3 Tháng",
+        duration_days=90,
+        price_label="1.347.000đ",
+        description="Tiết kiệm 450.000đ (~449k/tháng)",
+        is_active=True,
+        sort_order=6,
+        tier="pro",
+        entitlements=_ent_out("pro"),
+    ),
+    LicensePlanOut(
+        plan_code="pro_180d",
+        name="Pro · 6 Tháng",
+        duration_days=180,
+        price_label="2.154.000đ",
+        description="Tiết kiệm 1.440.000đ (~359k/tháng)",
+        is_active=True,
+        sort_order=7,
+        tier="pro",
+        entitlements=_ent_out("pro"),
+    ),
+    LicensePlanOut(
+        plan_code="studio_30d",
+        name="Studio · 1 Tháng",
+        duration_days=30,
+        price_label="999.000đ",
+        description="Không giới hạn, tối đa 8 luồng song song",
+        is_active=True,
+        sort_order=8,
+        tier="studio",
+        entitlements=_ent_out("studio"),
+    ),
+    LicensePlanOut(
+        plan_code="studio_90d",
+        name="Studio · 3 Tháng",
+        duration_days=90,
+        price_label="2.247.000đ",
+        description="Tiết kiệm 750.000đ (~749k/tháng)",
+        is_active=True,
+        sort_order=9,
+        tier="studio",
+        entitlements=_ent_out("studio"),
+    ),
+    LicensePlanOut(
+        plan_code="studio_180d",
+        name="Studio · 6 Tháng",
+        duration_days=180,
+        price_label="3.594.000đ",
+        description="Tiết kiệm 2.400.000đ (~599k/tháng)",
+        is_active=True,
+        sort_order=10,
+        tier="studio",
+        entitlements=_ent_out("studio"),
+    ),
 ]
 
 CLOCK_DRIFT_TOLERANCE = timedelta(minutes=5)
@@ -46,6 +166,11 @@ CLOCK_DRIFT_TOLERANCE = timedelta(minutes=5)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def vn_today_str(now_utc: datetime | None = None) -> str:
+    base = now_utc or _utcnow()
+    return base.astimezone(VN_TZ).strftime("%Y-%m-%d")
 
 
 def _iso_utc(dt: datetime) -> str:
@@ -76,6 +201,9 @@ def _compute_local_integrity_sig(state: LicenseState, signing_secret: str) -> st
             str(state.machine_id or "").strip(),
             str(state.status or "").strip(),
             str(state.plan_code or "").strip(),
+            str(state.tier or "").strip(),
+            str(state.entitlements_json or "").strip(),
+            str(state.sig_version or 1),
             str(state.activated_at or "").strip(),
             str(state.expires_at or "").strip(),
             str(state.revoked_at or "").strip(),
@@ -102,6 +230,91 @@ def _get_or_create_state_row(db: Session, machine_id: str, device_name: str) -> 
     return row
 
 
+def _resolve_state_tier_and_entitlements(
+    state: LicenseState | None,
+) -> tuple[str, dict[str, Any], str | None, str | None]:
+    """Return (effective_tier, entitlements_dict, display_plan_code, display_plan_name)."""
+    if state is None:
+        tier = "trial"
+        return tier, resolve_entitlements_dict(tier, None), None, None
+
+    mig_code, mig_name, mig_tier = migrate_legacy_plan_code(state.plan_code, state.plan_name)
+    raw_tier = state.tier or mig_tier
+    if state.status in {"unlicensed", "pending", "rejected", "revoked"} and not state.plan_code and not state.tier:
+        tier = "trial"
+    else:
+        tier = normalize_tier(raw_tier, mig_code or state.plan_code)
+    ent_dict = resolve_entitlements_dict(tier, state.entitlements_json)
+    return tier, ent_dict, mig_code, mig_name
+
+
+def _get_or_create_usage_row(
+    db: Session,
+    *,
+    machine_id: str,
+    date_vn: str,
+    commit: bool = False,
+) -> LicenseUsageDaily:
+    mid = machine_id.strip().upper()
+    row = db.execute(
+        select(LicenseUsageDaily).where(
+            LicenseUsageDaily.date_vn == date_vn,
+            LicenseUsageDaily.machine_id == mid,
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        row = LicenseUsageDaily(
+            date_vn=date_vn,
+            machine_id=mid,
+            auto_reels_links=0,
+            auto_reels_jobs=0,
+            stories_scraped=0,
+            videos_rendered=0,
+        )
+        db.add(row)
+        if commit:
+            db.commit()
+            db.refresh(row)
+        else:
+            db.flush()
+    return row
+
+
+def _sync_today_usage_from_server(
+    db: Session,
+    machine_id: str,
+    today_usage: dict[str, Any] | None,
+) -> None:
+    if not isinstance(today_usage, dict):
+        return
+    day = str(today_usage.get("date_vn") or vn_today_str()).strip() or vn_today_str()
+    row = _get_or_create_usage_row(db, machine_id=machine_id, date_vn=day, commit=False)
+    row.auto_reels_links = max(row.auto_reels_links, max(0, int(today_usage.get("auto_reels_links") or 0)))
+    row.auto_reels_jobs = max(row.auto_reels_jobs, max(0, int(today_usage.get("auto_reels_jobs") or 0)))
+    row.stories_scraped = max(row.stories_scraped, max(0, int(today_usage.get("stories_scraped") or 0)))
+    row.videos_rendered = max(row.videos_rendered, max(0, int(today_usage.get("videos_rendered") or 0)))
+
+
+def get_today_usage_out(db: Session) -> LicenseUsageTodayOut:
+    machine_id, _ = get_machine_identity()
+    day = vn_today_str()
+    row = db.execute(
+        select(LicenseUsageDaily).where(
+            LicenseUsageDaily.date_vn == day,
+            LicenseUsageDaily.machine_id == machine_id.upper(),
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return LicenseUsageTodayOut(date_vn=day)
+    return LicenseUsageTodayOut(
+        date_vn=row.date_vn,
+        auto_reels_links=row.auto_reels_links,
+        auto_reels_jobs=row.auto_reels_jobs,
+        stories_scraped=row.stories_scraped,
+        videos_rendered=row.videos_rendered,
+    )
+
+
 def _apply_server_payload_to_state(
     db: Session,
     machine_id: str,
@@ -111,13 +324,50 @@ def _apply_server_payload_to_state(
     server_signature: str,
     settings: Settings,
     now_utc: datetime,
+    *,
+    sig_version: int = 1,
+    resp_tier: str | None = None,
+    resp_entitlements_json: str | None = None,
+    resp_entitlements: Any = None,
+    today_usage: dict[str, Any] | None = None,
 ) -> LicenseState:
     row = _get_or_create_state_row(db, machine_id, device_name)
+    raw_plan_code = str(lic_data.get("plan_code") or "").strip() or None
+    raw_plan_name = str(lic_data.get("plan_name") or "").strip() or None
     row.machine_id = machine_id
     row.device_name = device_name
     row.status = str(lic_data.get("status") or "unlicensed").strip().lower()
-    row.plan_code = str(lic_data.get("plan_code") or "").strip() or None
-    row.plan_name = str(lic_data.get("plan_name") or "").strip() or None
+
+    if sig_version >= 2:
+        mig_code, mig_name, _ = migrate_legacy_plan_code(raw_plan_code, raw_plan_name)
+        row.plan_code = raw_plan_code or mig_code
+        row.plan_name = raw_plan_name or mig_name
+        eff_tier = str(resp_tier or lic_data.get("tier") or "").strip() or normalize_tier(
+            None, row.plan_code
+        )
+        row.tier = eff_tier
+        if resp_entitlements_json:
+            row.entitlements_json = resp_entitlements_json
+        elif resp_entitlements is not None:
+            row.entitlements_json = canonicalize_entitlements_json(eff_tier, resp_entitlements)
+        else:
+            row.entitlements_json = canonicalize_entitlements_json(eff_tier, None)
+        row.sig_version = 2
+    else:
+        # Preserve exact raw fields signed by v1 HMAC so local re-verification keeps matching
+        row.plan_code = raw_plan_code
+        row.plan_name = raw_plan_name
+        eff_tier = normalize_tier(lic_data.get("tier"), raw_plan_code) if raw_plan_code else None
+        row.tier = str(lic_data.get("tier") or "").strip() or eff_tier
+        row.entitlements_json = (
+            canonicalize_entitlements_json(row.tier, resp_entitlements)
+            if resp_entitlements is not None
+            else (
+                canonicalize_entitlements_json(row.tier, None) if row.tier else None
+            )
+        )
+        row.sig_version = 1
+
     raw_days = lic_data.get("plan_days")
     row.plan_days = int(raw_days) if raw_days not in (None, "", 0, "0") else None
     row.user_name = str(lic_data.get("user_name") or "").strip() or None
@@ -136,6 +386,8 @@ def _apply_server_payload_to_state(
     row.last_server_time = str(server_time or "").strip() or _iso_utc(now_utc)
     row.server_signature = str(server_signature or "").strip() or None
     row.local_integrity_sig = _compute_local_integrity_sig(row, settings.license_signing_secret)
+
+    _sync_today_usage_from_server(db, machine_id, today_usage)
     db.commit()
     db.refresh(row)
     return row
@@ -159,6 +411,7 @@ def _evaluate_local_state(
         return False, False, None, "Dữ liệu bản quyền cục bộ bị thay đổi. Vui lòng kiểm tra lại trực tuyến."
 
     if settings.license_signing_secret:
+        sig_ver = int(getattr(state, "sig_version", 1) or 1)
         sig_ok = verify_license_hmac(
             secret=settings.license_signing_secret,
             signature=state.server_signature,
@@ -169,6 +422,9 @@ def _evaluate_local_state(
             expires_at=state.expires_at,
             revoked_at=state.revoked_at,
             server_time=state.last_server_time,
+            tier=state.tier,
+            entitlements_canonical=state.entitlements_json,
+            sig_version=sig_ver,
         )
         if not sig_ok:
             return False, False, None, "Chữ ký bản quyền không hợp lệ."
@@ -194,20 +450,30 @@ def _evaluate_local_state(
     if expires_dt is None or expires_dt <= now_utc:
         return False, False, 0, "Bản quyền của bạn đã hết hạn. Vui lòng gửi yêu cầu gia hạn."
 
+    _tier, ent_dict, _, _ = _resolve_state_tier_and_entitlements(state)
+    grace_hours = int(ent_dict.get("offline_grace_hours", settings.license_offline_grace_hours))
     last_verified_dt = _parse_iso_dt(state.last_verified_at)
-    grace_limit = timedelta(hours=max(1, settings.license_offline_grace_hours))
+    if grace_hours <= 0:
+        # Trial requires active internet check within recent cache window
+        grace_limit = timedelta(seconds=max(60, settings.license_check_cache_seconds))
+        grace_label = "0 giờ (gói Dùng thử yêu cầu kết nối mạng)"
+    else:
+        grace_limit = timedelta(hours=grace_hours)
+        grace_label = f"{grace_hours} giờ"
+
     if last_verified_dt is None or (now_utc - last_verified_dt) > grace_limit:
         return (
             False,
             False,
             days_remaining,
-            f"Đã quá {settings.license_offline_grace_hours} giờ chưa xác thực trực tuyến. Vui lòng kết nối mạng và kiểm tra lại.",
+            f"Đã quá {grace_label} chưa xác thực trực tuyến. Vui lòng kết nối mạng và kiểm tra lại.",
         )
 
     return True, False, days_remaining, None
 
 
 def _build_status_out(
+    db: Session,
     state: LicenseState | None,
     machine_id: str,
     device_name: str,
@@ -224,6 +490,17 @@ def _build_status_out(
     if effective_status == "active" and days_remaining == 0 and not effective_unlocked and not clock_tampered:
         effective_status = "expired"
 
+    if not settings.license_enforcement_enabled and (state is None or not is_unlocked):
+        eff_tier = "studio"
+        ent_out = LicenseEntitlementsOut(**resolve_entitlements_dict("studio", None))
+        disp_code = state.plan_code if state else "studio_unlimited"
+        disp_name = state.plan_name if state else "Studio (Dev / Open Mode)"
+    else:
+        eff_tier, ent_dict, disp_code, disp_name = _resolve_state_tier_and_entitlements(state)
+        ent_out = LicenseEntitlementsOut(**ent_dict)
+
+    usage_today = get_today_usage_out(db)
+
     return LicenseStatusOut(
         machine_id=machine_id,
         device_name=device_name,
@@ -236,9 +513,12 @@ def _build_status_out(
         offline_grace_active=offline_grace_active,
         clock_tampered=clock_tampered,
         days_remaining=days_remaining,
-        plan_code=state.plan_code if state else None,
-        plan_name=state.plan_name if state else None,
+        plan_code=disp_code,
+        plan_name=disp_name,
         plan_days=state.plan_days if state else None,
+        tier=eff_tier,
+        entitlements=ent_out,
+        usage_today=usage_today,
         user_name=state.user_name if state else None,
         contact=state.contact if state else None,
         user_note=state.user_note if state else None,
@@ -273,6 +553,265 @@ def require_valid_license(db: Session = Depends(get_db)) -> None:
         )
 
 
+def get_effective_entitlements(db: Session) -> tuple[str, LicenseEntitlementsOut]:
+    """Return (effective_tier, LicenseEntitlementsOut) for the active machine."""
+    settings = get_settings()
+    if not settings.license_enforcement_enabled:
+        return "studio", LicenseEntitlementsOut(**TIER_DEFAULT_ENTITLEMENTS["studio"])
+
+    machine_id, _ = get_machine_identity()
+    state = db.get(LicenseState, 1)
+    unlocked, _, _, reason = _evaluate_local_state(state, machine_id, settings, _utcnow())
+    if not unlocked:
+        raise HTTPException(
+            status_code=403,
+            detail=reason
+            or "Ứng dụng chưa được kích hoạt bản quyền. Vui lòng vào tab Bản quyền để kiểm tra lại.",
+        )
+    tier, ent_dict, _, _ = _resolve_state_tier_and_entitlements(state)
+    return tier, LicenseEntitlementsOut(**ent_dict)
+
+
+def raise_plan_error(
+    code: str,
+    message: str,
+    *,
+    feature: str | None = None,
+    limit: int | None = None,
+    used: int | None = None,
+    current_tier: str | None = None,
+    required_tier: str | None = None,
+) -> None:
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": code,
+            "message": message,
+            "feature": feature,
+            "limit": limit,
+            "used": used,
+            "current_tier": current_tier,
+            "required_tier": required_tier,
+        },
+    )
+
+
+def enforce_auto_pipeline_entitlements(
+    db: Session,
+    *,
+    urls_count: int,
+    presets_count: int,
+    requested_concurrency: int | None,
+    uses_ai_subtitles: bool,
+    uses_hd_fast: bool,
+) -> int:
+    """Validate Auto Pipeline job against plan entitlements & return allowed concurrency."""
+    settings = get_settings()
+    tier, ent = get_effective_entitlements(db)
+    tier_label = TIER_LABELS.get(tier, tier.title())
+
+    if not settings.license_enforcement_enabled:
+        return max(1, min(int(requested_concurrency or ent.max_concurrency), ent.max_concurrency))
+
+    if ent.auto_reels_max_urls_per_job >= 0 and urls_count > ent.auto_reels_max_urls_per_job:
+        raise_plan_error(
+            "PLAN_LIMIT_EXCEEDED",
+            f"Gói {tier_label} chỉ cho phép tối đa {ent.auto_reels_max_urls_per_job} link Reels mỗi job (bạn đang chạy {urls_count} link). Hãy giảm số link hoặc nâng cấp gói trong tab Bản quyền.",
+            feature="auto_reels_max_urls_per_job",
+            limit=ent.auto_reels_max_urls_per_job,
+            used=urls_count,
+            current_tier=tier,
+            required_tier="pro" if tier in {"trial", "basic"} else "studio",
+        )
+
+    if ent.auto_reels_max_presets_per_job >= 0 and presets_count > ent.auto_reels_max_presets_per_job:
+        raise_plan_error(
+            "PLAN_LIMIT_EXCEEDED",
+            f"Gói {tier_label} chỉ cho phép tối đa {ent.auto_reels_max_presets_per_job} Preset / 1 Reels (đang chọn {presets_count} Preset). Hãy giảm bớt Preset hoặc nâng cấp gói.",
+            feature="auto_reels_max_presets_per_job",
+            limit=ent.auto_reels_max_presets_per_job,
+            used=presets_count,
+            current_tier=tier,
+            required_tier="pro" if tier in {"trial", "basic"} else "studio",
+        )
+
+    usage = get_today_usage_out(db)
+    if ent.auto_reels_daily_limit >= 0:
+        if usage.auto_reels_links + urls_count > ent.auto_reels_daily_limit:
+            remaining = max(0, ent.auto_reels_daily_limit - usage.auto_reels_links)
+            raise_plan_error(
+                "PLAN_LIMIT_EXCEEDED",
+                f"Đã vượt hạn mức Auto Reels trong ngày của gói {tier_label} ({usage.auto_reels_links}/{ent.auto_reels_daily_limit} link đã dùng, còn lại {remaining} link, job yêu cầu {urls_count} link).",
+                feature="auto_reels_daily_limit",
+                limit=ent.auto_reels_daily_limit,
+                used=usage.auto_reels_links,
+                current_tier=tier,
+                required_tier="pro" if tier in {"trial", "basic"} else "studio",
+            )
+
+    if uses_ai_subtitles and not ent.allow_ai_subtitles:
+        raise_plan_error(
+            "FEATURE_NOT_IN_PLAN",
+            f"Gói {tier_label} chưa hỗ trợ AI Phụ đề tiếng Anh (Whisper). Vui lòng tắt phụ đề trên Preset hoặc nâng cấp lên gói Basic trở lên.",
+            feature="allow_ai_subtitles",
+            current_tier=tier,
+            required_tier="basic",
+        )
+
+    if uses_hd_fast and not ent.allow_enhance_hd_fast:
+        raise_plan_error(
+            "FEATURE_NOT_IN_PLAN",
+            f"Gói {tier_label} chưa hỗ trợ làm nét video HD Nhanh (FFmpeg).",
+            feature="allow_enhance_hd_fast",
+            current_tier=tier,
+            required_tier="basic",
+        )
+
+    if requested_concurrency is not None and requested_concurrency > ent.max_concurrency:
+        raise_plan_error(
+            "PLAN_LIMIT_EXCEEDED",
+            f"Gói {tier_label} hỗ trợ tối đa {ent.max_concurrency} luồng song song (bạn đang chọn {requested_concurrency} luồng). Hãy giảm số luồng hoặc nâng cấp gói.",
+            feature="max_concurrency",
+            limit=ent.max_concurrency,
+            used=requested_concurrency,
+            current_tier=tier,
+            required_tier="pro" if tier in {"trial", "basic"} else "studio",
+        )
+
+    target_conc = int(requested_concurrency or ent.max_concurrency)
+    return max(1, min(target_conc, ent.max_concurrency))
+
+
+def enforce_story_scrape_entitlements(db: Session, *, count: int = 1) -> None:
+    settings = get_settings()
+    if not settings.license_enforcement_enabled:
+        return
+    tier, ent = get_effective_entitlements(db)
+    tier_label = TIER_LABELS.get(tier, tier.title())
+    if ent.stories_daily_limit >= 0:
+        usage = get_today_usage_out(db)
+        if usage.stories_scraped + count > ent.stories_daily_limit:
+            raise_plan_error(
+                "PLAN_LIMIT_EXCEEDED",
+                f"Đã chạm hạn mức cào truyện hôm nay của gói {tier_label} ({usage.stories_scraped}/{ent.stories_daily_limit} truyện). Vui lòng quay lại vào ngày mai (00:00 giờ VN) hoặc nâng cấp gói.",
+                feature="stories_daily_limit",
+                limit=ent.stories_daily_limit,
+                used=usage.stories_scraped,
+                current_tier=tier,
+                required_tier="pro" if tier in {"trial", "basic"} else "studio",
+            )
+
+
+def enforce_studio_feature_entitlements(
+    db: Session,
+    *,
+    subtitle_enabled: bool = False,
+    enhance_mode: str = "none",
+) -> None:
+    settings = get_settings()
+    if not settings.license_enforcement_enabled:
+        return
+    tier, ent = get_effective_entitlements(db)
+    tier_label = TIER_LABELS.get(tier, tier.title())
+    if subtitle_enabled and not ent.allow_ai_subtitles:
+        raise_plan_error(
+            "FEATURE_NOT_IN_PLAN",
+            f"Gói {tier_label} chưa hỗ trợ AI Phụ đề tiếng Anh offline (Whisper). Vui lòng nâng cấp lên gói Basic trở lên.",
+            feature="allow_ai_subtitles",
+            current_tier=tier,
+            required_tier="basic",
+        )
+    if enhance_mode == "hd_fast" and not ent.allow_enhance_hd_fast:
+        raise_plan_error(
+            "FEATURE_NOT_IN_PLAN",
+            f"Gói {tier_label} chưa hỗ trợ làm nét video HD Nhanh (FFmpeg).",
+            feature="allow_enhance_hd_fast",
+            current_tier=tier,
+            required_tier="basic",
+        )
+
+
+def _schedule_usage_report_bg(
+    *,
+    sheet_url: str,
+    payload: dict[str, Any],
+    client: LicenseSheetClient | None = None,
+) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _send() -> None:
+        sheet_client = client or get_license_sheet_client()
+        try:
+            await sheet_client.report_usage(sheet_url, payload)
+        except Exception as exc:
+            logger.debug("Usage report sync skipped/failed: %s", exc)
+
+    task = loop.create_task(_send())
+    _telemetry_tasks.add(task)
+    task.add_done_callback(_telemetry_tasks.discard)
+
+
+def record_usage_delta(
+    db: Session,
+    *,
+    auto_reels_links: int = 0,
+    auto_reels_jobs: int = 0,
+    stories_scraped: int = 0,
+    videos_rendered: int = 0,
+    schedule_remote: bool = True,
+) -> LicenseUsageTodayOut:
+    d_links = max(0, int(auto_reels_links))
+    d_jobs = max(0, int(auto_reels_jobs))
+    d_stories = max(0, int(stories_scraped))
+    d_rendered = max(0, int(videos_rendered))
+
+    machine_id, _ = get_machine_identity()
+    day = vn_today_str()
+    row = _get_or_create_usage_row(db, machine_id=machine_id, date_vn=day, commit=False)
+    row.auto_reels_links += d_links
+    row.auto_reels_jobs += d_jobs
+    row.stories_scraped += d_stories
+    row.videos_rendered += d_rendered
+    db.commit()
+    db.refresh(row)
+
+    settings = get_settings()
+    sheet_url = (settings.license_sheet_url or "").strip()
+    if schedule_remote and sheet_url and (d_links or d_jobs or d_stories or d_rendered):
+        sig = compute_usage_report_hmac(
+            secret=settings.license_signing_secret or "",
+            machine_id=machine_id,
+            date_vn=day,
+            auto_reels_links=d_links,
+            auto_reels_jobs=d_jobs,
+            stories_scraped=d_stories,
+            videos_rendered=d_rendered,
+        )
+        _schedule_usage_report_bg(
+            sheet_url=sheet_url,
+            payload={
+                "machine_id": machine_id,
+                "date_vn": day,
+                "auto_reels_links": d_links,
+                "auto_reels_jobs": d_jobs,
+                "stories_scraped": d_stories,
+                "videos_rendered": d_rendered,
+                "signature": sig,
+            },
+        )
+
+    return LicenseUsageTodayOut(
+        date_vn=row.date_vn,
+        auto_reels_links=row.auto_reels_links,
+        auto_reels_jobs=row.auto_reels_jobs,
+        stories_scraped=row.stories_scraped,
+        videos_rendered=row.videos_rendered,
+    )
+
+
 async def list_license_plans() -> LicensePlansResponse:
     settings = get_settings()
     sheet_url = (settings.license_sheet_url or "").strip()
@@ -286,19 +825,26 @@ async def list_license_plans() -> LicensePlansResponse:
     client = get_license_sheet_client()
     try:
         raw_plans = await client.fetch_plans(sheet_url)
-        plans = [
-            LicensePlanOut(
-                plan_code=str(p.get("plan_code") or "").strip(),
-                name=str(p.get("name") or "Gói kích hoạt").strip(),
-                duration_days=max(1, int(p.get("duration_days") or 30)),
-                price_label=str(p.get("price_label") or "").strip(),
-                description=str(p.get("description") or "").strip(),
-                is_active=bool(p.get("is_active", True)),
-                sort_order=int(p.get("sort_order") or 1),
+        plans: list[LicensePlanOut] = []
+        for p in raw_plans:
+            if not p.get("is_active", True):
+                continue
+            code = str(p.get("plan_code") or "").strip()
+            tier = normalize_tier(p.get("tier"), code)
+            raw_ent = p.get("entitlements") if p.get("entitlements") is not None else p.get("entitlements_json")
+            plans.append(
+                LicensePlanOut(
+                    plan_code=code,
+                    name=str(p.get("name") or "Gói kích hoạt").strip(),
+                    duration_days=max(1, int(p.get("duration_days") or 30)),
+                    price_label=str(p.get("price_label") or "").strip(),
+                    description=str(p.get("description") or "").strip(),
+                    is_active=bool(p.get("is_active", True)),
+                    sort_order=int(p.get("sort_order") or 1),
+                    tier=tier,
+                    entitlements=_ent_out(tier, raw_ent),
+                )
             )
-            for p in raw_plans
-            if p.get("is_active", True)
-        ]
         if not plans:
             plans = DEFAULT_PLANS
         plans.sort(key=lambda item: item.sort_order)
@@ -320,6 +866,7 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
         )
         msg = reason or "Chưa cấu hình URL Google Apps Script bản quyền (LICENSE_SHEET_URL)."
         return _build_status_out(
+            db=db,
             state=state,
             machine_id=machine_id,
             device_name=device_name,
@@ -357,6 +904,9 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
             lic_data = resp.get("license") or {}
             server_time = str(resp.get("server_time") or _iso_utc(now_utc)).strip()
             signature = str(resp.get("signature") or "").strip()
+            sig_version = int(resp.get("sig_version") or (2 if resp.get("entitlements_json") else 1))
+            resp_tier = str(resp.get("tier") or lic_data.get("tier") or "").strip() or None
+            resp_ent_json = str(resp.get("entitlements_json") or "").strip() or None
 
             if settings.license_signing_secret:
                 sig_valid = verify_license_hmac(
@@ -369,9 +919,13 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
                     expires_at=lic_data.get("expires_at"),
                     revoked_at=lic_data.get("revoked_at"),
                     server_time=server_time,
+                    tier=resp_tier,
+                    entitlements_canonical=resp_ent_json,
+                    sig_version=sig_version,
                 )
                 if not sig_valid:
                     return _build_status_out(
+                        db=db,
                         state=state,
                         machine_id=machine_id,
                         device_name=device_name,
@@ -391,11 +945,17 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
                 server_signature=signature,
                 settings=settings,
                 now_utc=now_utc,
+                sig_version=sig_version,
+                resp_tier=resp_tier,
+                resp_entitlements_json=resp_ent_json,
+                resp_entitlements=resp.get("entitlements"),
+                today_usage=resp.get("today_usage"),
             )
             unlocked, tampered, days_left, reason = _evaluate_local_state(
                 state, machine_id, settings, now_utc
             )
             return _build_status_out(
+                db=db,
                 state=state,
                 machine_id=machine_id,
                 device_name=device_name,
@@ -409,8 +969,11 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
             unlocked, tampered, days_left, reason = _evaluate_local_state(
                 state, machine_id, settings, now_utc
             )
+            _tier, ent_dict, _, _ = _resolve_state_tier_and_entitlements(state)
+            grace_hours = int(ent_dict.get("offline_grace_hours", 0))
             if unlocked:
                 return _build_status_out(
+                    db=db,
                     state=state,
                     machine_id=machine_id,
                     device_name=device_name,
@@ -419,9 +982,10 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
                     clock_tampered=False,
                     days_remaining=days_left,
                     offline_grace_active=True,
-                    message=f"Không kết nối được máy chủ bản quyền — đang dùng chế độ ngoại tuyến dự phòng (tối đa {settings.license_offline_grace_hours} giờ).",
+                    message=f"Không kết nối được máy chủ bản quyền — đang dùng chế độ ngoại tuyến dự phòng (tối đa {grace_hours} giờ).",
                 )
             return _build_status_out(
+                db=db,
                 state=state,
                 machine_id=machine_id,
                 device_name=device_name,
@@ -436,6 +1000,7 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
         state, machine_id, settings, now_utc
     )
     return _build_status_out(
+        db=db,
         state=state,
         machine_id=machine_id,
         device_name=device_name,
@@ -481,6 +1046,9 @@ async def submit_activation_request(
     lic_data = resp.get("license") or {}
     server_time = str(resp.get("server_time") or _iso_utc(now_utc)).strip()
     signature = str(resp.get("signature") or "").strip()
+    sig_version = int(resp.get("sig_version") or (2 if resp.get("entitlements_json") else 1))
+    resp_tier = str(resp.get("tier") or lic_data.get("tier") or "").strip() or None
+    resp_ent_json = str(resp.get("entitlements_json") or "").strip() or None
 
     if settings.license_signing_secret:
         sig_valid = verify_license_hmac(
@@ -493,6 +1061,9 @@ async def submit_activation_request(
             expires_at=lic_data.get("expires_at"),
             revoked_at=lic_data.get("revoked_at"),
             server_time=server_time,
+            tier=resp_tier,
+            entitlements_canonical=resp_ent_json,
+            sig_version=sig_version,
         )
         if not sig_valid:
             raise HTTPException(
@@ -509,11 +1080,17 @@ async def submit_activation_request(
         server_signature=signature,
         settings=settings,
         now_utc=now_utc,
+        sig_version=sig_version,
+        resp_tier=resp_tier,
+        resp_entitlements_json=resp_ent_json,
+        resp_entitlements=resp.get("entitlements"),
+        today_usage=resp.get("today_usage"),
     )
     unlocked, tampered, days_left, reason = _evaluate_local_state(
         state, machine_id, settings, now_utc
     )
     return _build_status_out(
+        db=db,
         state=state,
         machine_id=machine_id,
         device_name=device_name,
