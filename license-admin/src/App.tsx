@@ -226,6 +226,7 @@ export function App() {
           <LicenseTable
             creds={creds}
             licenses={licenses}
+            plans={plans}
             filterKey={filterKey}
             onRefresh={() => loadDashboard(creds)}
             onBanner={(tone, text) => setBanner({ tone, text })}

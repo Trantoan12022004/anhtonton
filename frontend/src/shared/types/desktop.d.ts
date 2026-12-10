@@ -36,6 +36,8 @@ export interface UpdaterStatus {
   bytesPerSecond: number;
   error: string | null;
   autoInstallAfterDownload: boolean;
+  deferredBecauseBusy?: boolean;
+  statusNotice?: string | null;
 }
 
 export interface DesktopApi {

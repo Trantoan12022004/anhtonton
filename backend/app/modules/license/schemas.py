@@ -1,6 +1,25 @@
 from pydantic import BaseModel, Field
 
 
+class LicenseEntitlementsOut(BaseModel):
+    auto_reels_daily_limit: int = 50
+    auto_reels_max_urls_per_job: int = 8
+    auto_reels_max_presets_per_job: int = 2
+    max_concurrency: int = 2
+    allow_enhance_hd_fast: bool = True
+    allow_ai_subtitles: bool = True
+    stories_daily_limit: int = 50
+    offline_grace_hours: int = 24
+
+
+class LicenseUsageTodayOut(BaseModel):
+    date_vn: str
+    auto_reels_links: int = 0
+    auto_reels_jobs: int = 0
+    stories_scraped: int = 0
+    videos_rendered: int = 0
+
+
 class LicensePlanOut(BaseModel):
     plan_code: str
     name: str
@@ -9,6 +28,8 @@ class LicensePlanOut(BaseModel):
     description: str = ""
     is_active: bool = True
     sort_order: int = 1
+    tier: str = "basic"
+    entitlements: LicenseEntitlementsOut = Field(default_factory=LicenseEntitlementsOut)
 
 
 class LicenseStatusOut(BaseModel):
@@ -26,6 +47,9 @@ class LicenseStatusOut(BaseModel):
     plan_code: str | None = None
     plan_name: str | None = None
     plan_days: int | None = None
+    tier: str | None = None
+    entitlements: LicenseEntitlementsOut | None = None
+    usage_today: LicenseUsageTodayOut | None = None
     user_name: str | None = None
     contact: str | None = None
     user_note: str | None = None
@@ -42,7 +66,7 @@ class LicenseStatusOut(BaseModel):
 
 
 class LicenseRequestIn(BaseModel):
-    plan_code: str = Field(default="plan_30d", min_length=1, max_length=64)
+    plan_code: str = Field(default="basic_30d", min_length=1, max_length=64)
     user_name: str = Field(..., min_length=1, max_length=120)
     contact: str = Field(..., min_length=1, max_length=120)
     user_note: str | None = Field(default=None, max_length=500)

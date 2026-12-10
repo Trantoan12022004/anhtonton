@@ -28,6 +28,7 @@ export function UpdateSidebarFooter({
           <button
             type="button"
             onClick={() => void onQuitAndInstall()}
+            title={status.statusNotice || "Bản mới đã sẵn sàng — sẽ tự cài khi đóng app hoặc bấm để cài ngay"}
             className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500"
           >
             <RotateCw className="h-2.5 w-2.5" />

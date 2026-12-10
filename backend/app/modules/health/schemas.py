@@ -79,3 +79,11 @@ class ClearCacheResponse(BaseModel):
     freed_bytes: int
     removed_files: int
     message: str
+
+
+class ActiveJobsResponse(BaseModel):
+    has_active_jobs: bool
+    total_active_jobs: int
+    auto_pipeline_active: int
+    batch_render_active: int
+    story_scrape_active: int

@@ -25,6 +25,7 @@ import {
   Type,
   Upload,
 } from "lucide-react";
+import { fetchLicenseStatus } from "../../../license/api";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, fetchVideos } from "../../../../shared/components/media";
 import type { VideoFileItem } from "../../../../shared/components/media";
@@ -282,6 +283,14 @@ export function VideoStudioEditorView() {
     queryKey: ["studio-presets"],
     queryFn: fetchStudioPresets,
   });
+
+  const licenseQuery = useQuery({
+    queryKey: ["license-status"],
+    queryFn: () => fetchLicenseStatus(false),
+    staleTime: 30_000,
+  });
+  const canUseAiSubtitles = licenseQuery.data?.entitlements?.allow_ai_subtitles ?? true;
+  const canUseHdFast = licenseQuery.data?.entitlements?.allow_enhance_hd_fast ?? true;
 
   const iconsQuery = useQuery({
     queryKey: ["studio-icons"],
@@ -2201,14 +2210,10 @@ export function VideoStudioEditorView() {
                 <div className="space-y-2">
                   {(
                     [
-                      {
-                        id: "none",
-                        title: "Tắt làm nét",
-                        desc: "Giữ nguyên độ nét video gốc (render nhanh nhất).",
-                      },
+                      { id: "none", title: "Tắt làm nét", desc: "Giữ nguyên độ nét video gốc (render nhanh nhất)." },
                       {
                         id: "hd_fast",
-                        title: "HD Nhanh — FFmpeg CAS (Khuyên dùng)",
+                        title: `HD Nhanh — FFmpeg CAS (Khuyên dùng)${!canUseHdFast ? " · Khóa theo gói" : ""}`,
                         desc: "Khử nhiễu nén + scale Lanczos 1080p + AMD FidelityFX CAS giống CapCut HD (~3–5s/video).",
                       },
                       {
@@ -2217,21 +2222,29 @@ export function VideoStudioEditorView() {
                         desc: "Tái tạo chi tiết sâu qua Vulkan GPU cho video mờ (chậm hơn, ~20–60s/video).",
                       },
                     ] as { id: EnhanceMode; title: string; desc: string }[]
-                  ).map((opt) => (
+                  ).map((opt) => {
+                    const lockedOpt = opt.id === "hd_fast" && !canUseHdFast;
+                    return (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setDraft((p) => ({ ...p, enhance_mode: opt.id }))}
+                      disabled={lockedOpt}
+                      onClick={() => {
+                        if (!lockedOpt) setDraft((p) => ({ ...p, enhance_mode: opt.id }));
+                      }}
                       className={`w-full rounded-xl border p-3 text-left transition ${
-                        draft.enhance_mode === opt.id
-                          ? "border-emerald-500 bg-emerald-500/10"
-                          : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                        lockedOpt
+                          ? "cursor-not-allowed border-zinc-800/60 bg-zinc-950/40 opacity-50"
+                          : draft.enhance_mode === opt.id
+                            ? "border-emerald-500 bg-emerald-500/10"
+                            : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
                       }`}
                     >
                       <div className="font-medium text-white">{opt.title}</div>
                       <div className="mt-0.5 text-[11px] text-zinc-400">{opt.desc}</div>
                     </button>
-                  ))}
+                  );
+                  })}
                 </div>
 
                 {draft.enhance_mode === "hd_fast" && (
@@ -2289,19 +2302,35 @@ export function VideoStudioEditorView() {
             {/* TAB 4: OFFLINE ENGLISH SUBTITLES */}
             {activeTab === "subtitle" && (
               <div className="space-y-3">
-                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950 p-3">
+                <label
+                  className={`flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950 p-3 ${
+                    canUseAiSubtitles ? "cursor-pointer" : "cursor-not-allowed opacity-60"
+                  }`}
+                >
                   <div>
-                    <div className="font-medium text-white">Tự động tạo Phụ đề (Offline EN)</div>
+                    <div className="flex items-center gap-2 font-medium text-white">
+                      <span>Tự động tạo Phụ đề (Offline EN)</span>
+                      {!canUseAiSubtitles && (
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                          Cần gói Basic+
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[10px] text-zinc-400">
-                      Nhận diện đoạn có thoại bằng faster-whisper + Silero VAD
+                      {canUseAiSubtitles
+                        ? "Nhận diện đoạn có thoại bằng faster-whisper + Silero VAD"
+                        : "Gói Dùng thử (Trial) chưa hỗ trợ AI Phụ đề Whisper. Hãy nâng cấp gói Basic trở lên."}
                     </div>
                   </div>
                   <input
                     type="checkbox"
-                    checked={draft.subtitle_enabled}
-                    onChange={(e) =>
-                      setDraft((p) => ({ ...p, subtitle_enabled: e.target.checked }))
-                    }
+                    disabled={!canUseAiSubtitles}
+                    checked={canUseAiSubtitles ? draft.subtitle_enabled : false}
+                    onChange={(e) => {
+                      if (canUseAiSubtitles) {
+                        setDraft((p) => ({ ...p, subtitle_enabled: e.target.checked }));
+                      }
+                    }}
                     className="h-4 w-4 accent-sky-500"
                   />
                 </label>

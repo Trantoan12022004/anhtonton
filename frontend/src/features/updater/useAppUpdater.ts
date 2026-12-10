@@ -12,7 +12,9 @@ const FALLBACK_STATUS: UpdaterStatus = {
   totalBytes: 0,
   bytesPerSecond: 0,
   error: null,
-  autoInstallAfterDownload: true,
+  autoInstallAfterDownload: false,
+  deferredBecauseBusy: false,
+  statusNotice: null,
 };
 
 export function useAppUpdater() {
