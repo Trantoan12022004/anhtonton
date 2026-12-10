@@ -126,6 +126,7 @@ def _serialize_batch_job(db: Session, job: StudioBatchJob) -> BatchRenderJobOut:
         overall_progress_percent=overall,
         output_dir=job.output_dir,
         max_concurrency=job.max_concurrency,
+        project_id=job.project_id,
         started_at=job.started_at,
         finished_at=job.finished_at,
         created_at=job.created_at,
@@ -202,9 +203,10 @@ async def _run_batch_job(
         db.commit()
 
         batch_slug = job.batch_slug
+        job_project_id = job.project_id
         out_dir = Path(job.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        max_conc = max(1, min(job.max_concurrency, 4))
+        max_conc = max(1, min(job.max_concurrency, 8))
         item_ids = (
             db.execute(
                 select(StudioBatchItem.id)
@@ -317,6 +319,7 @@ async def _run_batch_job(
                             preset_id=item.preset_id,
                             preset_name=preset_name,
                             batch_id=batch_slug,
+                            project_id=job_project_id,
                             origin_mode="option1_batch",
                             status="ready",
                         ),
@@ -415,13 +418,13 @@ async def start_batch_render_job(
 
     # Run at the exact concurrency configured in Settings; heavy AI steps serialize internally to 1 slot
     studio_cfg = studio_service.ensure_studio_settings(db)
-    configured_concurrency = max(1, min(int(studio_cfg.max_concurrent_video_jobs or 2), 4))
+    configured_concurrency = max(1, min(int(studio_cfg.max_concurrent_video_jobs or 2), 8))
     requested_concurrency = (
         payload.max_concurrency
         if payload.max_concurrency is not None
         else configured_concurrency
     )
-    effective_concurrency = max(1, min(int(requested_concurrency), 4))
+    effective_concurrency = max(1, min(int(requested_concurrency), 8))
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_slug = f"batch-{stamp}-{uuid.uuid4().hex[:4]}"
@@ -436,6 +439,7 @@ async def start_batch_render_job(
         failed_items=0,
         output_dir=str(out_dir),
         max_concurrency=effective_concurrency,
+        project_id=payload.project_id,
     )
     db.add(job)
     db.flush()

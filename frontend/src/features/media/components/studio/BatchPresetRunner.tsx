@@ -6,6 +6,7 @@ import {
   Clapperboard,
   Clock,
   Film,
+  FolderKanban,
   FolderOpen,
   Layers,
   Loader2,
@@ -19,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
+import { fetchContentProjects } from "../../../content/api";
 import {
   VideoPreviewModal,
   fetchMediaFolders,
@@ -107,7 +109,22 @@ export function BatchPresetRunner({
     queryFn: fetchStudioSettings,
   });
 
+  const projectsQuery = useQuery({
+    queryKey: ["content-projects"],
+    queryFn: fetchContentProjects,
+  });
+  const projects = projectsQuery.data ?? [];
+
   const configuredConcurrency = studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2;
+  const [selectedConcurrency, setSelectedConcurrency] = useState<number>(2);
+  const [concurrencyTouched, setConcurrencyTouched] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+
+  useEffect(() => {
+    if (studioSettingsQuery.data && !concurrencyTouched) {
+      setSelectedConcurrency(studioSettingsQuery.data.max_concurrent_video_jobs ?? 2);
+    }
+  }, [studioSettingsQuery.data, concurrencyTouched]);
 
   const jobsQuery = useQuery({
     queryKey: ["studio-batch-jobs"],
@@ -154,6 +171,8 @@ export function BatchPresetRunner({
       startBatchRenderJob({
         video_paths: selectedVideos.map((v) => v.path),
         preset_ids: selectedPresetIds,
+        max_concurrency: selectedConcurrency,
+        project_id: selectedProjectId ? Number(selectedProjectId) : null,
       }),
     onSuccess: (created) => {
       setActiveJobId(created.id);
@@ -673,19 +692,49 @@ export function BatchPresetRunner({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200">
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200">
+            <FolderKanban className="h-3.5 w-3.5 text-indigo-400" />
+            <select
+              value={selectedProjectId}
+              onChange={(e) => setSelectedProjectId(e.target.value)}
+              className="max-w-[160px] bg-transparent text-xs text-zinc-100 focus:outline-none"
+            >
+              <option value="" className="bg-zinc-900">
+                Dự án: Chưa gán
+              </option>
+              {projects
+                .filter((p) => p.status === "active")
+                .map((p) => (
+                  <option key={p.id} value={String(p.id)} className="bg-zinc-900">
+                    Dự án: {p.name}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200">
             <Settings className="h-3.5 w-3.5 text-indigo-400" />
-            <span>
-              Theo Cài đặt:{" "}
-              <strong className="text-white">{configuredConcurrency} luồng song song</strong>
-            </span>
+            <select
+              value={selectedConcurrency}
+              onChange={(e) => {
+                setConcurrencyTouched(true);
+                setSelectedConcurrency(Number(e.target.value));
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-xs font-semibold text-white focus:border-indigo-500 focus:outline-none"
+            >
+              {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                <option key={n} value={n}>
+                  {n} luồng{n === configuredConcurrency ? " (Cài đặt)" : ""}
+                </option>
+              ))}
+            </select>
             {onOpenSettingsTab && (
               <button
                 type="button"
                 onClick={onOpenSettingsTab}
                 className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
               >
-                Đổi
+                Cài đặt
               </button>
             )}
           </div>

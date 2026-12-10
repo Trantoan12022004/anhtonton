@@ -60,6 +60,7 @@ export interface StoryConfig {
   story_output_dir: string;
   auto_download_images: boolean;
   auto_translate_en: boolean;
+  default_max_chapters: number | null;
   updated_at: string;
 }
 
@@ -119,6 +120,8 @@ export interface StoryConfigUpdatePayload {
   story_output_dir?: string;
   auto_download_images?: boolean;
   auto_translate_en?: boolean;
+  default_max_chapters?: number | null;
+  clear_default_max_chapters?: boolean;
 }
 
 export interface CmsCategory {
@@ -221,6 +224,7 @@ export interface StoryScrapePayload {
   download_images?: boolean;
   translate_to_en?: boolean;
   delay_seconds?: number;
+  max_chapters?: number | null;
 }
 
 export interface StoryPublishPayload {
@@ -261,6 +265,7 @@ export interface StoryScrapeAndPublishPayload {
   apply_image_to_all?: boolean;
   upload_images_to_cdn?: boolean;
   delay_seconds?: number;
+  max_chapters?: number | null;
 }
 
 export interface StoryScrapeAndPublishResult {

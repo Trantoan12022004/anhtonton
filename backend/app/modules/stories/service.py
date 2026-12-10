@@ -140,6 +140,7 @@ def get_config_out(db: Session) -> StoryConfigOut:
         story_output_dir=cfg.story_output_dir,
         auto_download_images=cfg.auto_download_images,
         auto_translate_en=cfg.auto_translate_en,
+        default_max_chapters=cfg.default_max_chapters,
         updated_at=cfg.updated_at,
     )
 
@@ -240,6 +241,10 @@ def update_config(db: Session, payload: StoryConfigUpdate) -> StoryConfigOut:
         cfg.auto_download_images = payload.auto_download_images
     if payload.auto_translate_en is not None:
         cfg.auto_translate_en = payload.auto_translate_en
+    if payload.clear_default_max_chapters:
+        cfg.default_max_chapters = None
+    elif payload.default_max_chapters is not None:
+        cfg.default_max_chapters = max(1, min(int(payload.default_max_chapters), 250))
 
     db.commit()
     db.refresh(cfg)
@@ -1030,8 +1035,9 @@ async def run_scrape_job_by_id(
     *,
     source_mode: str = "manual",
     auto_item_id: int | None = None,
+    external_cancel_event: asyncio.Event | None = None,
 ) -> None:
-    cancel_ev = asyncio.Event()
+    cancel_ev = external_cancel_event if external_cancel_event is not None else asyncio.Event()
     _cancel_events[story_id] = cancel_ev
 
     with session_factory() as db:
@@ -1052,6 +1058,9 @@ async def run_scrape_job_by_id(
         translate_to_en = (
             cfg.auto_translate_en if payload.translate_to_en is None else payload.translate_to_en
         )
+        effective_max_chapters = (
+            payload.max_chapters if payload.max_chapters is not None else cfg.default_max_chapters
+        )
 
     def _update_progress(msg: str) -> None:
         with session_factory() as db:
@@ -1069,6 +1078,7 @@ async def run_scrape_job_by_id(
             download_images=download_images,
             translate_to_en=translate_to_en,
             delay_seconds=payload.delay_seconds,
+            max_chapters=effective_max_chapters,
             cancel_event=cancel_ev,
             on_progress=_update_progress,
         )
@@ -1108,7 +1118,13 @@ async def run_scrape_job_by_id(
             st.total_chapters = len(result["chapters"])
             st.ai_assisted = result["ai_assisted"]
             st.status = "ready"
-            st.progress_message = f"Đã cào xong {len(result['chapters'])} chương."
+            if result.get("reached_chapter_limit") and result.get("max_chapters_applied"):
+                st.progress_message = (
+                    f"Đã cào xong {len(result['chapters'])} chương "
+                    f"(dừng theo giới hạn {result['max_chapters_applied']} chương)."
+                )
+            else:
+                st.progress_message = f"Đã cào xong {len(result['chapters'])} chương."
             st.error_message = None
 
             # Replace any prior chapters
@@ -2207,6 +2223,7 @@ async def run_scrape_and_publish_job_by_id(
     raise_on_error: bool = False,
     source_mode: str = "manual",
     auto_item_id: int | None = None,
+    external_cancel_event: asyncio.Event | None = None,
 ) -> StoryScrapeAndPublishOut:
     factory = session_factory or SessionLocal
     scrape_req = StoryScrapeRequest(
@@ -2214,6 +2231,7 @@ async def run_scrape_and_publish_job_by_id(
         download_images=payload.download_images,
         translate_to_en=payload.translate_to_en,
         delay_seconds=payload.delay_seconds,
+        max_chapters=payload.max_chapters,
     )
     await run_scrape_job_by_id(
         story_id,
@@ -2222,6 +2240,7 @@ async def run_scrape_and_publish_job_by_id(
         session_factory=factory,
         source_mode=source_mode,
         auto_item_id=auto_item_id,
+        external_cancel_event=external_cancel_event,
     )
 
     with factory() as db:

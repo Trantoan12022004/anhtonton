@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
+import threading
 from typing import Any
 
 from app.core.config import get_settings
@@ -10,6 +11,10 @@ from app.modules.media.video_utils import VIDEO_EXTENSIONS
 
 
 class VideoDownloadError(Exception):
+    pass
+
+
+class VideoDownloadCancelledError(VideoDownloadError):
     pass
 
 
@@ -44,7 +49,10 @@ class VideoDownloader:
         output_dir: Path,
         stem_name: str,
         on_progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DownloadResult:
+        if cancel_event is not None and cancel_event.is_set():
+            raise VideoDownloadCancelledError("Tiến trình tải video đã bị hủy.")
         try:
             import yt_dlp  # type: ignore[import-untyped]
         except ImportError as exc:
@@ -57,6 +65,8 @@ class VideoDownloader:
 
         def _hook(d: dict[str, Any]) -> None:
             nonlocal last_reported_pct
+            if cancel_event is not None and cancel_event.is_set():
+                raise VideoDownloadCancelledError("Tiến trình tải video đã bị hủy.")
             if on_progress is None:
                 return
             st = d.get("status")
@@ -126,9 +136,25 @@ class VideoDownloader:
                     caption=str(full_caption).strip() if full_caption else None,
                     source_id=str(source_id) if source_id else None,
                 )
+        except VideoDownloadCancelledError:
+            for partial in output_dir.glob(f"{stem_name}.*"):
+                try:
+                    if partial.is_file():
+                        partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
         except VideoDownloadError:
             raise
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                for partial in output_dir.glob(f"{stem_name}.*"):
+                    try:
+                        if partial.is_file():
+                            partial.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise VideoDownloadCancelledError("Tiến trình tải video đã bị hủy.") from exc
             raise VideoDownloadError(f"Lỗi tải video: {exc}") from exc
 
     async def download_highest_quality(
@@ -137,9 +163,10 @@ class VideoDownloader:
         output_dir: Path,
         stem_name: str,
         on_progress: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DownloadResult:
         return await asyncio.to_thread(
-            self._download_sync, url, output_dir, stem_name, on_progress
+            self._download_sync, url, output_dir, stem_name, on_progress, cancel_event
         )
 
 

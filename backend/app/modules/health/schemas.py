@@ -70,7 +70,7 @@ class SystemSettingsOut(BaseModel):
 
 
 class SystemSettingsUpdate(BaseModel):
-    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=4)
+    max_concurrent_video_jobs: int | None = Field(default=None, ge=1, le=8)
     use_nvenc: bool | None = None
     whisper_model_default: Literal["base.en", "small.en"] | None = None
 

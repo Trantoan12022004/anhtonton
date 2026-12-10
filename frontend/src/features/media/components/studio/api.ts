@@ -218,6 +218,7 @@ export function startBatchRenderJob(payload: {
   video_paths: string[];
   preset_ids: number[];
   max_concurrency?: number;
+  project_id?: number | null;
 }): Promise<BatchRenderJob> {
   return apiPost<BatchRenderJob>("/studio/jobs/batch", payload);
 }
@@ -242,8 +243,69 @@ export function startAutoPipelineJob(payload: {
   pipeline_mode?: "render_with_presets" | "caption_only_wait_video";
   pause_before_scrape: boolean;
   translate_to_en?: boolean | null;
+  max_chapters?: number | null;
+  max_concurrency?: number | null;
+  project_id?: number | null;
 }): Promise<AutoPipelineJob> {
   return apiPost<AutoPipelineJob>("/studio/jobs/auto-pipeline", payload);
+}
+
+export function pauseAutoPipelineJob(jobId: number): Promise<AutoPipelineJob> {
+  return apiPost<AutoPipelineJob>(`/studio/jobs/auto-pipeline/${jobId}/pause`);
+}
+
+export function resumeAutoPipelineJob(
+  jobId: number,
+  payload?: {
+    max_concurrency?: number | null;
+    max_chapters?: number | null;
+    retry_failed?: boolean;
+  },
+): Promise<AutoPipelineJob> {
+  return apiPost<AutoPipelineJob>(`/studio/jobs/auto-pipeline/${jobId}/resume`, payload ?? {});
+}
+
+export function cancelAutoPipelineJob(jobId: number): Promise<AutoPipelineJob> {
+  return apiPost<AutoPipelineJob>(`/studio/jobs/auto-pipeline/${jobId}/cancel`);
+}
+
+export async function downloadAutoPipelineExcel(jobId: number, fallbackFilename?: string): Promise<void> {
+  const baseUrl = await getBackendBaseUrl();
+  const resp = await fetch(`${baseUrl}/api/v1/studio/jobs/auto-pipeline/${jobId}/export-excel`, {
+    method: "GET",
+  });
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => "");
+    throw new Error(raw || `Lỗi xuất Excel (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fallbackFilename || `auto_pipeline_${jobId}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function exportAutoPipelineBundle(
+  jobId: number,
+  payload: {
+    target_dir: string;
+    prefix_sequence?: boolean;
+    excel_filename?: string | null;
+  },
+): Promise<{
+  target_dir: string;
+  excel_path: string;
+  total_rows: number;
+  exported_videos_count: number;
+  skipped_no_video_count: number;
+  missing_files: string[];
+  message: string;
+}> {
+  return apiPost(`/studio/jobs/auto-pipeline/${jobId}/export-bundle`, payload);
 }
 
 export function resumeAutoPipelineItem(

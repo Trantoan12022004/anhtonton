@@ -168,18 +168,17 @@ def detect_hardware_profile() -> HardwareProfileOut:
     nvenc_available = is_nvenc_available(cfg.ffmpeg_path)
     vram_val = float(gpu_vram_gb or 0.0)
 
+    max_allowed = 8
     if nvenc_available and vram_val >= 8.0 and ram_total_gb >= 16.0 and cpu_cores >= 8:
         recommended = 3
-        max_allowed = 4
         reason = (
             f"Máy có GPU {gpu_name or 'NVENC'} ({vram_val:.1f} GB VRAM), {ram_total_gb:.0f} GB RAM "
-            f"và {cpu_cores} luồng CPU — khuyến nghị 3 luồng song song để đạt tốc độ tối ưu."
+            f"và {cpu_cores} luồng CPU — khuyến nghị 3 luồng song song để đạt tốc độ tối ưu (có thể mở tối đa 8 luồng)."
         )
     elif (nvenc_available and vram_val >= 4.0 and ram_total_gb >= 8.0 and cpu_cores >= 6) or (
         ram_total_gb >= 16.0 and cpu_cores >= 8
     ):
         recommended = 2
-        max_allowed = 3
         gpu_note = (
             f"GPU {gpu_name or 'NVENC'} ({vram_val:.1f} GB VRAM)"
             if nvenc_available
@@ -187,14 +186,13 @@ def detect_hardware_profile() -> HardwareProfileOut:
         )
         reason = (
             f"Cấu hình tầm trung ({cpu_cores} luồng CPU, {ram_total_gb:.0f} GB RAM, {gpu_note}) "
-            "— khuyến nghị 2 luồng song song để giữ ổn định và không quá tải VRAM."
+            "— khuyến nghị 2 luồng song song để giữ ổn định và không quá tải VRAM (có thể mở tối đa 8 luồng)."
         )
     else:
         recommended = 1
-        max_allowed = 2
         reason = (
             f"Cấu hình hiện tại ({cpu_cores} luồng CPU, {ram_total_gb:.0f} GB RAM"
-            f"{f', VRAM {vram_val:.1f} GB' if gpu_vram_gb else ''}) — khuyến nghị chạy 1 luồng để render ổn định."
+            f"{f', VRAM {vram_val:.1f} GB' if gpu_vram_gb else ''}) — khuyến nghị chạy 1 luồng để render ổn định (có thể mở tối đa 8 luồng)."
         )
 
     return HardwareProfileOut(

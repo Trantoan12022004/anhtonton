@@ -296,7 +296,7 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
   const hw = data?.hardware;
   const storage = data?.storage;
   const threadChoices = Array.from(
-    { length: hw?.max_allowed_concurrent_jobs ?? 4 },
+    { length: hw?.max_allowed_concurrent_jobs ?? 8 },
     (_v, i) => i + 1,
   );
 
@@ -453,6 +453,7 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
               {threadChoices.map((n) => {
                 const isSelected = concurrentJobs === n;
                 const isRecommended = hw?.recommended_concurrent_jobs === n;
+                const isOverRecommended = hw ? n > hw.recommended_concurrent_jobs : false;
                 return (
                   <button
                     key={n}
@@ -463,31 +464,45 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
                     }}
                     className={`flex flex-col items-start rounded-xl border px-3.5 py-3 text-left transition ${
                       isSelected
-                        ? "border-indigo-500 bg-indigo-600/20 text-white ring-1 ring-indigo-500/50"
+                        ? isOverRecommended
+                          ? "border-amber-500 bg-amber-500/15 text-white ring-1 ring-amber-500/40"
+                          : "border-indigo-500 bg-indigo-600/20 text-white ring-1 ring-indigo-500/50"
                         : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
                     }`}
                   >
                     <div className="flex w-full items-center justify-between gap-2">
                       <span className="text-sm font-semibold">{n} luồng</span>
-                      {isRecommended && (
+                      {isRecommended ? (
                         <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
                           Đề xuất
                         </span>
-                      )}
+                      ) : isOverRecommended ? (
+                        <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                          Cao
+                        </span>
+                      ) : null}
                     </div>
                     <span className="mt-1 text-[11px] text-zinc-400">
                       {n === 1
                         ? "Êm ái, ít chiếm tài nguyên"
                         : n === 2
                           ? "Cân bằng tốc độ & ổn định"
-                          : n === 3
+                          : n <= 4
                             ? "Xử lý nhanh cho máy khỏe"
-                            : "Tối đa công suất phần cứng"}
+                            : n <= 6
+                              ? "Tốc độ cao (tốn thêm RAM/GPU)"
+                              : "Tối đa công suất (cần máy khỏe / Kiểu 2)"}
                     </span>
                   </button>
                 );
               })}
             </div>
+            {hw && concurrentJobs > hw.recommended_concurrent_jobs && (
+              <div className="mt-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-200">
+                Đang chọn <strong>{concurrentJobs} luồng</strong> (cao hơn mức đề xuất{" "}
+                <strong>{hw.recommended_concurrent_jobs} luồng</strong> của cấu hình máy). Phù hợp khi chạy nhiều tác vụ mạng (Kiểu 2) hoặc máy có GPU/RAM lớn; nếu render bị chậm hãy hạ về mức đề xuất.
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 pt-1 md:grid-cols-2">
