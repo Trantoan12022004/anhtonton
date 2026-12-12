@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.error_guidance import format_user_actionable_error, looks_like_story_article_url
 from app.modules.content import service as content_service
 from app.modules.content.exporter import (
     ExportContentRow,
@@ -45,6 +47,16 @@ from app.modules.stories.schemas import StoryScrapeAndPublishRequest, StoryScrap
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
 from app.modules.studio import service as studio_service
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
+from app.modules.studio.fb_comment_extractor import (
+    clean_facebook_reels_title,
+    extract_story_url_from_facebook_comments,
+    extract_story_url_from_text,
+    maybe_expand_short_url,
+)
+from app.modules.studio.job_guard import (
+    STUDIO_JOB_START_LOCK,
+    ensure_no_other_studio_job_running,
+)
 from app.modules.studio.models import StudioAutoItem, StudioAutoJob, StudioPreset
 from app.modules.studio.render_engine import RenderCancelledError, render_video_with_preset
 from app.modules.studio.schemas import (
@@ -158,20 +170,8 @@ async def _maybe_expand_short_url(url: str) -> str:
 
 
 def extract_story_url_from_caption(caption: str | None) -> str | None:
-    """Extract the most likely story URL from a Reels caption, ignoring social self-links."""
-    if not caption or not caption.strip():
-        return None
-    matches = URL_RE.findall(caption)
-    for raw in matches:
-        cleaned = _unwrap_facebook_redirect(_clean_matched_url(raw))
-        parsed = urlparse(cleaned)
-        host = (parsed.netloc or "").lower()
-        if not host or "." not in host:
-            continue
-        if host in SOCIAL_IGNORE_HOSTS:
-            continue
-        return cleaned
-    return None
+    """Extract the most likely story URL from a Reels caption, ignoring social & CDN self-links."""
+    return extract_story_url_from_text(caption)
 
 
 def compose_final_caption(raw_caption: str | None, first_chapter_url: str | None) -> str:
@@ -953,16 +953,30 @@ async def _run_item_from_stage(
                 return
 
             raw_caption = dl_res.caption or dl_res.title or ""
+            clean_reels_title = clean_facebook_reels_title(dl_res.title)
             extracted_url = extract_story_url_from_caption(raw_caption)
+            extracted_from_comment = False
             if extracted_url:
-                extracted_url = await _maybe_expand_short_url(extracted_url)
+                extracted_url = await maybe_expand_short_url(extracted_url)
+            else:
+                _live_auto_progress[item_id] = (
+                    31.0,
+                    "Không thấy link trong caption — đang quét bình luận (comment) Reels...",
+                )
+                comment_res = await extract_story_url_from_facebook_comments(
+                    reels_url,
+                    dl_comments=getattr(dl_res, "comments", None),
+                )
+                if comment_res.story_url:
+                    extracted_url = comment_res.story_url
+                    extracted_from_comment = True
 
             with session_factory() as db:
                 it = db.get(StudioAutoItem, item_id)
                 if it is None:
                     return
                 it.downloaded_video_path = str(dl_res.saved_path.resolve())
-                it.reels_title = dl_res.title
+                it.reels_title = clean_reels_title
                 it.reels_caption = raw_caption
                 it.extracted_story_url = extracted_url
                 it.story_url = extracted_url
@@ -973,7 +987,7 @@ async def _run_item_from_stage(
                 if not extracted_url:
                     it.status = "waiting_story_url"
                     it.progress_message = (
-                        "Không tìm thấy link truyện trong caption — nhập link thủ công rồi bấm Chạy tiếp."
+                        "Không tìm thấy link truyện trong caption hay bình luận — nhập link thủ công (hoặc đăng nhập Facebook rồi bấm Quét Comment)."
                     )
                     db.commit()
                     _refresh_job_status(db, job_id)
@@ -982,12 +996,16 @@ async def _run_item_from_stage(
                 if pause_before_scrape:
                     it.status = "waiting_story_url"
                     it.progress_message = (
-                        "Đã trích xuất link truyện — đang tạm dừng để bạn kiểm tra trước khi cào."
+                        "Đã tự bắt link truyện từ bình luận Reels — đang tạm dừng để bạn kiểm tra trước khi cào."
+                        if extracted_from_comment
+                        else "Đã trích xuất link truyện — đang tạm dừng để bạn kiểm tra trước khi cào."
                     )
                     db.commit()
                     _refresh_job_status(db, job_id)
                     return
 
+                if extracted_from_comment:
+                    it.progress_message = "Đã tự bắt link truyện từ bình luận Reels — chuẩn bị cào truyện..."
                 db.commit()
             start_stage = "scrape"
 
@@ -1283,6 +1301,7 @@ async def _run_item_from_stage(
                                 preset,
                                 story_cover_path=story_cover_local,
                             )
+                            spec.x264_threads = max(2, min(4, (os.cpu_count() or 4) // max(1, job_max_conc)))
 
                         precomputed_words: list[WordTiming] | None = None
                         if spec.subtitle_enabled:
@@ -1697,6 +1716,14 @@ async def start_auto_pipeline_job(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Link Reels không hợp lệ (cần bắt đầu bằng http:// hoặc https://): '{u}'",
             )
+        if looks_like_story_article_url(u):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=format_user_actionable_error(
+                    f"Link '{u}' có vẻ là link trang truyện/bài viết, không phải link video Facebook Reels",
+                    "Nếu bạn chỉ muốn cào truyện hãy dùng tab 'Cào & Đăng Truyện'; còn ở Auto Pipeline hãy dán link Facebook Reels (VD: https://www.facebook.com/reel/...).",
+                ),
+            )
         if u not in seen:
             seen.add(u)
             cleaned_urls.append(u)
@@ -1740,66 +1767,69 @@ async def start_auto_pipeline_job(
     out_dir = (get_settings().resolved_studio_outputs_dir / batch_slug).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    job = StudioAutoJob(
-        batch_slug=batch_slug,
-        status="queued",
-        preset_ids_json=json.dumps(unique_preset_ids),
-        pause_before_scrape=bool(payload.pause_before_scrape),
-        translate_to_en=payload.translate_to_en,
-        max_chapters=payload.max_chapters,
-        project_id=payload.project_id,
-        total_items=len(cleaned_urls),
-        completed_items=0,
-        waiting_items=0,
-        failed_items=0,
-        max_concurrency=effective_concurrency,
-        output_dir=str(out_dir),
-    )
-    db.add(job)
-    db.flush()
-
-    for idx, url in enumerate(cleaned_urls, start=1):
-        db.add(
-            StudioAutoItem(
-                job_id=job.id,
-                index_number=idx,
-                reels_url=url,
-                status="pending",
-                checkpoint_stage="download",
-                progress_percent=0.0,
-                progress_message="Đang chờ tải video Reels...",
-            )
-        )
-
-    db.commit()
-    db.refresh(job)
-    job_id = job.id
-
     dl = downloader or get_video_downloader()
     ft = fetcher or get_story_fetcher()
     cm = cms_client or get_cms_client()
 
-    if inline:
-        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
-        await _run_auto_job(
-            job_id,
-            downloader=dl,
-            fetcher=ft,
-            cms_client=cm,
-            session_factory=inline_factory,
-        )
-        db.expire_all()
-        return get_auto_job(db, job_id)
+    with STUDIO_JOB_START_LOCK:
+        ensure_no_other_studio_job_running(db)
 
-    bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
-    _spawn_auto_job_task(
+        job = StudioAutoJob(
+            batch_slug=batch_slug,
+            status="queued",
+            preset_ids_json=json.dumps(unique_preset_ids),
+            pause_before_scrape=bool(payload.pause_before_scrape),
+            translate_to_en=payload.translate_to_en,
+            max_chapters=payload.max_chapters,
+            project_id=payload.project_id,
+            total_items=len(cleaned_urls),
+            completed_items=0,
+            waiting_items=0,
+            failed_items=0,
+            max_concurrency=effective_concurrency,
+            output_dir=str(out_dir),
+        )
+        db.add(job)
+        db.flush()
+
+        for idx, url in enumerate(cleaned_urls, start=1):
+            db.add(
+                StudioAutoItem(
+                    job_id=job.id,
+                    index_number=idx,
+                    reels_url=url,
+                    status="pending",
+                    checkpoint_stage="download",
+                    progress_percent=0.0,
+                    progress_message="Đang chờ tải video Reels...",
+                )
+            )
+
+        db.commit()
+        db.refresh(job)
+        job_id = job.id
+
+        if not inline:
+            bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            _spawn_auto_job_task(
+                job_id,
+                downloader=dl,
+                fetcher=ft,
+                cms_client=cm,
+                session_factory=bg_factory,
+            )
+            return _serialize_auto_job(db, job)
+
+    inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    await _run_auto_job(
         job_id,
         downloader=dl,
         fetcher=ft,
         cms_client=cm,
-        session_factory=bg_factory,
+        session_factory=inline_factory,
     )
-    return _serialize_auto_job(db, job)
+    db.expire_all()
+    return get_auto_job(db, job_id)
 
 
 async def resume_auto_pipeline_job(
@@ -1813,96 +1843,97 @@ async def resume_auto_pipeline_job(
     cms_client: CmsApiClient | None = None,
 ) -> AutoPipelineJobOut:
     """Resume a paused (or partially failed/cancelled) Auto job from saved checkpoints."""
-    recover_orphaned_auto_jobs(db, force_all=False)
-    job = db.get(StudioAutoJob, job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy tiến trình Auto Pipeline.",
-        )
-    if job.status in ("queued", "running", "pausing"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Tiến trình này đang chạy hoặc đang hoàn tất bước tạm dừng.",
-        )
-
-    req = payload or AutoPipelineJobResumeRequest()
-    if req.max_concurrency is not None:
-        job.max_concurrency = _clamp_concurrency(req.max_concurrency)
-    if req.max_chapters is not None:
-        job.max_chapters = req.max_chapters
-
-    items = (
-        db.execute(
-            select(StudioAutoItem)
-            .where(StudioAutoItem.job_id == job_id)
-            .order_by(StudioAutoItem.index_number.asc(), StudioAutoItem.id.asc())
-        )
-        .scalars()
-        .all()
-    )
-
-    runnable_statuses = {"paused", "pending"}
-    if req.retry_failed or job.status in ("failed", "cancelled"):
-        runnable_statuses.update({"failed", "download_failed", "cancelled"})
-
-    item_stage_map: dict[int, str] = {}
-    now = _utcnow()
-    for it in items:
-        if it.status in runnable_statuses:
-            stage = _resolve_item_resume_stage(it)
-            item_stage_map[it.id] = stage
-            it.status = "pending"
-            it.error_message = None
-            it.progress_message = (
-                "Đang chờ chạy tiếp từ bước tải video..."
-                if stage == "download"
-                else "Đang chờ chạy tiếp từ bước cào truyện..."
-                if stage == "scrape"
-                else "Đang chờ chạy tiếp từ bước render Preset..."
-            )
-            it.updated_at = now
-
-    if not item_stage_map:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không có dòng nào đang tạm dừng hoặc cần chạy tiếp.",
-        )
-
-    job.status = "running"
-    job.paused_at = None
-    job.finished_at = None
-    job.updated_at = now
-    db.commit()
-    db.refresh(job)
-
     dl = downloader or get_video_downloader()
     ft = fetcher or get_story_fetcher()
     cm = cms_client or get_cms_client()
 
-    if inline:
-        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
-        await _run_auto_job(
-            job_id,
-            downloader=dl,
-            fetcher=ft,
-            cms_client=cm,
-            session_factory=inline_factory,
-            item_stage_map=item_stage_map,
-        )
-        db.expire_all()
-        return get_auto_job(db, job_id)
+    with STUDIO_JOB_START_LOCK:
+        ensure_no_other_studio_job_running(db, exclude_auto_job_id=job_id)
+        job = db.get(StudioAutoJob, job_id)
+        if job is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy tiến trình Auto Pipeline.",
+            )
+        if job.status in ("queued", "running", "pausing"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Tiến trình này đang chạy hoặc đang hoàn tất bước tạm dừng.",
+            )
 
-    bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
-    _spawn_auto_job_task(
+        req = payload or AutoPipelineJobResumeRequest()
+        if req.max_concurrency is not None:
+            job.max_concurrency = _clamp_concurrency(req.max_concurrency)
+        if req.max_chapters is not None:
+            job.max_chapters = req.max_chapters
+
+        items = (
+            db.execute(
+                select(StudioAutoItem)
+                .where(StudioAutoItem.job_id == job_id)
+                .order_by(StudioAutoItem.index_number.asc(), StudioAutoItem.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+
+        runnable_statuses = {"paused", "pending"}
+        if req.retry_failed or job.status in ("failed", "cancelled"):
+            runnable_statuses.update({"failed", "download_failed", "cancelled"})
+
+        item_stage_map: dict[int, str] = {}
+        now = _utcnow()
+        for it in items:
+            if it.status in runnable_statuses:
+                stage = _resolve_item_resume_stage(it)
+                item_stage_map[it.id] = stage
+                it.status = "pending"
+                it.error_message = None
+                it.progress_message = (
+                    "Đang chờ chạy tiếp từ bước tải video..."
+                    if stage == "download"
+                    else "Đang chờ chạy tiếp từ bước cào truyện..."
+                    if stage == "scrape"
+                    else "Đang chờ chạy tiếp từ bước render Preset..."
+                )
+                it.updated_at = now
+
+        if not item_stage_map:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không có dòng nào đang tạm dừng hoặc cần chạy tiếp.",
+            )
+
+        job.status = "running"
+        job.paused_at = None
+        job.finished_at = None
+        job.updated_at = now
+        db.commit()
+        db.refresh(job)
+
+        if not inline:
+            bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            _spawn_auto_job_task(
+                job_id,
+                downloader=dl,
+                fetcher=ft,
+                cms_client=cm,
+                session_factory=bg_factory,
+                item_stage_map=item_stage_map,
+            )
+            return _serialize_auto_job(db, job)
+
+    inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    await _run_auto_job(
         job_id,
         downloader=dl,
         fetcher=ft,
         cms_client=cm,
-        session_factory=bg_factory,
+        session_factory=inline_factory,
         item_stage_map=item_stage_map,
     )
-    return _serialize_auto_job(db, job)
+    db.expire_all()
+    return get_auto_job(db, job_id)
 
 
 async def resume_auto_pipeline_item(
@@ -1921,6 +1952,7 @@ async def resume_auto_pipeline_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy dòng Reels trong tiến trình Auto.",
         )
+    ensure_no_other_studio_job_running(db, exclude_auto_job_id=item.job_id)
     if item.status in ("downloading", "scraping_story", "rendering"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1999,3 +2031,45 @@ async def resume_auto_pipeline_item(
     task.add_done_callback(_auto_tasks.discard)
     db.refresh(item)
     return _serialize_auto_item(item)
+
+
+async def scan_auto_item_comments(db: Session, item_id: int) -> dict[str, Any]:
+    """On-demand Facebook comment scan for a waiting Auto Pipeline item."""
+    item = db.get(StudioAutoItem, item_id)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy dòng Reels trong tiến trình Auto.",
+        )
+    res = await extract_story_url_from_facebook_comments(item.reels_url)
+    if res.story_url:
+        item.extracted_story_url = res.story_url
+        item.story_url = res.story_url
+        item.progress_message = "Đã tìm thấy link truyện trong bình luận Reels — bấm 'Cào truyện & Chạy tiếp'."
+        item.updated_at = _utcnow()
+        db.commit()
+        db.refresh(item)
+        return {
+            "found": True,
+            "story_url": res.story_url,
+            "source": res.source,
+            "comment_excerpt": res.comment_excerpt,
+            "fb_logged_in": res.fb_logged_in,
+            "message": f"Đã tìm thấy link truyện từ bình luận: {res.story_url}",
+            "item": _serialize_auto_item(item),
+        }
+
+    hint = (
+        "Không tìm thấy link truyện trong bình luận công khai của Reels này."
+        if res.fb_logged_in
+        else "Chưa tìm thấy link truyện trong bình luận. Hãy bấm nút 'Đăng nhập Facebook' (trình duyệt tích hợp) rồi bấm Quét lại Comment."
+    )
+    return {
+        "found": False,
+        "story_url": None,
+        "source": None,
+        "comment_excerpt": None,
+        "fb_logged_in": res.fb_logged_in,
+        "message": hint,
+        "item": _serialize_auto_item(item),
+    }

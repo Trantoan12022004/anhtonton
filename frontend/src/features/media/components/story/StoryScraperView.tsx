@@ -34,6 +34,7 @@ import {
   updateStoryConfig,
   verifyStoryPublication,
 } from "./api";
+import { classifyErrorForUi } from "../../../../shared/utils/errorGuidance";
 import { CmsConfigModal } from "./CmsConfigModal";
 import {
   ReportSiteIssueModal,
@@ -576,88 +577,116 @@ export function StoryScraperView({ onOpenIssuesTab }: StoryScraperViewProps = {}
                 </div>
               )}
 
+              {/* Cancelled Info Banner */}
+              {detail.status === "cancelled" && !detail.error_message && (
+                <div className="rounded-xl border border-zinc-700 bg-zinc-900/70 p-3 text-xs text-zinc-300">
+                  {detail.progress_message || "Đã dừng tiến trình cào theo yêu cầu người dùng."}
+                </div>
+              )}
+
               {/* Error / Uncertain Alert */}
               {detail.error_message && (() => {
+                const diag = classifyErrorForUi(detail.error_message);
                 const isCmsErr =
                   detail.status === "uncertain" ||
                   detail.status === "verifying" ||
                   (detail.status === "ready" && detail.total_chapters > 0) ||
-                  /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                  /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|http 502|post \/series|post \/posts|api token|đăng bài|publish/i.test(
                     detail.error_message,
                   );
                 const cmsTargetDomain =
                   cfg?.website_domain ||
                   cfg?.api_base_url?.replace(/^https?:\/\//i, "").split("/")[0] ||
                   null;
+                const isUserGuidance = diag.category === "user_input" || diag.category === "resource";
                 return (
-                  <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  <div
+                    className={`rounded-xl border p-3 text-xs ${
+                      isUserGuidance
+                        ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
+                        : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 font-medium text-rose-300">
+                      <div
+                        className={`flex items-center gap-1.5 font-medium ${
+                          isUserGuidance ? "text-amber-300" : "text-rose-300"
+                        }`}
+                      >
                         <AlertTriangle className="h-4 w-4" />
                         {detail.status === "uncertain"
                           ? "Trạng thái ghi CMS chưa xác định (đã khóa chống đăng trùng)"
-                          : isCmsErr
-                            ? "Lỗi đăng lên CMS"
-                            : "Lỗi không cào được từ link truyện gốc"}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={quickReportMutation.isPending}
-                          onClick={() =>
-                            quickReportMutation.mutate({
-                              url: detail.source_url,
-                              issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                              cms_target_domain: isCmsErr ? cmsTargetDomain : null,
-                              source_mode: "manual",
-                              story_id: detail.id,
-                              story_title: detail.title,
-                              parser_used: detail.parser_used,
-                              scraped_chapters: detail.total_chapters,
-                              error_message: detail.error_message,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
-                        >
-                          <Wrench className="h-3 w-3" />
-                          {quickReportMutation.isPending
-                            ? "Đang gửi..."
+                          : isUserGuidance
+                            ? "Cần kiểm tra lại cấu hình / dữ liệu nhập"
                             : isCmsErr
-                              ? "Báo cáo lỗi CMS"
-                              : "Báo cáo lỗi cào"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setReportDefaults({
-                              url: detail.source_url,
-                              issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                              cms_target_domain: cmsTargetDomain,
-                              source_mode: "manual",
-                              story_id: detail.id,
-                              story_title: detail.title,
-                              parser_used: detail.parser_used,
-                              scraped_chapters: detail.total_chapters,
-                              error_message: detail.error_message,
-                              lockUrl: true,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
-                        >
-                          Tùy chọn khác
-                        </button>
-                        {onOpenIssuesTab && (
+                              ? "Lỗi đăng lên CMS"
+                              : "Lỗi không cào được từ link truyện gốc"}
+                      </div>
+                      {diag.isReportable && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={onOpenIssuesTab}
-                            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800"
+                            disabled={quickReportMutation.isPending}
+                            onClick={() =>
+                              quickReportMutation.mutate({
+                                url: detail.source_url,
+                                issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                                cms_target_domain: isCmsErr ? cmsTargetDomain : null,
+                                source_mode: "manual",
+                                story_id: detail.id,
+                                story_title: detail.title,
+                                parser_used: detail.parser_used,
+                                scraped_chapters: detail.total_chapters,
+                                error_message: detail.error_message,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
                           >
-                            Tab Báo lỗi →
+                            <Wrench className="h-3 w-3" />
+                            {quickReportMutation.isPending
+                              ? "Đang gửi..."
+                              : isCmsErr
+                                ? "Báo cáo lỗi CMS"
+                                : "Báo cáo lỗi cào"}
                           </button>
-                        )}
-                      </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReportDefaults({
+                                url: detail.source_url,
+                                issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                                cms_target_domain: cmsTargetDomain,
+                                source_mode: "manual",
+                                story_id: detail.id,
+                                story_title: detail.title,
+                                parser_used: detail.parser_used,
+                                scraped_chapters: detail.total_chapters,
+                                error_message: detail.error_message,
+                                lockUrl: true,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                          >
+                            Tùy chọn khác
+                          </button>
+                          {onOpenIssuesTab && (
+                            <button
+                              type="button"
+                              onClick={onOpenIssuesTab}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800"
+                            >
+                              Tab Báo lỗi →
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <p className="mt-1">{detail.error_message}</p>
+                    <p className="mt-1.5 whitespace-pre-wrap break-words">{diag.summary}</p>
+                    {diag.guidance && (
+                      <div className="mt-2 rounded-lg bg-black/25 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        <strong>Hướng dẫn kiểm tra:</strong> {diag.guidance}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -1031,6 +1060,9 @@ function StoryStatusDot({ status }: { status: string }) {
   }
   if (status === "extracting" || status === "publishing") {
     return <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-400" />;
+  }
+  if (status === "cancelled") {
+    return <Square className="h-3 w-3 shrink-0 text-zinc-400" />;
   }
   if (status === "failed" || status === "uncertain") {
     return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />;

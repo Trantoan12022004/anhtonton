@@ -9,6 +9,11 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 import httpx
 
+from app.core.error_guidance import (
+    TRANSIENT_RETRY_STATUSES,
+    format_http_error,
+    format_user_actionable_error,
+)
 from app.modules.stories.cms_client import (
     CMS_MAX_FIELD_LEN,
     CMS_MAX_SEO_TITLE_LEN,
@@ -24,6 +29,8 @@ from app.modules.stories.parsers import format_cms_chapter_marker, slugify
 
 FEJI_ADMIN_MAX_TITLE_LEN = CMS_MAX_FIELD_LEN
 FEJI_ADMIN_MAX_SLUG_LEN = CMS_MAX_SLUG_LEN
+FEJI_HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=90.0, write=30.0, pool=15.0)
+FEJI_RETRY_BACKOFFS = (1.2, 3.0, 6.0)
 
 
 def normalize_feji_origin(raw_url: str) -> str:
@@ -221,27 +228,75 @@ def _build_chapter_title_and_slug(
     return ch_title, ch_slug
 
 
-async def feji_admin_login(
+def _detect_ttc_platform_on_feji_login(login_page: httpx.Response, origin: str) -> str | None:
+    soup = BeautifulSoup(login_page.text, "html.parser")
+    has_laravel_token = soup.find("input", {"name": "_token"}) is not None
+    has_ttc_csrf = soup.find("input", {"name": "csrf_token"}) is not None
+    title_text = (soup.title.get_text(" ", strip=True) if soup.title else "").lower()
+    host = (urlparse(str(login_page.url) or origin).netloc or "").lower()
+    if not has_laravel_token and (has_ttc_csrf or "cms network" in title_text or "ttcnetwork.site" in host):
+        suggested = "TTC Studio (cms.ttcnetwork.site)" if "ttcnetwork.site" in host else "TTC CMS Site con"
+        return format_user_actionable_error(
+            f"Trang {origin} sử dụng nền tảng {suggested}, không phải Feji Admin",
+            f"Mở Cài đặt CMS → đổi Loại CMS sang '{suggested}', sau đó lưu và thử lại.",
+        )
+    return None
+
+
+async def feji_admin_login_with_origin(
     client: httpx.AsyncClient,
     origin: str,
     username: str,
     password: str,
-) -> str:
-    """Authenticate against a Feji site via Laravel /login form and return the Admin SPA CSRF token."""
-    try:
-        login_page = await client.get(f"{origin}/login")
-    except httpx.HTTPError as exc:
-        raise CmsApiError(f"Không kết nối được tới {origin}/login: {exc}") from exc
+) -> tuple[str, str]:
+    """Authenticate against a Feji site via Laravel /login form and return (csrf_token, effective_origin).
+
+    Automatically adopts the final redirected origin (e.g. http:// -> https://) so Secure session cookies
+    and POST bodies are never dropped during HTTP->HTTPS redirects.
+    """
+    login_page: httpx.Response | None = None
+    for attempt in range(len(FEJI_RETRY_BACKOFFS)):
+        try:
+            r = await client.get(f"{origin}/login")
+            if r.status_code in TRANSIENT_RETRY_STATUSES and attempt < len(FEJI_RETRY_BACKOFFS) - 1:
+                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
+                continue
+            login_page = r
+            break
+        except httpx.HTTPError as exc:
+            if attempt < len(FEJI_RETRY_BACKOFFS) - 1:
+                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
+                continue
+            raise CmsApiError(
+                f"Không kết nối được tới {origin}/login: {format_http_error(exc)}"
+            ) from exc
+
+    assert login_page is not None
+    final_get_parsed = urlparse(str(login_page.url))
+    effective_origin = (
+        f"{final_get_parsed.scheme}://{final_get_parsed.netloc}"
+        if final_get_parsed.scheme in ("http", "https") and final_get_parsed.netloc
+        else origin
+    )
 
     if login_page.status_code >= 400:
         raise CmsApiError(
-            f"Trang đăng nhập {origin}/login trả HTTP {login_page.status_code}.",
+            f"Trang đăng nhập {effective_origin}/login trả HTTP {login_page.status_code}.",
             status_code=login_page.status_code,
         )
 
+    wrong_platform_msg = _detect_ttc_platform_on_feji_login(login_page, effective_origin)
+    if wrong_platform_msg:
+        raise CmsApiError(wrong_platform_msg, status_code=400)
+
     login_token = _extract_login_token(login_page.text)
     if not login_token:
-        raise CmsApiError(f"Không tìm thấy CSRF _token trên trang {origin}/login.")
+        raise CmsApiError(
+            format_user_actionable_error(
+                f"Không tìm thấy CSRF _token trên trang {effective_origin}/login",
+                "Kiểm tra lại URL Site Feji có đúng không và có chọn đúng loại CMS không.",
+            )
+        )
 
     payload = {
         "_token": login_token,
@@ -249,38 +304,78 @@ async def feji_admin_login(
         "password": password or "",
         "remember": "on",
     }
-    try:
-        resp = await client.post(
-            f"{origin}/login",
-            data=payload,
-            headers={"Referer": f"{origin}/login", "Origin": origin},
-        )
-    except httpx.HTTPError as exc:
-        raise CmsApiError(f"Lỗi mạng khi đăng nhập {origin}/login: {exc}") from exc
+    resp: httpx.Response | None = None
+    for attempt in range(len(FEJI_RETRY_BACKOFFS)):
+        try:
+            r_post = await client.post(
+                f"{effective_origin}/login",
+                data=payload,
+                headers={"Referer": f"{effective_origin}/login", "Origin": effective_origin},
+            )
+            if r_post.status_code in TRANSIENT_RETRY_STATUSES and attempt < len(FEJI_RETRY_BACKOFFS) - 1:
+                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
+                continue
+            resp = r_post
+            break
+        except httpx.HTTPError as exc:
+            if attempt < len(FEJI_RETRY_BACKOFFS) - 1:
+                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
+                continue
+            raise CmsApiError(
+                f"Lỗi mạng khi đăng nhập {effective_origin}/login: {format_http_error(exc)}"
+            ) from exc
 
-    final_path = urlparse(str(resp.url)).path.rstrip("/").lower()
+    assert resp is not None
+    final_post_parsed = urlparse(str(resp.url))
+    if final_post_parsed.scheme in ("http", "https") and final_post_parsed.netloc:
+        effective_origin = f"{final_post_parsed.scheme}://{final_post_parsed.netloc}"
+    final_path = final_post_parsed.path.rstrip("/").lower()
+    if resp.status_code >= 500:
+        raise CmsApiError(
+            f"Máy chủ {effective_origin} trả lỗi HTTP {resp.status_code} khi đăng nhập. Vui lòng thử lại sau ít phút.",
+            status_code=resp.status_code,
+        )
     if resp.status_code >= 400 or final_path.endswith("/login"):
         raise CmsApiError(
-            f"Đăng nhập {origin} thất bại — kiểm tra lại Tài khoản/Email hoặc Mật khẩu.",
+            format_user_actionable_error(
+                f"Đăng nhập {effective_origin} thất bại — kiểm tra lại Tài khoản/Email hoặc Mật khẩu",
+                "Đảm bảo URL bắt đầu bằng https://, nhập đúng Tài khoản/Email & Mật khẩu đăng nhập /admin của site này.",
+            ),
             status_code=401,
         )
 
     csrf = _extract_meta_csrf(resp.text)
     if not csrf or "/admin" not in final_path:
         try:
-            dash_resp = await client.get(f"{origin}/admin/dashboard")
+            dash_resp = await client.get(f"{effective_origin}/admin/dashboard")
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi mở {origin}/admin/dashboard: {exc}") from exc
+            raise CmsApiError(
+                f"Lỗi mạng khi mở {effective_origin}/admin/dashboard: {format_http_error(exc)}"
+            ) from exc
         dash_path = urlparse(str(dash_resp.url)).path.rstrip("/").lower()
         if dash_resp.status_code >= 400 or dash_path.endswith("/login"):
             raise CmsApiError(
-                f"Đăng nhập {origin} thất bại hoặc tài khoản không có quyền truy cập /admin.",
+                format_user_actionable_error(
+                    f"Đăng nhập {effective_origin} thất bại hoặc tài khoản không có quyền truy cập /admin",
+                    "Kiểm tra lại Tài khoản/Email, Mật khẩu và quyền Admin/Editor trên site Feji.",
+                ),
                 status_code=401,
             )
         csrf = _extract_meta_csrf(dash_resp.text)
 
     if not csrf:
-        raise CmsApiError(f"Không tìm thấy meta csrf-token sau khi đăng nhập {origin}/admin/dashboard.")
+        raise CmsApiError(f"Không tìm thấy meta csrf-token sau khi đăng nhập {effective_origin}/admin/dashboard.")
+    return csrf, effective_origin
+
+
+async def feji_admin_login(
+    client: httpx.AsyncClient,
+    origin: str,
+    username: str,
+    password: str,
+) -> str:
+    """Authenticate against a Feji site via Laravel /login form and return the Admin SPA CSRF token."""
+    csrf, _effective_origin = await feji_admin_login_with_origin(client, origin, username, password)
     return csrf
 
 
@@ -325,7 +420,9 @@ class FejiAdminClient:
                     headers=headers,
                 )
             except httpx.HTTPError as exc:
-                raise CmsApiError(f"Lỗi mạng khi tải danh sách {taxonomy} từ Feji /admin: {exc}") from exc
+                raise CmsApiError(
+                    f"Lỗi mạng khi tải danh sách {taxonomy} từ Feji /admin: {format_http_error(exc)}"
+                ) from exc
 
             if resp.status_code in (401, 403):
                 raise CmsApiError(
@@ -376,9 +473,9 @@ class FejiAdminClient:
     ) -> dict[str, Any]:
         origin = normalize_feji_origin(site_url)
         async with httpx.AsyncClient(
-            timeout=25.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
+            timeout=FEJI_HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
         ) as client:
-            csrf = await feji_admin_login(client, origin, username, password)
+            csrf, origin = await feji_admin_login_with_origin(client, origin, username, password)
             me_resp = await client.get(
                 f"{origin}/admin/api/v1/me",
                 headers=self._api_headers(origin, csrf),
@@ -432,7 +529,9 @@ class FejiAdminClient:
                 headers=self._api_headers(origin, csrf, json_body=True),
             )
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi xin URL upload ảnh trên Feji /admin: {exc}") from exc
+            raise CmsApiError(
+                f"Lỗi mạng khi xin URL upload ảnh trên Feji /admin: {format_http_error(exc)}"
+            ) from exc
 
         if presign_resp.status_code >= 400:
             raise CmsApiError(
@@ -472,7 +571,9 @@ class FejiAdminClient:
                     headers=put_headers,
                 )
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi tải ảnh lên storage Feji: {exc}") from exc
+            raise CmsApiError(
+                f"Lỗi mạng khi tải ảnh lên storage Feji: {format_http_error(exc)}"
+            ) from exc
 
         if put_resp.status_code >= 400:
             raise CmsApiError(
@@ -480,6 +581,51 @@ class FejiAdminClient:
                 status_code=put_resp.status_code,
             )
         return str(file_url)
+
+    async def _lookup_existing_post_by_slug(
+        self,
+        client: httpx.AsyncClient,
+        origin: str,
+        csrf: str,
+        candidate_slug: str,
+        payload_snapshot: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Check whether a timed-out POST /admin/api/v1/posts actually succeeded on Feji before retrying."""
+        try:
+            r = await client.get(
+                f"{origin}/admin/api/v1/posts",
+                params={"search": candidate_slug, "per_page": 10},
+                headers=self._api_headers(origin, csrf),
+            )
+            if r.status_code != 200:
+                return None
+            body = r.json()
+        except Exception:
+            return None
+
+        data_box = body.get("data") if isinstance(body, dict) else None
+        rows: list[Any] = []
+        if isinstance(data_box, dict) and isinstance(data_box.get("data"), list):
+            rows = data_box["data"]
+        elif isinstance(data_box, list):
+            rows = data_box
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            r_slug = str(row.get("slug") or "").strip()
+            if r_slug == candidate_slug:
+                permalink = str(row.get("permalink") or "").strip()
+                if not permalink or not permalink.startswith(("http://", "https://")):
+                    permalink = f"{origin}/blog/{r_slug}"
+                return {
+                    "postId": int(row["id"]),
+                    "title": str(row.get("title") or payload_snapshot.get("title") or ""),
+                    "slug": r_slug,
+                    "link": permalink,
+                    "version": str(row.get("version") or "1"),
+                    "payload_snapshot": payload_snapshot,
+                }
+        return None
 
     async def _create_single_post(
         self,
@@ -502,8 +648,10 @@ class FejiAdminClient:
         candidate_slug = base_slug[:FEJI_ADMIN_MAX_SLUG_LEN].strip("-") or "story"
         active_csrf = csrf
         last_err = ""
+        transient_retries = 0
+        slug_retries = 0
 
-        for attempt in range(5):
+        for _attempt in range(8):
             payload: dict[str, Any] = {
                 "title": truncate_cms_text(title, FEJI_ADMIN_MAX_TITLE_LEN) or "Untitled Chapter",
                 "slug": candidate_slug,
@@ -529,14 +677,39 @@ class FejiAdminClient:
                     headers=self._api_headers(origin, active_csrf, json_body=True),
                 )
             except httpx.HTTPError as exc:
+                existing = await self._lookup_existing_post_by_slug(
+                    client, origin, active_csrf, candidate_slug, payload
+                )
+                if existing is not None:
+                    return existing, active_csrf
+                if transient_retries < len(FEJI_RETRY_BACKOFFS):
+                    await asyncio.sleep(FEJI_RETRY_BACKOFFS[transient_retries])
+                    transient_retries += 1
+                    continue
                 raise CmsApiError(
-                    f"Lỗi mạng / timeout khi gọi POST /admin/api/v1/posts (trạng thái ghi chưa rõ): {exc}",
+                    f"Lỗi mạng / timeout khi gọi POST /admin/api/v1/posts (trạng thái ghi chưa rõ): {format_http_error(exc)}",
                     uncertain=True,
                 ) from exc
 
-            if resp.status_code == 419 and attempt < 4:
+            if resp.status_code == 419:
                 active_csrf = await self._refresh_csrf(client, origin)
                 continue
+
+            if resp.status_code in TRANSIENT_RETRY_STATUSES:
+                existing = await self._lookup_existing_post_by_slug(
+                    client, origin, active_csrf, candidate_slug, payload
+                )
+                if existing is not None:
+                    return existing, active_csrf
+                if transient_retries < len(FEJI_RETRY_BACKOFFS):
+                    await asyncio.sleep(FEJI_RETRY_BACKOFFS[transient_retries])
+                    transient_retries += 1
+                    continue
+                raise CmsApiError(
+                    f"Feji /admin trả lỗi server HTTP {resp.status_code}: {resp.text[:240]}",
+                    status_code=resp.status_code,
+                    uncertain=True,
+                )
 
             if resp.status_code >= 500:
                 raise CmsApiError(
@@ -553,8 +726,9 @@ class FejiAdminClient:
 
             if resp.status_code >= 400:
                 last_err = _extract_api_error_message(resp)
-                if _is_slug_collision_error(resp.status_code, last_err) and attempt < 4:
-                    tag = str(attempt + 2) if attempt < 3 else secrets.token_hex(2)
+                if _is_slug_collision_error(resp.status_code, last_err) and slug_retries < 4:
+                    slug_retries += 1
+                    tag = str(slug_retries + 1) if slug_retries < 4 else secrets.token_hex(2)
                     candidate_slug = build_suffixed_slug(base_slug, tag)[:FEJI_ADMIN_MAX_SLUG_LEN].strip("-")
                     continue
                 raise CmsApiError(
@@ -699,7 +873,7 @@ class FejiAdminClient:
                         f"Không gắn được nút Next Chapter cho bài #{cur['postId']} (HTTP {put_resp.status_code})."
                     )
             except Exception as exc:
-                warnings.append(f"Lỗi gắn nút Next Chapter cho bài #{cur['postId']}: {exc}")
+                warnings.append(f"Lỗi gắn nút Next Chapter cho bài #{cur['postId']}: {format_http_error(exc)}")
 
         if warnings:
             return False, " | ".join(warnings[:3])
@@ -732,9 +906,9 @@ class FejiAdminClient:
         safe_tag_ids = [int(t) for t in (tag_ids or [])]
 
         async with httpx.AsyncClient(
-            timeout=60.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
+            timeout=FEJI_HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
         ) as client:
-            csrf = await feji_admin_login(client, origin, username, password)
+            csrf, origin = await feji_admin_login_with_origin(client, origin, username, password)
 
             # 1. Optional direct presigned upload via admin session (no bsu_ upload token required)
             url_overrides: dict[str, str] = {}
@@ -870,9 +1044,9 @@ class FejiAdminClient:
             check_indices = sorted(set(list(range(5)) + list(range(len(posts) - 3, len(posts)))))
 
         async with httpx.AsyncClient(
-            timeout=25.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
+            timeout=FEJI_HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
         ) as client:
-            csrf = await feji_admin_login(client, origin, username, password)
+            csrf, origin = await feji_admin_login_with_origin(client, origin, username, password)
             headers = self._api_headers(origin, csrf)
             sem = asyncio.Semaphore(4)
 
@@ -887,7 +1061,7 @@ class FejiAdminClient:
                             return pid, None, f"Dữ liệu bài #{pid} trả về không hợp lệ."
                         return pid, data, None
                     except Exception as exc:
-                        return pid, None, f"Lỗi kiểm tra bài #{pid}: {exc}"
+                        return pid, None, f"Lỗi kiểm tra bài #{pid}: {format_http_error(exc)}"
 
             fetched_by_idx: dict[int, dict[str, Any]] = {}
             valid_pairs: list[tuple[int, int]] = []
@@ -947,7 +1121,7 @@ class FejiAdminClient:
                                 f"Trang công khai Chương 1 ({first_link}) chưa hiển thị nút Next sang Chương 2 ('{ch2_slug}')."
                             )
                 except httpx.HTTPError as exc:
-                    errors.append(f"Không kiểm tra được link công khai {first_link}: {exc}")
+                    errors.append(f"Không kiểm tra được link công khai {first_link}: {format_http_error(exc)}")
 
         return len(errors) == 0, errors
 
@@ -963,9 +1137,9 @@ class FejiAdminClient:
         origin = normalize_feji_origin(site_url)
         deleted = 0
         async with httpx.AsyncClient(
-            timeout=25.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
+            timeout=FEJI_HTTP_TIMEOUT, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}
         ) as client:
-            csrf = await feji_admin_login(client, origin, username, password)
+            csrf, origin = await feji_admin_login_with_origin(client, origin, username, password)
             headers = self._api_headers(origin, csrf)
             for pid in post_ids:
                 try:

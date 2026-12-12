@@ -303,6 +303,64 @@ export function CmsConfigModal({
                   }
                   className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
                 />
+                {(() => {
+                  const lowUrl = apiBaseUrl.trim().toLowerCase();
+                  if (!lowUrl) return null;
+                  if (lowUrl.includes(".feji.io") && cmsProvider !== "feji") {
+                    return (
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        <span>
+                          URL <strong>.feji.io</strong> thuộc nền tảng <strong>Feji</strong>, không phải TTC CMS.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCmsProvider("feji");
+                            setFejiAuthMode("login");
+                            setApiBaseUrl(apiBaseUrl.trim().replace(/^http:\/\//i, "https://").replace(/\/+$/, ""));
+                          }}
+                          className="rounded bg-amber-500/25 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/40"
+                        >
+                          Chuyển sang Feji /admin
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (lowUrl.includes("cms.ttcnetwork.site") && cmsProvider !== "ttc_studio") {
+                    return (
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        <span>
+                          URL <strong>cms.ttcnetwork.site</strong> thuộc <strong>Cổng TTC Studio</strong>.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCmsProvider("ttc_studio");
+                            setApiBaseUrl("https://cms.ttcnetwork.site");
+                          }}
+                          className="rounded bg-amber-500/25 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/40"
+                        >
+                          Chuyển sang TTC Studio
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (lowUrl.startsWith("http://")) {
+                    return (
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                        <span>Nên dùng <strong>https://</strong> để tránh lỗi redirect mất phiên đăng nhập.</span>
+                        <button
+                          type="button"
+                          onClick={() => setApiBaseUrl(apiBaseUrl.trim().replace(/^http:\/\//i, "https://"))}
+                          className="rounded bg-amber-500/25 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/40"
+                        >
+                          Đổi sang https://
+                        </button>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
               <div>
                 <label className="block text-xs font-medium text-zinc-300">

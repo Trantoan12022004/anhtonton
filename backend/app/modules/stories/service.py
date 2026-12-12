@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.error_guidance import is_user_cancelled_message
 from app.core.security import decrypt_secret, encrypt_secret, mask_secret
 from app.modules.stories.cms_client import (
     CMS_MAX_FIELD_LEN,
@@ -313,9 +314,10 @@ async def connect_cms_metadata(
         ]
         selected_site_id = meta.get("selected_site_id") or cfg.cms_target_site_id
         if selected_site_id:
-            if not cfg.cms_target_site_id:
+            valid_ids = {s.id for s in sites_out}
+            if not cfg.cms_target_site_id or (valid_ids and cfg.cms_target_site_id not in valid_ids):
                 cfg.cms_target_site_id = str(selected_site_id)
-            matched = next((s for s in sites_out if s.id == str(selected_site_id)), None)
+            matched = next((s for s in sites_out if s.id == str(cfg.cms_target_site_id or selected_site_id)), None)
             if matched and matched.domain:
                 cfg.website_domain = matched.domain
             db.commit()
@@ -572,6 +574,12 @@ def create_site_issue(db: Session, payload: StorySiteIssueCreate) -> StorySiteIs
             if scraped_chapters is None:
                 scraped_chapters = story.total_chapters
             error_message = error_message or story.error_message
+
+    if is_user_cancelled_message(error_message):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tiến trình này do người dùng chủ động dừng/hủy, không phải lỗi hệ thống nên không cần gửi báo lỗi.",
+        )
 
     if not url:
         raise HTTPException(
@@ -862,6 +870,12 @@ async def report_site_issue_to_sheet(
                 scraped_chapters = story.total_chapters
             error_message = error_message or story.error_message
 
+    if is_user_cancelled_message(error_message):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tiến trình này do người dùng chủ động dừng/hủy, không phải lỗi hệ thống nên không cần gửi báo lỗi.",
+        )
+
     if not url:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1151,9 +1165,9 @@ async def run_scrape_job_by_id(
         with session_factory() as db:
             st = db.execute(select(ScrapedStory).where(ScrapedStory.id == story_id)).scalar_one_or_none()
             if st is not None:
-                st.status = "failed"
-                st.error_message = "Người dùng đã dừng tiến trình cào."
-                st.progress_message = "Đã hủy."
+                st.status = "cancelled"
+                st.error_message = None
+                st.progress_message = "Đã dừng tiến trình cào theo yêu cầu người dùng."
                 db.commit()
     except (StoryFetchError, Exception) as exc:
         with session_factory() as db:
@@ -1388,19 +1402,24 @@ async def _publish_via_ttc_studio(
     db.commit()
 
     try:
+        publish_kwargs: dict[str, Any] = {
+            "domain_id": domain_id,
+            "story_title": desired_title,
+            "chapters": chapters_dicts,
+            "category_id": category_id,
+            "author_name": author,
+            "status_value": pub_status,
+            "chapter_mode": chapter_mode,
+            "cover_local_path": story.cover_local_path,
+            "cover_image_url": story.cover_image_url,
+        }
+        if isinstance(ttc_studio_client, TtcStudioClient):
+            publish_kwargs["verify_inline"] = True
         res = await ttc_studio_client.publish_story(
             cfg.api_base_url,
             cfg.cms_login_email,
             password,
-            domain_id=domain_id,
-            story_title=desired_title,
-            chapters=chapters_dicts,
-            category_id=category_id,
-            author_name=author,
-            status_value=pub_status,
-            chapter_mode=chapter_mode,
-            cover_local_path=story.cover_local_path,
-            cover_image_url=story.cover_image_url,
+            **publish_kwargs,
         )
     except CmsApiError as exc:
         story.status = "uncertain" if exc.uncertain else "ready"
@@ -1420,13 +1439,14 @@ async def _publish_via_ttc_studio(
     first_url = res.get("first_chapter_url")
     first_id = int(created_posts[0]["postId"]) if created_posts and created_posts[0].get("postId") else None
     first_slug = str(created_posts[0].get("slug") or "") if created_posts else ""
+    effective_domain_id = str(res.get("resolved_domain_id") or domain_id)
     if res.get("target_host") and not cfg.website_domain:
         cfg.website_domain = str(res["target_host"])
 
     pub_record: dict[str, Any] = {
         "provider": "ttc_studio",
         "api_base_url": cfg.api_base_url,
-        "target_site_id": domain_id,
+        "target_site_id": effective_domain_id,
         "target_host": res.get("target_host") or cfg.website_domain,
         "publish_status": pub_status,
         "chapter_mode": chapter_mode,
@@ -1452,15 +1472,19 @@ async def _publish_via_ttc_studio(
     db.commit()
 
     expect_linked = len(created_posts) >= 2 and chapter_mode != "single_post"
-    ok, v_errors = await ttc_studio_client.verify_articles(
-        cfg.api_base_url,
-        cfg.cms_login_email,
-        password,
-        domain_id=domain_id,
-        posts=created_posts,
-        expect_published=(pub_status != "draft"),
-        expect_linked=expect_linked,
-    )
+    if "inline_verified" in res:
+        ok = bool(res.get("inline_verified"))
+        v_errors = list(res.get("inline_verify_errors") or [])
+    else:
+        ok, v_errors = await ttc_studio_client.verify_articles(
+            cfg.api_base_url,
+            cfg.cms_login_email,
+            password,
+            domain_id=effective_domain_id,
+            posts=created_posts,
+            expect_published=(pub_status != "draft"),
+            expect_linked=expect_linked,
+        )
     if res.get("link_warning"):
         v_errors.append(str(res["link_warning"]))
     if expect_linked and not res.get("linked_chapters"):

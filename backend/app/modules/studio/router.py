@@ -4,13 +4,15 @@ from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile,
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.core.config import set_electron_bridge_credentials
 from app.core.database import get_db
 from app.modules.content.schemas import ContentBundleExportResponse
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
-from app.modules.studio import auto_pipeline, pipeline, service
+from app.modules.studio import auto_pipeline, job_guard, pipeline, service
 from app.modules.studio.schemas import (
+    ActiveStudioJobOut,
     AutoPipelineBundleExportRequest,
     AutoPipelineCreateRequest,
     AutoPipelineItemOut,
@@ -21,6 +23,8 @@ from app.modules.studio.schemas import (
     BatchRenderJobOut,
     CapcutScanResultOut,
     ColorFilterOut,
+    CommentScanOut,
+    ElectronBridgeRegisterRequest,
     IconAssetOut,
     OutroAssetOut,
     PresetTestRenderOut,
@@ -464,6 +468,32 @@ async def post_resume_auto_pipeline_item(
         fetcher=fetcher,
         cms_client=cms_client,
     )
+
+
+@router.get("/jobs/active", response_model=ActiveStudioJobOut)
+def get_active_job_status(db: Session = Depends(get_db)) -> ActiveStudioJobOut:
+    info = job_guard.get_active_studio_job(db)
+    if info is None:
+        return ActiveStudioJobOut(active=False)
+    return ActiveStudioJobOut(**info)
+
+
+@router.post("/internal/electron-bridge", status_code=status.HTTP_204_NO_CONTENT)
+def post_register_electron_bridge(payload: ElectronBridgeRegisterRequest) -> Response:
+    set_electron_bridge_credentials(payload.url, payload.token)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/jobs/auto-pipeline/items/{item_id}/scan-comment",
+    response_model=CommentScanOut,
+)
+async def post_scan_auto_pipeline_item_comments(
+    item_id: int,
+    db: Session = Depends(get_db),
+) -> CommentScanOut:
+    data = await auto_pipeline.scan_auto_item_comments(db, item_id)
+    return CommentScanOut(**data)
 
 
 @router.delete("/jobs/auto-pipeline/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
