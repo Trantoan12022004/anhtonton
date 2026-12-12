@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.error_guidance import format_user_actionable_error, looks_like_story_article_url
 from app.modules.media.downloader import (
     VideoDownloadError,
     VideoDownloader,
@@ -582,6 +583,14 @@ def create_download_job(db: Session, payload: DownloadCreateRequest) -> MediaDow
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Link không hợp lệ (phải bắt đầu bằng http:// hoặc https://): {url}",
+            )
+        if looks_like_story_article_url(url):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=format_user_actionable_error(
+                    f"Link '{url}' là trang bài viết/truyện, không phải link video",
+                    "Nếu bạn muốn cào truyện hãy dùng tab 'Cào & Đăng Truyện'; còn ở mục Tải video hãy dán link Facebook Reels / video.",
+                ),
             )
 
     naming_mode = payload.naming_mode or settings_row.default_naming_mode

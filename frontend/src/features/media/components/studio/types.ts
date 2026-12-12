@@ -342,3 +342,22 @@ export interface AutoPipelineJob {
   updated_at: string;
   items: AutoPipelineItem[];
 }
+
+export interface ActiveStudioJob {
+  active: boolean;
+  job_type: "auto" | "batch" | null;
+  job_id: number | null;
+  batch_slug: string | null;
+  status: string | null;
+  label: string | null;
+}
+
+export interface CommentScanResult {
+  found: boolean;
+  story_url: string | null;
+  source: string | null;
+  comment_excerpt: string | null;
+  fb_logged_in: boolean | null;
+  message: string;
+  item: AutoPipelineItem;
+}

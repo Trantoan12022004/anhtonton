@@ -1,10 +1,12 @@
 import { apiDelete, apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../../../shared/api/client";
 import type {
+  ActiveStudioJob,
   AutoPipelineItem,
   AutoPipelineJob,
   BatchRenderJob,
   CapcutScanResult,
   ColorFilterItem,
+  CommentScanResult,
   IconAssetItem,
   OutroAssetItem,
   PresetTestRenderResult,
@@ -324,4 +326,16 @@ export function resumeAutoPipelineItem(
 
 export function deleteAutoPipelineJob(jobId: number): Promise<void> {
   return apiDelete(`/studio/jobs/auto-pipeline/${jobId}`);
+}
+
+export function fetchActiveStudioJob(): Promise<ActiveStudioJob> {
+  return apiGet<ActiveStudioJob>("/studio/jobs/active");
+}
+
+export function scanAutoPipelineItemComments(itemId: number): Promise<CommentScanResult> {
+  return apiPost<CommentScanResult>(`/studio/jobs/auto-pipeline/items/${itemId}/scan-comment`, {});
+}
+
+export function registerElectronBridge(url: string, token: string): Promise<void> {
+  return apiPost<void>("/studio/internal/electron-bridge", { url, token });
 }

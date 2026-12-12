@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from urllib.parse import quote
 import uuid
@@ -17,6 +18,10 @@ from app.modules.media.video_utils import (
 )
 from app.modules.studio import service as studio_service
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
+from app.modules.studio.job_guard import (
+    STUDIO_JOB_START_LOCK,
+    ensure_no_other_studio_job_running,
+)
 from app.modules.studio.lut_utils import slugify_filter
 from app.modules.studio.models import StudioBatchItem, StudioBatchJob, StudioPreset
 from app.modules.studio.render_engine import render_video_with_preset
@@ -28,8 +33,44 @@ from app.modules.studio.schemas import (
 from app.modules.studio.subtitle_engine import WordTiming, transcribe_video_to_words
 
 _batch_tasks: set[asyncio.Task] = set()
+_batch_tasks_by_id: dict[int, asyncio.Task] = {}
 # Live volatile progress for active items: item_id -> (progress_percent, progress_message)
 _live_item_progress: dict[int, tuple[float, str]] = {}
+
+
+def recover_orphaned_batch_jobs(db: Session, *, force_all: bool = False) -> int:
+    """Mark batch jobs stuck in queued/running without a live asyncio task as failed."""
+    stale_jobs = (
+        db.execute(select(StudioBatchJob).where(StudioBatchJob.status.in_(("queued", "running"))))
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    now = _utcnow()
+    for job in stale_jobs:
+        live_task = _batch_tasks_by_id.get(job.id)
+        if not force_all and live_task is not None and not live_task.done():
+            continue
+        items = (
+            db.execute(select(StudioBatchItem).where(StudioBatchItem.job_id == job.id))
+            .scalars()
+            .all()
+        )
+        for it in items:
+            if it.status in ("pending", "running"):
+                it.status = "failed"
+                it.progress_message = "Gián đoạn khi đóng ứng dụng."
+                it.error_message = it.error_message or "Tiến trình bị gián đoạn trước khi hoàn tất."
+                it.updated_at = now
+        job.completed_items = sum(1 for it in items if it.status == "completed")
+        job.failed_items = sum(1 for it in items if it.status == "failed")
+        job.status = "partial" if job.completed_items > 0 else "failed"
+        job.finished_at = now
+        job.updated_at = now
+        recovered += 1
+    if recovered:
+        db.commit()
+    return recovered
 
 
 def _utcnow() -> datetime:
@@ -248,6 +289,7 @@ async def _run_batch_job(
                     preset = studio_service.get_preset_or_404(db, item.preset_id)
                     preset_name = preset.name
                     spec = studio_service.build_render_spec_from_preset(db, preset)
+                    spec.x264_threads = max(2, min(4, (os.cpu_count() or 4) // max(1, max_conc)))
 
                 async with reserved_lock:
                     out_stem = generate_dated_random_video_stem(
@@ -431,45 +473,56 @@ async def start_batch_render_job(
     out_dir = (get_settings().resolved_studio_outputs_dir / batch_slug).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    job = StudioBatchJob(
-        batch_slug=batch_slug,
-        status="queued",
-        total_items=len(unique_videos) * len(presets),
-        completed_items=0,
-        failed_items=0,
-        output_dir=str(out_dir),
-        max_concurrency=effective_concurrency,
-        project_id=payload.project_id,
-    )
-    db.add(job)
-    db.flush()
+    with STUDIO_JOB_START_LOCK:
+        ensure_no_other_studio_job_running(db)
 
-    for vpath in unique_videos:
-        for preset in presets:
-            db.add(
-                StudioBatchItem(
-                    job_id=job.id,
-                    source_video_path=str(vpath),
-                    source_video_name=vpath.name,
-                    preset_id=preset.id,
-                    preset_name=preset.name,
-                    status="pending",
-                    progress_percent=0.0,
-                    progress_message="Đang chờ lượt render...",
+        job = StudioBatchJob(
+            batch_slug=batch_slug,
+            status="queued",
+            total_items=len(unique_videos) * len(presets),
+            completed_items=0,
+            failed_items=0,
+            output_dir=str(out_dir),
+            max_concurrency=effective_concurrency,
+            project_id=payload.project_id,
+        )
+        db.add(job)
+        db.flush()
+
+        for vpath in unique_videos:
+            for preset in presets:
+                db.add(
+                    StudioBatchItem(
+                        job_id=job.id,
+                        source_video_path=str(vpath),
+                        source_video_name=vpath.name,
+                        preset_id=preset.id,
+                        preset_name=preset.name,
+                        status="pending",
+                        progress_percent=0.0,
+                        progress_message="Đang chờ lượt render...",
+                    )
                 )
-            )
 
-    db.commit()
-    db.refresh(job)
-    job_id = job.id
+        db.commit()
+        db.refresh(job)
+        job_id = job.id
 
-    if inline:
-        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
-        await _run_batch_job(job_id, session_factory=inline_factory)
-        db.expire_all()
-        return get_batch_job(db, job_id)
+        if not inline:
+            bg_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+            task = asyncio.create_task(_run_batch_job(job_id, session_factory=bg_factory))
+            _batch_tasks.add(task)
+            _batch_tasks_by_id[job_id] = task
 
-    task = asyncio.create_task(_run_batch_job(job_id))
-    _batch_tasks.add(task)
-    task.add_done_callback(_batch_tasks.discard)
-    return _serialize_batch_job(db, job)
+            def _cleanup_task(t: asyncio.Task) -> None:
+                _batch_tasks.discard(t)
+                if _batch_tasks_by_id.get(job_id) is t:
+                    _batch_tasks_by_id.pop(job_id, None)
+
+            task.add_done_callback(_cleanup_task)
+            return _serialize_batch_job(db, job)
+
+    inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+    await _run_batch_job(job_id, session_factory=inline_factory)
+    db.expire_all()
+    return get_batch_job(db, job_id)

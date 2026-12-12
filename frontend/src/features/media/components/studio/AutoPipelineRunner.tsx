@@ -17,6 +17,8 @@ import {
   FolderOpen,
   Link2,
   Loader2,
+  LogIn,
+  MessageSquare,
   Pause,
   PauseCircle,
   Play,
@@ -33,6 +35,10 @@ import { fetchLicenseStatus } from "../../../license/api";
 import { formatLimitLabel, TIER_BADGE_META, type LicenseTier } from "../../../license/types";
 import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { VideoPreviewModal, type VideoFileItem } from "../../../../shared/components/media";
+import {
+  classifyErrorForUi,
+  looksLikeStoryArticleUrl,
+} from "../../../../shared/utils/errorGuidance";
 import { fetchContentProjects } from "../../../content/api";
 import {
   createStorySiteIssue,
@@ -49,13 +55,16 @@ import {
   deleteAutoPipelineJob,
   downloadAutoPipelineExcel,
   exportAutoPipelineBundle,
+  fetchActiveStudioJob,
   fetchAutoPipelineJobDetail,
   fetchAutoPipelineJobs,
   fetchStudioPresets,
   fetchStudioSettings,
   pauseAutoPipelineJob,
+  registerElectronBridge,
   resumeAutoPipelineItem,
   resumeAutoPipelineJob,
+  scanAutoPipelineItemComments,
   startAutoPipelineJob,
 } from "./api";
 import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./types";
@@ -121,6 +130,8 @@ export function AutoPipelineRunner({
   const [chapterUrlDrafts, setChapterUrlDrafts] = useState<Record<number, string>>({});
   const [expandedCaptions, setExpandedCaptions] = useState<Record<number, boolean>>({});
   const [resumingItemId, setResumingItemId] = useState<number | null>(null);
+  const [scanningCommentItemId, setScanningCommentItemId] = useState<number | null>(null);
+  const [fbLoggedIn, setFbLoggedIn] = useState<boolean | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [previewState, setPreviewState] = useState<{
@@ -132,6 +143,27 @@ export function AutoPipelineRunner({
 
   useEffect(() => {
     void getBackendBaseUrl().then(setBackendBaseUrl);
+
+    // Register local Electron bridge with backend (supports both dev & packaged mode)
+    if (window.desktopApi?.getElectronBridgeInfo) {
+      void window.desktopApi.getElectronBridgeInfo().then((info) => {
+        if (info?.url && info?.token) {
+          void registerElectronBridge(info.url, info.token).catch(() => undefined);
+        }
+      });
+    }
+
+    const refreshFbStatus = () => {
+      if (window.desktopApi?.getFacebookSessionStatus) {
+        void window.desktopApi
+          .getFacebookSessionStatus()
+          .then((st) => setFbLoggedIn(Boolean(st.logged_in)))
+          .catch(() => undefined);
+      }
+    };
+    refreshFbStatus();
+    window.addEventListener("focus", refreshFbStatus);
+    return () => window.removeEventListener("focus", refreshFbStatus);
   }, []);
 
   const storyConfigQuery = useQuery({
@@ -220,6 +252,14 @@ export function AutoPipelineRunner({
     queryFn: () => fetchAutoPipelineJobs(20),
   });
 
+  const activeStudioJobQuery = useQuery({
+    queryKey: ["studio-active-job"],
+    queryFn: fetchActiveStudioJob,
+    refetchInterval: (query) => (query.state.data?.active ? 2000 : 5000),
+  });
+  const anyStudioJobActive = Boolean(activeStudioJobQuery.data?.active);
+  const activeStudioJobLabel = activeStudioJobQuery.data?.label ?? null;
+
   const presets = presetsQuery.data ?? [];
   const jobs = jobsQuery.data ?? [];
 
@@ -277,6 +317,7 @@ export function AutoPipelineRunner({
       activeJob.status === "failed"
     ) {
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
       void queryClient.invalidateQueries({ queryKey: ["story-site-issues"] });
       if (activeJob.completed_items > 0) {
         void queryClient.invalidateQueries({ queryKey: ["content-items"] });
@@ -298,6 +339,11 @@ export function AutoPipelineRunner({
       .filter((l) => /^https?:\/\//i.test(l));
     return Array.from(new Set(lines));
   }, [reelsText]);
+
+  const suspiciousStoryUrls = useMemo(
+    () => parsedReelsUrls.filter((u) => looksLikeStoryArticleUrl(u)),
+    [parsedReelsUrls],
+  );
 
   const startMutation = useMutation({
     mutationFn: () => {
@@ -331,6 +377,7 @@ export function AutoPipelineRunner({
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
       void queryClient.invalidateQueries({ queryKey: ["license-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -340,6 +387,7 @@ export function AutoPipelineRunner({
     onSuccess: (updated) => {
       queryClient.setQueryData(["studio-auto-job", updated.id], updated);
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
       setBanner({
         tone: "ok",
         text:
@@ -360,6 +408,7 @@ export function AutoPipelineRunner({
     onSuccess: (updated) => {
       queryClient.setQueryData(["studio-auto-job", updated.id], updated);
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
       setBanner({
         tone: "ok",
         text: `Đã tiếp tục tiến trình '${updated.batch_slug}' từ trạng thái đã lưu (${updated.max_concurrency} luồng).`,
@@ -373,6 +422,7 @@ export function AutoPipelineRunner({
     onSuccess: (updated) => {
       queryClient.setQueryData(["studio-auto-job", updated.id], updated);
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
       void queryClient.invalidateQueries({ queryKey: ["content-items"] });
       void queryClient.invalidateQueries({ queryKey: ["content-sources"] });
       setBanner({
@@ -439,6 +489,31 @@ export function AutoPipelineRunner({
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
+
+  const handleScanCommentForItem = async (item: AutoPipelineItem) => {
+    setScanningCommentItemId(item.id);
+    try {
+      const res = await scanAutoPipelineItemComments(item.id);
+      if (res.found && res.story_url) {
+        setStoryUrlDrafts((prev) => ({ ...prev, [item.id]: res.story_url! }));
+        setBanner({ tone: "ok", text: res.message });
+      } else {
+        setBanner({ tone: "error", text: res.message });
+      }
+      if (typeof res.fb_logged_in === "boolean") {
+        setFbLoggedIn(res.fb_logged_in);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Không thể quét bình luận Facebook.",
+      });
+    } finally {
+      setScanningCommentItemId(null);
+    }
+  };
 
   const handleResumeWithStoryUrl = async (item: AutoPipelineItem) => {
     const url = (storyUrlDrafts[item.id] ?? item.story_url ?? "").trim();
@@ -611,6 +686,24 @@ export function AutoPipelineRunner({
           >
             CMS đích: {formatCmsTargetBadge(storyConfigQuery.data)}
           </span>
+          <button
+            type="button"
+            onClick={() =>
+              void openInApp(
+                "https://www.facebook.com",
+                "Đăng nhập Facebook (dùng để tự bắt link ở Comment & tải Reels)",
+              )
+            }
+            title="Đăng nhập Facebook 1 lần trong trình duyệt tích hợp để tự động quét link truyện ở comment và tải các Reels yêu cầu đăng nhập"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+              fbLoggedIn
+                ? "border-sky-500/45 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:bg-zinc-800"
+            }`}
+          >
+            <LogIn className="h-3.5 w-3.5 text-sky-400" />
+            {fbLoggedIn ? "Facebook: Đã đăng nhập" : "Đăng nhập Facebook"}
+          </button>
           {onOpenSiteIssues && (
             <button
               type="button"
@@ -795,6 +888,13 @@ export function AutoPipelineRunner({
             }
             className="w-full flex-1 rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-amber-500 focus:outline-none"
           />
+
+          {suspiciousStoryUrls.length > 0 && (
+            <div className="rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              <strong>Lưu ý kiểm tra lại link đầu vào:</strong> Phát hiện {suspiciousStoryUrls.length} đường dẫn giống <strong>link bài viết/truyện</strong> (không phải link video Reels):{" "}
+              <code className="break-all text-amber-100">{suspiciousStoryUrls[0]}</code>. Nếu chỉ muốn cào truyện hãy dùng tab <strong>Cào &amp; Đăng Truyện</strong>; còn ở Auto Pipeline hãy dán link Facebook Reels (<code>facebook.com/reel/...</code>).
+            </div>
+          )}
 
           <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
             <input
@@ -1050,8 +1150,18 @@ export function AutoPipelineRunner({
 
           <button
             type="button"
-            disabled={totalExpectedOutputs === 0 || startMutation.isPending}
+            disabled={
+              totalExpectedOutputs === 0 ||
+              startMutation.isPending ||
+              anyStudioJobActive ||
+              suspiciousStoryUrls.length > 0
+            }
             onClick={() => startMutation.mutate()}
+            title={
+              anyStudioJobActive && activeStudioJobLabel
+                ? `Đang có ${activeStudioJobLabel} chạy — chỉ cho phép 1 job chạy cùng lúc`
+                : undefined
+            }
             className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {startMutation.isPending ? (
@@ -1059,9 +1169,14 @@ export function AutoPipelineRunner({
             ) : (
               <Wand2 className="h-4 w-4" />
             )}
-            Bắt đầu Tự động hóa
+            {anyStudioJobActive ? "Đang có 1 job chạy (Chờ hoàn tất)" : "Bắt đầu Tự động hóa"}
           </button>
         </div>
+        {anyStudioJobActive && activeStudioJobLabel && (
+          <div className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+            Đang có <strong>{activeStudioJobLabel}</strong> hoạt động. Hệ thống chỉ cho phép chạy <strong>1 job cùng lúc</strong> để đảm bảo ổn định RAM và tránh lỗi quá tải CMS — vui lòng chờ hoàn tất, bấm Tạm dừng hoặc Hủy job đang chạy trước.
+          </div>
+        )}
       </div>
 
       {/* Live Progress & History */}
@@ -1233,7 +1348,7 @@ export function AutoPipelineRunner({
                   {activeJob.status === "paused" && (
                     <button
                       type="button"
-                      disabled={resumeJobMutation.isPending}
+                      disabled={resumeJobMutation.isPending || anyStudioJobActive}
                       onClick={() =>
                         resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: false })
                       }
@@ -1250,7 +1365,7 @@ export function AutoPipelineRunner({
                     activeJob.completed_items < activeJob.total_items && (
                       <button
                         type="button"
-                        disabled={resumeJobMutation.isPending}
+                        disabled={resumeJobMutation.isPending || anyStudioJobActive}
                         onClick={() =>
                           resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: true })
                         }
@@ -1425,11 +1540,12 @@ export function AutoPipelineRunner({
                         </div>
                         <div className="text-[11px] text-zinc-400">{item.progress_message}</div>
                         {item.error_message && (() => {
+                          const diag = classifyErrorForUi(item.error_message);
                           const isCmsErr =
                             (item.total_chapters !== null &&
                               item.total_chapters > 0 &&
                               !item.first_chapter_url) ||
-                            /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|post \/series|post \/posts|api token|đăng bài|publish/i.test(
+                            /\[lỗi đăng cms\]|cms|feji|ttc|teasy|http 401|http 403|http 422|http 500|http 502|post \/series|post \/posts|api token|đăng bài|publish/i.test(
                               item.error_message,
                             );
                           const cmsTargetDomain =
@@ -1439,49 +1555,73 @@ export function AutoPipelineRunner({
                               .split("/")[0] ||
                             null;
                           const reportTargetUrl = item.story_url || item.reels_url;
+                          const isUserOrResource =
+                            diag.category === "user_input" || diag.category === "resource";
                           return (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
-                              <span>
-                                <strong>Lỗi:</strong> {item.error_message}
-                              </span>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {reportTargetUrl && (
-                                  <button
-                                    type="button"
-                                    disabled={quickReportMutation.isPending}
-                                    onClick={() =>
-                                      quickReportMutation.mutate({
-                                        url: reportTargetUrl,
-                                        issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
-                                        cms_target_domain: isCmsErr ? cmsTargetDomain : null,
-                                        source_mode: "auto",
-                                        auto_item_id: item.id,
-                                        story_id: item.scraped_story_id,
-                                        story_title: item.story_title || item.reels_title,
-                                        scraped_chapters: item.total_chapters,
-                                        error_message: item.error_message,
-                                      })
-                                    }
-                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
-                                  >
-                                    <Wrench className="h-2.5 w-2.5" />
-                                    {quickReportMutation.isPending
-                                      ? "Đang gửi..."
-                                      : isCmsErr
-                                        ? "Báo cáo lỗi CMS"
-                                        : "Báo cáo lỗi cào"}
-                                  </button>
-                                )}
-                                {onOpenSiteIssues && (
-                                  <button
-                                    type="button"
-                                    onClick={onOpenSiteIssues}
-                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-800"
-                                  >
-                                    Tab Báo lỗi →
-                                  </button>
+                            <div
+                              className={`space-y-1.5 rounded-lg border px-2.5 py-2 text-[11px] ${
+                                isUserOrResource
+                                  ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
+                                  : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span>
+                                  <strong>
+                                    {diag.category === "user_input"
+                                      ? "Cần kiểm tra lại dữ liệu/cấu hình:"
+                                      : diag.category === "resource"
+                                        ? "Cảnh báo tài nguyên máy:"
+                                        : "Lỗi:"}
+                                  </strong>{" "}
+                                  {diag.summary}
+                                </span>
+                                {diag.isReportable && (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {reportTargetUrl && (
+                                      <button
+                                        type="button"
+                                        disabled={quickReportMutation.isPending}
+                                        onClick={() =>
+                                          quickReportMutation.mutate({
+                                            url: reportTargetUrl,
+                                            issue_type: isCmsErr ? "cms_publish_error" : "scrape_error",
+                                            cms_target_domain: isCmsErr ? cmsTargetDomain : null,
+                                            source_mode: "auto",
+                                            auto_item_id: item.id,
+                                            story_id: item.scraped_story_id,
+                                            story_title: item.story_title || item.reels_title,
+                                            scraped_chapters: item.total_chapters,
+                                            error_message: item.error_message,
+                                          })
+                                        }
+                                        className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-medium text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                                      >
+                                        <Wrench className="h-2.5 w-2.5" />
+                                        {quickReportMutation.isPending
+                                          ? "Đang gửi..."
+                                          : isCmsErr
+                                            ? "Báo cáo lỗi CMS"
+                                            : "Báo cáo lỗi cào"}
+                                      </button>
+                                    )}
+                                    {onOpenSiteIssues && (
+                                      <button
+                                        type="button"
+                                        onClick={onOpenSiteIssues}
+                                        className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-800"
+                                      >
+                                        Tab Báo lỗi →
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
+                              {diag.guidance && (
+                                <div className="rounded-md bg-black/25 px-2 py-1 text-[10.5px] text-amber-200">
+                                  <strong>Hướng dẫn kiểm tra:</strong> {diag.guidance}
+                                </div>
+                              )}
                             </div>
                           );
                         })()}
@@ -1607,19 +1747,38 @@ export function AutoPipelineRunner({
                                   placeholder="Dán link truyện (VD: https://...)"
                                   className="w-full rounded-lg border border-amber-500/50 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-white focus:border-amber-400 focus:outline-none"
                                 />
-                                <button
-                                  type="button"
-                                  disabled={isBusyItem || !storyDraft.trim()}
-                                  onClick={() => void handleResumeWithStoryUrl(item)}
-                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
-                                >
-                                  {resumingItemId === item.id ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <BookOpen className="h-3.5 w-3.5" />
+                                <div className="flex flex-col gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isBusyItem || !storyDraft.trim()}
+                                    onClick={() => void handleResumeWithStoryUrl(item)}
+                                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                                  >
+                                    {resumingItemId === item.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <BookOpen className="h-3.5 w-3.5" />
+                                    )}
+                                    {needsChapterInput ? "Cào lại từ Link này" : "Cào truyện & Chạy tiếp"}
+                                  </button>
+                                  {needsStoryInput && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusyItem || scanningCommentItemId === item.id}
+                                      onClick={() => void handleScanCommentForItem(item)}
+                                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                                    >
+                                      {scanningCommentItemId === item.id ? (
+                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      ) : (
+                                        <MessageSquare className="h-3.5 w-3.5" />
+                                      )}
+                                      {scanningCommentItemId === item.id
+                                        ? "Đang quét bình luận..."
+                                        : "Quét link ở Comment"}
+                                    </button>
                                   )}
-                                  {needsChapterInput ? "Cào lại từ Link này" : "Cào truyện & Chạy tiếp"}
-                                </button>
+                                </div>
                               </div>
                             ) : item.story_url ? (
                               <button

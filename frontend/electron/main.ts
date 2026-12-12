@@ -5,6 +5,13 @@ import net from "node:net";
 import path from "node:path";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell, WebContentsView } from "electron";
 import {
+  extractFacebookCommentLinkQueued,
+  getElectronBridgeInfo,
+  getFacebookSessionStatus,
+  startElectronBridgeServer,
+  stopElectronBridgeServer,
+} from "./fb-bridge";
+import {
   hasDownloadedUpdate,
   initAutoUpdater,
   installDownloadedUpdateOnQuit,
@@ -475,6 +482,13 @@ function registerIpcHandlers(): void {
     const err = await shell.openPath(normalized);
     return !err;
   });
+
+  // Facebook in-app browser session & comment link extraction IPC
+  ipcMain.handle("fb:get-session-status", () => getFacebookSessionStatus());
+  ipcMain.handle("fb:extract-comment-link", (_event, url: string, timeoutMs?: number) =>
+    extractFacebookCommentLinkQueued(url, timeoutMs),
+  );
+  ipcMain.handle("bridge:get-info", () => getElectronBridgeInfo());
 }
 
 function isPortAvailable(port: number): Promise<boolean> {
@@ -571,6 +585,7 @@ async function startPackagedBackend(): Promise<boolean> {
   const bundledFfmpeg = path.join(process.resourcesPath, "bin", "ffmpeg.exe");
   const bundledFfprobe = path.join(process.resourcesPath, "bin", "ffprobe.exe");
 
+  const bridge = getElectronBridgeInfo();
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     APP_ENV: "production",
@@ -583,6 +598,12 @@ async function startPackagedBackend(): Promise<boolean> {
     FFMPEG_PATH: fs.existsSync(bundledFfmpeg) ? bundledFfmpeg : "ffmpeg",
     FFPROBE_PATH: fs.existsSync(bundledFfprobe) ? bundledFfprobe : "ffprobe",
     LEGACY_LITE_USER_DATA_DIR: path.join(app.getPath("appData"), "anhtonton-frontend"),
+    ...(bridge
+      ? {
+          ELECTRON_BRIDGE_URL: bridge.url,
+          ELECTRON_BRIDGE_TOKEN: bridge.token,
+        }
+      : {}),
   };
 
   backendProcess = spawn(backendExe, [], {
@@ -644,6 +665,7 @@ function killBackendProcessTreeSync(): void {
 
 async function prepareForCleanShutdown(reason: "exit" | "update"): Promise<void> {
   stopAutoUpdaterTimers();
+  stopElectronBridgeServer();
   killBackendProcessTreeSync();
   if (reason === "update") {
     // Brief pause so Windows releases file locks inside resources/backend before NSIS overwrites files
@@ -665,6 +687,11 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    try {
+      await startElectronBridgeServer();
+    } catch {
+      // Non-fatal: backend still runs Tier-1 HTML/caption scanning without bridge
+    }
     registerIpcHandlers();
     initAutoUpdater({
       backendUrl: DEFAULT_BACKEND_URL,
