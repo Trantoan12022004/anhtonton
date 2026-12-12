@@ -214,6 +214,7 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
             default_top_views_limit=3,
             default_comment_enabled=True,
             default_comment_prefix="FULL STORY",
+            default_is_ai_generated=True,
             delay_min_seconds=60,
             delay_max_seconds=120,
             comment_delay_min_seconds=30,
@@ -256,6 +257,7 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         default_top_views_limit=s.default_top_views_limit,
         default_comment_enabled=s.default_comment_enabled,
         default_comment_prefix=s.default_comment_prefix,
+        default_is_ai_generated=bool(s.default_is_ai_generated),
         delay_min_seconds=s.delay_min_seconds,
         delay_max_seconds=s.delay_max_seconds,
         comment_delay_min_seconds=s.comment_delay_min_seconds,
@@ -285,6 +287,8 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.default_comment_enabled = payload.default_comment_enabled
     if payload.default_comment_prefix is not None:
         s.default_comment_prefix = payload.default_comment_prefix.strip() or "FULL STORY"
+    if payload.default_is_ai_generated is not None:
+        s.default_is_ai_generated = bool(payload.default_is_ai_generated)
     if payload.delay_min_seconds is not None:
         s.delay_min_seconds = payload.delay_min_seconds
     if payload.delay_max_seconds is not None:
@@ -1273,6 +1277,7 @@ def _serialize_campaign(
         cooldown_hours=camp.cooldown_hours,
         comment_enabled=bool(camp.comment_enabled),
         comment_prefix=camp.comment_prefix,
+        is_ai_generated=bool(camp.is_ai_generated),
         delay_min_seconds=camp.delay_min_seconds,
         delay_max_seconds=camp.delay_max_seconds,
         scheduled_at=_ensure_utc(camp.scheduled_at),
@@ -1526,6 +1531,7 @@ async def run_campaign_by_id(
     pub = publisher or get_reels_publisher()
     dl = downloader or get_video_downloader()
     supports_pub_progress = _supports_kwarg(pub.publish_reel, "on_progress")
+    supports_pub_ai_flag = _supports_kwarg(pub.publish_reel, "is_ai_generated")
     supports_cmt_progress = _supports_kwarg(pub.post_first_comment, "on_progress")
     rt = _get_runtime_state(campaign_id)
     _campaign_wake_events.setdefault(campaign_id, asyncio.Event())
@@ -1544,6 +1550,7 @@ async def run_campaign_by_id(
             cooldown_hours = float(camp.cooldown_hours)
             comment_enabled = bool(camp.comment_enabled)
             comment_prefix = camp.comment_prefix or "FULL STORY"
+            camp_is_ai_generated = bool(camp.is_ai_generated)
             delay_min = max(0, int(camp.delay_min_seconds))
             delay_max = max(delay_min, int(camp.delay_max_seconds))
             comment_delay_min = max(0, int(settings.comment_delay_min_seconds))
@@ -2045,18 +2052,18 @@ async def run_campaign_by_id(
 
                 pub_t0 = time.monotonic()
                 try:
+                    pub_kwargs: dict[str, Any] = {}
                     if supports_pub_progress:
-                        pub_res = await pub.publish_reel(
-                            cand_page_token,
-                            fb_page_id,
-                            video_path,
-                            caption_used,
-                            on_progress=_on_pub_progress,
-                        )
-                    else:
-                        pub_res = await pub.publish_reel(
-                            cand_page_token, fb_page_id, video_path, caption_used
-                        )
+                        pub_kwargs["on_progress"] = _on_pub_progress
+                    if supports_pub_ai_flag:
+                        pub_kwargs["is_ai_generated"] = camp_is_ai_generated
+                    pub_res = await pub.publish_reel(
+                        cand_page_token,
+                        fb_page_id,
+                        video_path,
+                        caption_used,
+                        **pub_kwargs,
+                    )
                     _update_publish_speed_estimate(file_size_bytes, time.monotonic() - pub_t0)
                     used_token_id = cand_token_id
                     used_token_name = cand_token_name
@@ -2593,6 +2600,11 @@ async def create_campaign(
         f"Auto Post{label_suffix} · {len(resolved_items)} Page ({datetime.now().strftime('%H:%M %d/%m')})"
     )
 
+    is_ai_gen = (
+        bool(payload.is_ai_generated)
+        if payload.is_ai_generated is not None
+        else bool(settings.default_is_ai_generated)
+    )
     camp = AutoPostCampaign(
         name=camp_name[:200],
         mode="normal",
@@ -2600,6 +2612,7 @@ async def create_campaign(
         cooldown_hours=cooldown_h,
         comment_enabled=payload.comment_enabled,
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        is_ai_generated=is_ai_gen,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
         scheduled_at=sched if is_scheduled else None,
@@ -2772,6 +2785,11 @@ async def create_single_repost(
     already_running = (not is_scheduled) and _has_running_campaign(db)
     initial_status = "scheduled" if is_scheduled else ("queued" if already_running else "running")
     mode_val = "top_views" if reel is not None else "repost"
+    is_ai_gen = (
+        bool(payload.is_ai_generated)
+        if payload.is_ai_generated is not None
+        else bool(settings.default_is_ai_generated)
+    )
 
     camp = AutoPostCampaign(
         name=f"Đăng lại · {page.name} · {ci.title[:80]}"[:200],
@@ -2780,6 +2798,7 @@ async def create_single_repost(
         cooldown_hours=cooldown_h,
         comment_enabled=payload.comment_enabled,
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        is_ai_generated=is_ai_gen,
         delay_min_seconds=0,
         delay_max_seconds=0,
         scheduled_at=sched if is_scheduled else None,
@@ -3029,6 +3048,11 @@ async def create_bulk_top_views_repost(
     already_running = (not is_scheduled) and _has_running_campaign(db)
     initial_status = "scheduled" if is_scheduled else ("queued" if already_running else "running")
     tg_suffix = f" · {tg.name}" if tg is not None else ""
+    is_ai_gen = (
+        bool(payload.is_ai_generated)
+        if payload.is_ai_generated is not None
+        else bool(settings.default_is_ai_generated)
+    )
 
     camp = AutoPostCampaign(
         name=f"Top View toàn bộ Page ({len(executable_items)} Page{tg_suffix})"[:200],
@@ -3037,6 +3061,7 @@ async def create_bulk_top_views_repost(
         cooldown_hours=cooldown_h,
         comment_enabled=payload.comment_enabled,
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
+        is_ai_generated=is_ai_gen,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
         scheduled_at=sched if is_scheduled else None,

@@ -11,6 +11,7 @@ import {
   Lock,
   MessageSquareText,
   Send,
+  Sparkles,
   Trophy,
   X,
 } from "lucide-react";
@@ -47,6 +48,7 @@ export function BulkTopViewRepostModal({
   );
   const [commentEnabled, setCommentEnabled] = useState(true);
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
+  const [isAiGenerated, setIsAiGenerated] = useState(true);
   const [scheduledLocal, setScheduledLocal] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -55,6 +57,7 @@ export function BulkTopViewRepostModal({
     if (!s) return;
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
+    setIsAiGenerated(s.default_is_ai_generated ?? true);
   }, [settingsQuery.data]);
 
   const effectivePageIds = scopeMode === "selected" ? initialPageIds : [];
@@ -85,6 +88,7 @@ export function BulkTopViewRepostModal({
         page_group_id: effectiveGroupId,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
     },
@@ -212,7 +216,17 @@ export function BulkTopViewRepostModal({
                 </span>
               )}
 
-              <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200">
+                  <input
+                    type="checkbox"
+                    checked={isAiGenerated}
+                    onChange={(e) => setIsAiGenerated(e.target.checked)}
+                    className="accent-fuchsia-500"
+                  />
+                  <Sparkles className="h-3 w-3 text-fuchsia-400" />
+                  Gắn nhãn AI (AI info)
+                </label>
                 <label className="inline-flex cursor-pointer items-center gap-1.5 text-zinc-200">
                   <input
                     type="checkbox"

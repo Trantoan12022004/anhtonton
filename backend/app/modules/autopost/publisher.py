@@ -86,7 +86,7 @@ class MetaReelsPublisher:
 
     def __init__(self, graph_version: str | None = None, timeout: float = 120.0) -> None:
         settings = get_settings()
-        self.graph_version = (graph_version or settings.meta_graph_api_version).strip()
+        self.graph_version = (graph_version or settings.meta_reels_graph_api_version).strip()
         self.base_url = f"https://graph.facebook.com/{self.graph_version}"
         self.rupload_base = f"https://rupload.facebook.com/video-upload/{self.graph_version}"
         self.timeout = timeout
@@ -151,6 +151,7 @@ class MetaReelsPublisher:
         video_path: Path,
         description: str,
         *,
+        is_ai_generated: bool = False,
         on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> PublishedReelResult:
         if not video_path.is_file():
@@ -251,16 +252,19 @@ class MetaReelsPublisher:
 
         # Phase 3: Finish & Publish Reel
         _emit("publishing", 88, 5.0, "Đang xuất bản Reels lên Fanpage...")
+        finish_payload: dict[str, str] = {
+            "upload_phase": "finish",
+            "video_id": video_id,
+            "video_state": "PUBLISHED",
+            "description": description or "",
+        }
+        if is_ai_generated:
+            finish_payload["is_ai_generated"] = "true"
         try:
             r_finish = await client.post(
                 f"{self.base_url}/{fb_page_id}/video_reels",
                 headers=auth_headers,
-                data={
-                    "upload_phase": "finish",
-                    "video_id": video_id,
-                    "video_state": "PUBLISHED",
-                    "description": description or "",
-                },
+                data=finish_payload,
             )
         except (httpx.TimeoutException, httpx.HTTPError) as exc:
             raise MetaGraphError(

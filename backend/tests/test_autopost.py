@@ -1653,3 +1653,158 @@ def test_autopost_proxy_settings_api_and_test_endpoint(tmp_path: Path, monkeypat
     finally:
         proxy_mod.reset_meta_proxy_runtime()
         app.dependency_overrides.clear()
+
+
+def test_reels_publisher_sends_is_ai_generated_flag_on_finish(tmp_path: Path) -> None:
+    import asyncio
+    from urllib.parse import parse_qs
+    import httpx
+    from app.modules.autopost.publisher import MetaReelsPublisher
+
+    default_pub = get_reels_publisher()
+    assert default_pub.graph_version == "v27.0"
+
+    video = tmp_path / "ai_reel.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42aireel")
+
+    finish_bodies: list[dict[str, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/1384650821408369/video_reels"):
+            body_str = request.content.decode("utf-8", errors="ignore")
+            parsed = parse_qs(body_str)
+            if parsed.get("upload_phase") == ["start"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "video_id": "999888777",
+                        "upload_url": "https://rupload.facebook.com/video-upload/v27.0/999888777",
+                    },
+                )
+            finish_bodies.append(parsed)
+            return httpx.Response(200, json={"success": True, "post_id": "122096280741570547"})
+        if "rupload.facebook.com" in url:
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404, json={"error": {"message": f"Unexpected URL {url}", "code": 404}})
+
+    async def run() -> None:
+        pub = MetaReelsPublisher()
+        assert pub.graph_version == "v27.0"
+        pub._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            await pub.publish_reel(
+                "ptok",
+                "1384650821408369",
+                video,
+                "AI tagged reel",
+                is_ai_generated=True,
+            )
+            await pub.publish_reel(
+                "ptok",
+                "1384650821408369",
+                video,
+                "Non-AI reel",
+                is_ai_generated=False,
+            )
+        finally:
+            await pub.aclose()
+
+    asyncio.run(run())
+    assert len(finish_bodies) == 2
+    assert finish_bodies[0].get("is_ai_generated") == ["true"]
+    assert "is_ai_generated" not in finish_bodies[1]
+
+
+def test_autopost_is_ai_generated_default_and_override(tmp_path: Path) -> None:
+    class AiAwareFakeReelsPublisher(FakeReelsPublisher):
+        async def publish_reel(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            video_path: Path,
+            description: str,
+            *,
+            is_ai_generated: bool = False,
+        ) -> PublishedReelResult:
+            res = await super().publish_reel(
+                page_access_token, fb_page_id, video_path, description
+            )
+            self.published_calls[-1]["is_ai_generated"] = is_ai_generated
+            return res
+
+    client, _TestingSession, _ = _build_client(tmp_path)
+    ai_pub = AiAwareFakeReelsPublisher()
+    app.dependency_overrides[get_reels_publisher] = lambda: ai_pub
+
+    try:
+        # 1. Default settings should have default_is_ai_generated=True
+        s_get = client.get("/api/v1/autopost/settings")
+        assert s_get.status_code == 200
+        assert s_get.json()["default_is_ai_generated"] is True
+
+        tg_id, _tok_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(client, tmp_path)
+
+        # 2. Campaign without explicit is_ai_generated inherits settings default (True)
+        r_camp1 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_camp1.status_code == 201, r_camp1.text
+        assert r_camp1.json()["is_ai_generated"] is True
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is True
+
+        # 3. Campaign with explicit is_ai_generated=False overrides default
+        r_camp2 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p2_id, "content_item_id": c2_id}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+                "is_ai_generated": False,
+            },
+        )
+        assert r_camp2.status_code == 201, r_camp2.text
+        assert r_camp2.json()["is_ai_generated"] is False
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is False
+
+        # 4. Updating settings default_is_ai_generated=False propagates to new campaigns
+        s_put = client.put(
+            "/api/v1/autopost/settings",
+            json={"default_is_ai_generated": False},
+        )
+        assert s_put.status_code == 200
+        assert s_put.json()["default_is_ai_generated"] is False
+
+        v3 = tmp_path / "video_3.mp4"
+        v3.write_bytes(b"\x00\x00\x00\x18ftypmp42video3")
+        c3 = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Truyện 3",
+                "video_path": str(v3),
+                "caption": "Caption 3",
+                "status": "ready",
+            },
+        )
+        assert c3.status_code == 201
+        r_camp3 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c3.json()["id"]}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_camp3.status_code == 201, r_camp3.text
+        assert r_camp3.json()["is_ai_generated"] is False
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is False
+    finally:
+        app.dependency_overrides.clear()

@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Sparkles,
   Trophy,
   Unlock,
   X,
@@ -67,6 +68,7 @@ export function TopViewRepostModal({
   const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [isAiGenerated, setIsAiGenerated] = useState<boolean>(true);
   const [captionOverride, setCaptionOverride] = useState<string>("");
   const [chapterUrlOverride, setChapterUrlOverride] = useState<string>("");
   const [scheduledLocal, setScheduledLocal] = useState<string>("");
@@ -79,6 +81,7 @@ export function TopViewRepostModal({
       }
       setCommentEnabled(settingsQuery.data.default_comment_enabled);
       setCommentPrefix(settingsQuery.data.default_comment_prefix || "FULL STORY");
+      setIsAiGenerated(settingsQuery.data.default_is_ai_generated ?? true);
     }
   }, [settingsQuery.data, initialReelId]);
 
@@ -178,6 +181,7 @@ export function TopViewRepostModal({
         first_chapter_url_override: chapterUrlOverride,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
     },
@@ -556,6 +560,16 @@ export function TopViewRepostModal({
                   />
                   <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
                   Tự động bình luận đầu tiên kèm Link Chương 1
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200">
+                  <input
+                    type="checkbox"
+                    checked={isAiGenerated}
+                    onChange={(e) => setIsAiGenerated(e.target.checked)}
+                    className="accent-fuchsia-500"
+                  />
+                  <Sparkles className="h-3 w-3 text-fuchsia-400" />
+                  Gắn nhãn AI (AI info)
                 </label>
               </div>
               {commentEnabled && (
