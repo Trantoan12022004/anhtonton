@@ -14,6 +14,33 @@ DEFAULT_ISSUE_TRACKER_SHEET_URL: str | None = "https://script.google.com/macros/
 DEFAULT_ISSUE_TRACKER_SHEET_SECRET: str | None = None
 
 _active_sync_media_dir: Path | None = None
+_runtime_electron_bridge_url: str | None = None
+_runtime_electron_bridge_token: str | None = None
+
+
+def set_electron_bridge_credentials(url: str | None, token: str | None) -> None:
+    """Register local Electron bridge endpoint & session token at runtime (used in dev/packaged mode)."""
+    global _runtime_electron_bridge_url, _runtime_electron_bridge_token
+    clean_url = (url or "").strip().rstrip("/")
+    clean_token = (token or "").strip()
+    if clean_url.startswith("http://127.0.0.1:") and clean_token:
+        _runtime_electron_bridge_url = clean_url
+        _runtime_electron_bridge_token = clean_token
+    else:
+        _runtime_electron_bridge_url = None
+        _runtime_electron_bridge_token = None
+
+
+def get_electron_bridge_credentials() -> tuple[str | None, str | None]:
+    """Return (bridge_url, bridge_token) from runtime registration or environment settings."""
+    if _runtime_electron_bridge_url and _runtime_electron_bridge_token:
+        return _runtime_electron_bridge_url, _runtime_electron_bridge_token
+    settings = get_settings()
+    env_url = (settings.electron_bridge_url or "").strip().rstrip("/")
+    env_tok = (settings.electron_bridge_token or "").strip()
+    if env_url.startswith("http://127.0.0.1:") and env_tok:
+        return env_url, env_tok
+    return None, None
 
 
 def set_active_sync_media_dir(path: Path | str | None) -> Path | None:
@@ -59,6 +86,8 @@ class Settings(BaseSettings):
     story_upload_api_url: str = "https://storage.igallery.blog/api/v1/files"
     issue_tracker_sheet_url: str | None = DEFAULT_ISSUE_TRACKER_SHEET_URL
     issue_tracker_sheet_secret: str | None = DEFAULT_ISSUE_TRACKER_SHEET_SECRET
+    electron_bridge_url: str | None = None
+    electron_bridge_token: str | None = None
     encryption_key: str | None = None
 
     def model_post_init(self, __context: object) -> None:

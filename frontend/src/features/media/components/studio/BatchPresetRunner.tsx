@@ -34,6 +34,7 @@ import {
 import {
   cancelBatchRenderJob,
   deleteBatchRenderJob,
+  fetchActiveStudioJob,
   fetchBatchRenderJobDetail,
   fetchBatchRenderJobs,
   fetchStudioPresets,
@@ -134,6 +135,14 @@ export function BatchPresetRunner({
     queryFn: () => fetchBatchRenderJobs(20),
   });
 
+  const activeStudioJobQuery = useQuery({
+    queryKey: ["studio-active-job"],
+    queryFn: fetchActiveStudioJob,
+    refetchInterval: (query) => (query.state.data?.active ? 2000 : 5000),
+  });
+  const anotherJobActive = Boolean(activeStudioJobQuery.data?.active);
+  const activeJobLabel = activeStudioJobQuery.data?.label ?? null;
+
   const jobs = jobsQuery.data ?? [];
 
   // Auto-select newest job on initial load if none selected
@@ -166,6 +175,7 @@ export function BatchPresetRunner({
         activeJob.status === "cancelled")
     ) {
       void queryClient.invalidateQueries({ queryKey: ["studio-batch-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
       void queryClient.invalidateQueries({ queryKey: ["content-items"] });
     }
   }, [activeJob?.status, activeJob?.completed_items, activeJob?.failed_items, queryClient]);
@@ -185,6 +195,7 @@ export function BatchPresetRunner({
         text: `Đã khởi chạy lô '${created.batch_slug}' gồm ${created.total_items} video (${selectedVideos.length} video × ${selectedPresetIds.length} preset). Kết quả sẽ tự động lưu vào Tab Content!`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-batch-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
     },
     onError: (err: Error) => {
       setBanner({ tone: "error", text: err.message });
@@ -213,6 +224,7 @@ export function BatchPresetRunner({
         setActiveJobId(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["studio-batch-jobs"] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-active-job"] });
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
@@ -760,8 +772,13 @@ export function BatchPresetRunner({
 
           <button
             type="button"
-            disabled={expectedOutputs === 0 || startBatchMutation.isPending}
+            disabled={expectedOutputs === 0 || startBatchMutation.isPending || anotherJobActive}
             onClick={() => startBatchMutation.mutate()}
+            title={
+              anotherJobActive && activeJobLabel
+                ? `Đang có ${activeJobLabel} chạy — chỉ cho phép 1 job chạy cùng lúc`
+                : undefined
+            }
             className="inline-flex items-center gap-2 rounded-xl bg-fuchsia-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-fuchsia-950/40 transition hover:bg-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {startBatchMutation.isPending ? (
@@ -769,11 +786,18 @@ export function BatchPresetRunner({
             ) : (
               <Play className="h-4 w-4 fill-current" />
             )}
-            {expectedOutputs > 0
-              ? `Bắt đầu Render ${expectedOutputs} video`
-              : "Chọn Video & Preset để bắt đầu"}
+            {anotherJobActive
+              ? "Đang có 1 job chạy (Chờ hoàn tất)"
+              : expectedOutputs > 0
+                ? `Bắt đầu Render ${expectedOutputs} video`
+                : "Chọn Video & Preset để bắt đầu"}
           </button>
         </div>
+        {anotherJobActive && activeJobLabel && (
+          <div className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+            Đang có <strong>{activeJobLabel}</strong> hoạt động. Hệ thống chỉ cho phép chạy <strong>1 job cùng lúc</strong> để tránh tràn RAM và lỗi CMS — hãy chờ xong, Tạm dừng hoặc Hủy tiến trình đang chạy trước.
+          </div>
+        )}
       </div>
 
       {/* Live Progress & Batch History */}

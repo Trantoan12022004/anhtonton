@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.core.error_guidance import TRANSIENT_RETRY_STATUSES, format_http_error
 from app.modules.stories.cms_client import (
     detect_image_mime_and_ext,
     looks_like_markup_or_text,
@@ -62,7 +63,13 @@ class StoryHttpFetcher:
                 ) as client:
                     resp = await client.get(url)
                 if resp.status_code >= 400:
-                    raise StoryFetchError(f"HTTP {resp.status_code} khi tải {url}")
+                    err = StoryFetchError(f"HTTP {resp.status_code} khi tải {url}")
+                    if resp.status_code in TRANSIENT_RETRY_STATUSES and attempt < retries:
+                        last_err = err
+                        if delay_seconds > 0:
+                            await asyncio.sleep(min(4.5, max(0.4, delay_seconds * (2 ** attempt))))
+                        continue
+                    raise err
                 html = resp.text
                 if CHALLENGE_PATTERNS.search(html[:4000]):
                     raise StoryFetchError(
@@ -74,10 +81,10 @@ class StoryHttpFetcher:
                 if "Cloudflare" in str(exc):
                     raise
             except httpx.HTTPError as exc:
-                last_err = StoryFetchError(f"Lỗi kết nối tới {url}: {exc}")
+                last_err = StoryFetchError(f"Lỗi kết nối tới {url}: {format_http_error(exc)}")
 
-            if attempt < retries:
-                await asyncio.sleep(max(0.2, delay_seconds * attempt))
+            if attempt < retries and delay_seconds > 0:
+                await asyncio.sleep(min(4.5, max(0.4, delay_seconds * (2 ** attempt))))
 
         raise last_err or StoryFetchError(f"Không thể tải HTML từ {url}")
 

@@ -3,13 +3,32 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
 from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from app.core.error_guidance import format_user_actionable_error
 from app.modules.media.video_utils import probe_video_metadata
+
+LOW_MEM_ENCODE_LOCK = threading.Lock()
+_FFMPEG_OOM_RE = re.compile(
+    r"(malloc\s+of\s+size\s+\d+\s+failed|cannot\s+allocate\s+memory|out\s+of\s+memory|memory\s+allocation\s+failed)",
+    re.IGNORECASE,
+)
+
+
+def _is_ffmpeg_oom_error(err_msg: str | None) -> bool:
+    return bool(_FFMPEG_OOM_RE.search(err_msg or ""))
+
+
+def _default_x264_threads(requested: int | None) -> int:
+    if requested is not None and requested > 0:
+        return max(1, min(int(requested), 8))
+    cpus = os.cpu_count() or 4
+    return max(2, min(6, cpus // 2))
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
 from app.modules.studio.lut_utils import escape_ffmpeg_filter_path
 from app.modules.studio.schemas import (
@@ -49,6 +68,7 @@ class RenderPresetSpec:
     realesrgan_bin_path: str | None = None
     use_nvenc: bool = True
     max_duration_seconds: float | None = None
+    x264_threads: int | None = None
 
 
 @dataclass
@@ -924,11 +944,35 @@ def render_video_with_preset(
 
         main_target_path = (tmp_dir / "main_rendered.mp4") if has_outro else output_video
 
-        def _run_encode_with_progress(codec: str) -> tuple[int, str]:
+        x264_threads_val = _default_x264_threads(spec.x264_threads)
+
+        def _run_encode_with_progress(codec: str, *, low_mem: bool = False) -> tuple[int, str]:
             if codec == "h264_nvenc":
                 v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(cq_val), "-b:v", "0"]
+            elif low_mem:
+                v_args = [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "superfast",
+                    "-crf",
+                    str(cq_val),
+                    "-threads",
+                    "2",
+                    "-x264-params",
+                    "rc-lookahead=10:ref=1:bframes=2:sync-lookahead=4",
+                ]
             else:
-                v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(cq_val)]
+                v_args = [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    str(cq_val),
+                    "-threads",
+                    str(x264_threads_val),
+                ]
             cmd = [
                 ffmpeg_path,
                 "-y",
@@ -952,7 +996,8 @@ def render_video_with_preset(
                 str(main_target_path),
             ]
             _check_cancelled()
-            _emit(enc_start, f"Đang xuất video chính ({codec})...")
+            mode_label = f"{codec} · tiết kiệm RAM" if low_mem else codec
+            _emit(enc_start, f"Đang xuất video chính ({mode_label})...")
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -979,7 +1024,7 @@ def render_video_with_preset(
                                 pct = enc_start + enc_span * frac
                                 if pct - last_pct >= 1.0 or frac >= 0.99:
                                     last_pct = pct
-                                    _emit(pct, f"Đang xuất video ({codec}) — {int(round(pct))}%")
+                                    _emit(pct, f"Đang xuất video ({mode_label}) — {int(round(pct))}%")
                         elif line == "progress=end":
                             _emit(enc_start + enc_span, "Hoàn tất video chính...")
                 _, stderr_txt = proc.communicate(timeout=120)
@@ -999,7 +1044,22 @@ def render_video_with_preset(
         else:
             rc, err_msg = _run_encode_with_progress("libx264")
 
+        if (rc != 0 or not main_target_path.is_file()) and _is_ffmpeg_oom_error(err_msg):
+            with LOW_MEM_ENCODE_LOCK:
+                _check_cancelled()
+                _emit(enc_start, "RAM hệ thống đang đầy — thử xuất lại ở chế độ tiết kiệm bộ nhớ...")
+                rc, err_msg = _run_encode_with_progress("libx264", low_mem=True)
+                if rc == 0:
+                    encoder_used = "libx264"
+
         if rc != 0 or not main_target_path.is_file():
+            if _is_ffmpeg_oom_error(err_msg):
+                raise RuntimeError(
+                    format_user_actionable_error(
+                        "Máy tính không đủ RAM trống để xuất video (lỗi bộ nhớ x264)",
+                        "Giảm số luồng song song xuống 1–2 luồng, đóng bớt các ứng dụng tốn RAM (Chrome, CapCut...) rồi bấm Chạy lại.",
+                    )
+                )
             raise RuntimeError(f"FFmpeg render video thất bại: {err_msg or 'lỗi không xác định'}")
 
         # Step 5: Append Outro video to the end (normalizing resolution, fps, and audio tracks)
@@ -1038,11 +1098,33 @@ def render_video_with_preset(
             concat_parts.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][ac]")
             concat_graph = ";".join(concat_parts)
 
-            def _run_concat(codec: str) -> tuple[int, str]:
+            def _run_concat(codec: str, *, low_mem: bool = False) -> tuple[int, str]:
                 if codec == "h264_nvenc":
                     v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(cq_val), "-b:v", "0"]
+                elif low_mem:
+                    v_args = [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "superfast",
+                        "-crf",
+                        str(cq_val),
+                        "-threads",
+                        "2",
+                        "-x264-params",
+                        "rc-lookahead=10:ref=1:bframes=2:sync-lookahead=4",
+                    ]
                 else:
-                    v_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(cq_val)]
+                    v_args = [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        str(cq_val),
+                        "-threads",
+                        str(x264_threads_val),
+                    ]
                 c_cmd = [
                     ffmpeg_path,
                     "-y",
@@ -1113,7 +1195,21 @@ def render_video_with_preset(
                 c_rc, c_err = _run_concat("libx264")
                 if c_rc == 0:
                     encoder_used = "libx264"
+            if (c_rc != 0 or not output_video.is_file()) and _is_ffmpeg_oom_error(c_err):
+                with LOW_MEM_ENCODE_LOCK:
+                    _check_cancelled()
+                    _emit(outro_start, "RAM hệ thống đang đầy — thử ghép Outro ở chế độ tiết kiệm bộ nhớ...")
+                    c_rc, c_err = _run_concat("libx264", low_mem=True)
+                    if c_rc == 0:
+                        encoder_used = "libx264"
             if c_rc != 0 or not output_video.is_file():
+                if _is_ffmpeg_oom_error(c_err):
+                    raise RuntimeError(
+                        format_user_actionable_error(
+                            "Máy tính không đủ RAM trống để ghép video Outro (lỗi bộ nhớ x264)",
+                            "Giảm số luồng song song xuống 1–2 luồng, đóng bớt các ứng dụng tốn RAM rồi bấm Chạy lại.",
+                        )
+                    )
                 raise RuntimeError(f"FFmpeg ghép video Outro thất bại: {c_err or 'lỗi không xác định'}")
 
     _emit(100.0, "Render hoàn tất!")
