@@ -31,6 +31,21 @@ contextBridge.exposeInMainWorld("desktopApi", {
     ipcRenderer.invoke("fs:reveal-in-explorer", localPath),
   openLocalFolder: (localPath: string): Promise<boolean> =>
     ipcRenderer.invoke("fs:open-local-folder", localPath),
+  getFacebookSessionStatus: (): Promise<{ logged_in: boolean; cookie_count: number }> =>
+    ipcRenderer.invoke("fb:get-session-status"),
+  extractFacebookCommentLink: (
+    url: string,
+    timeoutMs?: number,
+  ): Promise<{
+    ok: boolean;
+    story_url: string | null;
+    comment_excerpt: string | null;
+    logged_in: boolean;
+    comments_scanned: number;
+    error?: string;
+  }> => ipcRenderer.invoke("fb:extract-comment-link", url, timeoutMs),
+  getElectronBridgeInfo: (): Promise<{ url: string; token: string } | null> =>
+    ipcRenderer.invoke("bridge:get-info"),
 
   // Auto-updater IPC
   getUpdateStatus: (): Promise<UpdaterStatus> => ipcRenderer.invoke("updater:get-status"),

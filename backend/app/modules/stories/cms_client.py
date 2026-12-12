@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import get_settings
+from app.core.error_guidance import format_http_error
 from app.modules.stories.parsers import format_cms_chapter_marker, slugify
 
 CMS_MAX_FIELD_LEN = 255
@@ -52,16 +53,85 @@ def looks_like_markup_or_text(raw_bytes: bytes) -> bool:
     return head.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<svg", b"<?xml"))
 
 
+def prepare_upload_image_bytes(
+    raw_bytes: bytes,
+    *,
+    stem: str = "cover",
+    original_name: str | None = None,
+    original_suffix: str = "",
+    max_bytes: int = CMS_MAX_COVER_IMAGE_BYTES,
+    force_jpeg: bool = False,
+) -> tuple[str, bytes, str] | None:
+    """Return (filename, bytes, mime_type) guaranteed to be a valid web image within max_bytes, or None."""
+    if not raw_bytes or looks_like_markup_or_text(raw_bytes):
+        return None
+
+    clean_stem = (stem or "cover").strip() or "cover"
+    detected = detect_image_mime_and_ext(raw_bytes)
+    if (
+        not force_jpeg
+        and detected is not None
+        and len(raw_bytes) <= max_bytes
+    ):
+        mime, ext = detected
+        suffix_info = _SUPPORTED_WEB_IMAGE_EXTS.get(original_suffix.lower())
+        upload_name = (
+            original_name
+            if original_name and suffix_info and suffix_info[0] == mime
+            else f"{clean_stem}{ext}"
+        )
+        return (upload_name, raw_bytes, mime)
+
+    if force_jpeg and detected == ("image/jpeg", ".jpg") and len(raw_bytes) <= max_bytes:
+        return (f"{clean_stem}.jpg", raw_bytes, "image/jpeg")
+
+    # Unsupported format (e.g. AVIF/BMP/TIFF), forced JPEG re-encode, or oversized (> max_bytes)
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            if not force_jpeg and has_alpha and len(raw_bytes) <= max_bytes:
+                out_png = io.BytesIO()
+                img.convert("RGBA").save(out_png, format="PNG", optimize=True)
+                converted_png = out_png.getvalue()
+                if len(converted_png) <= max_bytes:
+                    return (f"{clean_stem}.png", converted_png, "image/png")
+
+            rgb_img = img.convert("RGB")
+            for quality in (88, 78, 68):
+                out_jpg = io.BytesIO()
+                rgb_img.save(out_jpg, format="JPEG", quality=quality, optimize=True)
+                converted_jpg = out_jpg.getvalue()
+                if len(converted_jpg) <= max_bytes:
+                    return (f"{clean_stem}.jpg", converted_jpg, "image/jpeg")
+
+            rgb_img.thumbnail((2048, 2048))
+            out_jpg = io.BytesIO()
+            rgb_img.save(out_jpg, format="JPEG", quality=80, optimize=True)
+            converted_jpg = out_jpg.getvalue()
+            if len(converted_jpg) <= max_bytes:
+                return (f"{clean_stem}.jpg", converted_jpg, "image/jpeg")
+    except Exception:
+        return None
+    return None
+
+
 def prepare_upload_image(
     local_path: str | Path | None,
     *,
     max_bytes: int = CMS_MAX_COVER_IMAGE_BYTES,
+    force_jpeg: bool = False,
 ) -> tuple[str, bytes, str] | None:
     """Return (filename, bytes, mime_type) guaranteed to be JPEG/PNG/WebP/GIF within max_bytes, or None.
 
     - Sniffs real format via magic bytes so .webp always sends 'image/webp' (even on Windows)
       and mismatched extensions (e.g. WebP bytes saved as .jpg) get matching filename & MIME.
     - Converts other Pillow-readable formats (e.g. AVIF/BMP/TIFF) or oversized images to JPEG/PNG.
+    - When force_jpeg=True, always outputs standard JPEG (fallback for CMS endpoints rejecting WebP/GIF).
     - Returns None for missing, empty, HTML error pages, or unreadable files so callers can fall back.
     """
     if not local_path:
@@ -73,50 +143,14 @@ def prepare_upload_image(
         raw_bytes = path.read_bytes()
     except OSError:
         return None
-    if not raw_bytes or looks_like_markup_or_text(raw_bytes):
-        return None
-
-    stem = path.stem or "cover"
-    detected = detect_image_mime_and_ext(raw_bytes)
-    if detected is not None and len(raw_bytes) <= max_bytes:
-        mime, ext = detected
-        suffix_info = _SUPPORTED_WEB_IMAGE_EXTS.get(path.suffix.lower())
-        upload_name = path.name if suffix_info and suffix_info[0] == mime else f"{stem}{ext}"
-        return (upload_name, raw_bytes, mime)
-
-    # Unsupported format (e.g. AVIF/BMP/TIFF) or oversized (> max_bytes): attempt Pillow conversion
-    try:
-        from PIL import Image
-    except ImportError:
-        return None
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
-            if has_alpha and len(raw_bytes) <= max_bytes:
-                out_png = io.BytesIO()
-                img.convert("RGBA").save(out_png, format="PNG", optimize=True)
-                converted_png = out_png.getvalue()
-                if len(converted_png) <= max_bytes:
-                    return (f"{stem}.png", converted_png, "image/png")
-
-            rgb_img = img.convert("RGB")
-            for quality in (88, 78, 68):
-                out_jpg = io.BytesIO()
-                rgb_img.save(out_jpg, format="JPEG", quality=quality, optimize=True)
-                converted_jpg = out_jpg.getvalue()
-                if len(converted_jpg) <= max_bytes:
-                    return (f"{stem}.jpg", converted_jpg, "image/jpeg")
-
-            rgb_img.thumbnail((2048, 2048))
-            out_jpg = io.BytesIO()
-            rgb_img.save(out_jpg, format="JPEG", quality=80, optimize=True)
-            converted_jpg = out_jpg.getvalue()
-            if len(converted_jpg) <= max_bytes:
-                return (f"{stem}.jpg", converted_jpg, "image/jpeg")
-    except Exception:
-        return None
-    return None
+    return prepare_upload_image_bytes(
+        raw_bytes,
+        stem=path.stem or "cover",
+        original_name=path.name,
+        original_suffix=path.suffix,
+        max_bytes=max_bytes,
+        force_jpeg=force_jpeg,
+    )
 
 
 class CmsApiError(Exception):
@@ -382,7 +416,7 @@ class CmsApiClient:
                 try:
                     resp = await client.get(f"{base}/{endpoint.lstrip('/')}", params=q)
                 except httpx.HTTPError as exc:
-                    raise CmsApiError(f"Lỗi mạng khi gọi GET /{endpoint}: {exc}") from exc
+                    raise CmsApiError(f"Lỗi mạng khi gọi GET /{endpoint}: {format_http_error(exc)}") from exc
                 data = self._parse_json(resp)
                 if isinstance(data, list):
                     items.extend([x for x in data if isinstance(x, dict)])
@@ -426,7 +460,7 @@ class CmsApiClient:
             async with httpx.AsyncClient(timeout=30.0, headers=self._headers(token)) as client:
                 resp = await client.post(f"{base}/series", json=safe_payload)
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi tạo Series (POST /series): {exc}", uncertain=True) from exc
+            raise CmsApiError(f"Lỗi mạng khi tạo Series (POST /series): {format_http_error(exc)}", uncertain=True) from exc
         data = self._parse_json(resp, is_write=True)
         if not isinstance(data, dict) or not data.get("id"):
             raise CmsApiError("CMS không trả về ID Series sau khi gọi POST /series.", uncertain=True)
@@ -442,7 +476,7 @@ class CmsApiClient:
                 resp = await client.post(f"{base}/posts", json=safe_payload)
         except httpx.HTTPError as exc:
             raise CmsApiError(
-                f"Lỗi mạng / timeout khi gọi POST /posts (trạng thái ghi chưa rõ): {exc}",
+                f"Lỗi mạng / timeout khi gọi POST /posts (trạng thái ghi chưa rõ): {format_http_error(exc)}",
                 uncertain=True,
             ) from exc
         data = self._parse_json(resp, is_write=True)
@@ -465,7 +499,7 @@ class CmsApiClient:
             async with httpx.AsyncClient(timeout=20.0, headers=self._headers(token)) as client:
                 resp = await client.get(f"{base}/posts/{slug}")
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi xác minh bài '{slug}': {exc}") from exc
+            raise CmsApiError(f"Lỗi mạng khi xác minh bài '{slug}': {format_http_error(exc)}") from exc
         data = self._parse_json(resp)
         if not isinstance(data, dict):
             raise CmsApiError(f"GET /posts/{slug} trả về dữ liệu không hợp lệ.")
@@ -477,7 +511,7 @@ class CmsApiClient:
             async with httpx.AsyncClient(timeout=20.0, headers=self._headers(token)) as client:
                 resp = await client.request("DELETE", f"{base}/posts", json={"id": post_id})
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi xóa bài #{post_id}: {exc}") from exc
+            raise CmsApiError(f"Lỗi mạng khi xóa bài #{post_id}: {format_http_error(exc)}") from exc
         self._parse_json(resp)
 
     async def upload_media_file(
@@ -513,7 +547,7 @@ class CmsApiClient:
                         files={"file": (local_path.name, fh, mime)},
                     )
         except httpx.HTTPError as exc:
-            raise CmsApiError(f"Lỗi mạng khi upload ảnh lên CDN: {exc}") from exc
+            raise CmsApiError(f"Lỗi mạng khi upload ảnh lên CDN: {format_http_error(exc)}") from exc
 
         if resp.status_code == 413:
             raise CmsApiError(

@@ -89,6 +89,8 @@ DEFAULT_REMOVE_SELECTORS = [
     ".chapter-nav",
     ".post-navigation",
     ".pagination",
+    ".page-links",
+    ".post-page-numbers",
 ]
 
 JUNK_WIDGET_HEADINGS_RE = re.compile(
@@ -759,9 +761,10 @@ def _find_next_prev_links(
             pass
 
     next_label_re = re.compile(
-        r"^(?:next(?:\s+(?:chapter|part|page|episode))?|chương\s+(?:sau|tiếp(?:\s+theo)?)|"
+        r"^(?:next(?:\s+(?:chapter|part|page|episode))?|continue\s+reading|chương\s+(?:sau|tiếp(?:\s+theo)?)|"
         r"tiếp\s+theo|siguiente|pr[oó]ximo(?:\s+cap[ií]tulo)?)(?:\s*[→»>›]+)?$"
         r"|\bnext\s+(?:chapter|part|page|episode)\b"
+        r"|\bcontinue\s+reading\b"
         r"|\bpr[oó]ximo\s+cap[ií]tulo\b",
         re.IGNORECASE,
     )
@@ -786,6 +789,7 @@ def _find_next_prev_links(
     )
 
     if next_url is None and not next_disabled:
+        cur_path_clean = urlparse(clean_base).path.rstrip("/")
         for a in soup.find_all("a"):
             if not isinstance(a, Tag) or _is_inside_related_widget(a):
                 continue
@@ -793,6 +797,7 @@ def _find_next_prev_links(
             label = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).lower()
             classes = " ".join(a.get("class") or []).lower()
             has_explicit_cls = any(c in classes for c in explicit_next_classes)
+            is_continue_reading = "continue reading" in label and len(label) <= 40
             is_next_match = (
                 "next" in rel
                 or has_explicit_cls
@@ -804,7 +809,14 @@ def _find_next_prev_links(
                     next_disabled = True
                     break
                 cand = normalize_url(clean_base, a.get("href") if isinstance(a.get("href"), str) else None)
-                if cand and cand != clean_base and (has_explicit_cls or _is_same_story_chapter_url(cand, clean_base, story_prefix)):
+                if not cand or cand == clean_base:
+                    continue
+                if is_continue_reading and not story_prefix:
+                    # Only follow "Continue Reading" on page 1 if it points directly to a subpage under this exact post
+                    cand_p = urlparse(cand).path.rstrip("/")
+                    if not (cur_path_clean and cand_p.startswith(cur_path_clean + "/")):
+                        continue
+                if has_explicit_cls or _is_same_story_chapter_url(cand, clean_base, story_prefix):
                     next_url = cand
                     break
 
@@ -844,6 +856,34 @@ def _collect_chapter_links(
     # Determine story path prefix (strip trailing /chapter-N or /N)
     base_path = re.sub(r"/(?:chapter|chap|part)[-_]?\d+/?$", "", parsed_cur.path, flags=re.IGNORECASE)
     base_path = re.sub(r"/\d+/?$", "", base_path).rstrip("/")
+
+    # WordPress multi-page post pagination (<!--nextpage-->: a.post-page-numbers / .page-links a)
+    wp_page_links: dict[int, str] = {}
+    if not link_selector and base_path:
+        for a in soup.select("a.post-page-numbers, .page-links a"):
+            if not isinstance(a, Tag) or _is_inside_related_widget(a):
+                continue
+            href = a.get("href")
+            if not isinstance(href, str):
+                continue
+            full = normalize_url(clean_cur, href)
+            if not full or not full.startswith(origin):
+                continue
+            cand_path = urlparse(full).path.rstrip("/")
+            if cand_path == base_path:
+                wp_page_links[1] = full
+                continue
+            if cand_path.startswith(base_path + "/"):
+                tail = cand_path[len(base_path) + 1 :]
+                if tail.isdigit():
+                    pnum = int(tail)
+                    if 1 <= pnum <= 250:
+                        wp_page_links.setdefault(pnum, full)
+        if wp_page_links and max(wp_page_links.keys()) >= 2:
+            if 1 not in wp_page_links:
+                page1_url = f"{origin}{base_path}/" if parsed_cur.path.endswith("/") else f"{origin}{base_path}"
+                wp_page_links[1] = page1_url
+            return sorted(wp_page_links.items(), key=lambda x: x[0])
 
     candidates: list[Tag] = []
     from_toc_container = False
@@ -1150,6 +1190,15 @@ def _strip_site_suffix(title: str, soup: BeautifulSoup) -> str:
         site_name = site_meta["content"].strip()
         if site_name:
             t = re.sub(rf"\s*[-–—|]\s*{re.escape(site_name)}\s*$", "", t, flags=re.IGNORECASE).strip() or t
+    # Also drop trailing "- Domain.tld" suffix (e.g. "- Magfeeds.net") when meaningful title remains
+    stripped_dom = re.sub(
+        r"\s*[-–—|]\s*[a-z0-9][a-z0-9.-]*\.(?:com|net|org|io|biz|live|site|info|co|vn|us|uk)\s*$",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    ).strip()
+    if stripped_dom and len(stripped_dom) >= 8:
+        t = stripped_dom
     return t
 
 

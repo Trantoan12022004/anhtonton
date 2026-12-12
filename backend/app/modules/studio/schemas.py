@@ -459,3 +459,27 @@ class AutoPipelineJobOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     items: list[AutoPipelineItemOut] = Field(default_factory=list)
+
+
+class ActiveStudioJobOut(BaseModel):
+    active: bool = False
+    job_type: Literal["auto", "batch"] | None = None
+    job_id: int | None = None
+    batch_slug: str | None = None
+    status: str | None = None
+    label: str | None = None
+
+
+class CommentScanOut(BaseModel):
+    found: bool = False
+    story_url: str | None = None
+    source: str | None = None
+    comment_excerpt: str | None = None
+    fb_logged_in: bool | None = None
+    message: str = ""
+    item: AutoPipelineItemOut
+
+
+class ElectronBridgeRegisterRequest(BaseModel):
+    url: str = Field(..., min_length=1)
+    token: str = Field(..., min_length=1)
