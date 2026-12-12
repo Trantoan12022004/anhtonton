@@ -25,6 +25,9 @@ python -m venv backend\.venv
 backend\.venv\Scripts\pip install -r backend\requirements.txt
 Copy-Item backend\.env.example backend\.env
 
+# Tùy chọn trong backend/.env:
+# META_REELS_GRAPH_API_VERSION=v27.0 (dùng cho luồng đăng Reels và gắn nhãn AI info `is_ai_generated`)
+
 # 2. Cài đặt Frontend (Electron + React)
 npm --prefix frontend install
 ```

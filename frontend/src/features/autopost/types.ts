@@ -39,6 +39,7 @@ export interface AutoPostSettings {
   default_top_views_limit: number;
   default_comment_enabled: boolean;
   default_comment_prefix: string;
+  default_is_ai_generated: boolean;
   delay_min_seconds: number;
   delay_max_seconds: number;
   comment_delay_min_seconds: number;
@@ -62,6 +63,7 @@ export interface AutoPostSettingsUpdatePayload {
   default_top_views_limit?: number;
   default_comment_enabled?: boolean;
   default_comment_prefix?: string;
+  default_is_ai_generated?: boolean;
   delay_min_seconds?: number;
   delay_max_seconds?: number;
   comment_delay_min_seconds?: number;
@@ -240,6 +242,7 @@ export interface AutoPostCampaignCreatePayload {
   cooldown_hours?: number | null;
   comment_enabled?: boolean;
   comment_prefix?: string;
+  is_ai_generated?: boolean;
   delay_min_seconds?: number | null;
   delay_max_seconds?: number | null;
   scheduled_at?: string | null;
@@ -254,6 +257,7 @@ export interface AutoPostSingleRepostPayload {
   first_chapter_url_override?: string | null;
   comment_enabled?: boolean;
   comment_prefix?: string;
+  is_ai_generated?: boolean;
   cooldown_hours?: number | null;
   scheduled_at?: string | null;
 }
@@ -265,6 +269,7 @@ export interface BulkTopViewRepostPayload {
   page_group_id?: number | null;
   comment_enabled?: boolean;
   comment_prefix?: string;
+  is_ai_generated?: boolean;
   cooldown_hours?: number | null;
   delay_min_seconds?: number | null;
   delay_max_seconds?: number | null;
@@ -350,6 +355,7 @@ export interface AutoPostCampaign {
   cooldown_hours: number;
   comment_enabled: boolean;
   comment_prefix: string;
+  is_ai_generated: boolean;
   delay_min_seconds: number;
   delay_max_seconds: number;
   scheduled_at: string | null;

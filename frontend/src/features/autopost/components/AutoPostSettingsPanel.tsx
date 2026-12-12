@@ -13,6 +13,7 @@ import {
   Save,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   Trophy,
   Wifi,
@@ -31,6 +32,7 @@ export function AutoPostSettingsPanel() {
   const [topViewsLimit, setTopViewsLimit] = useState<string>("3");
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [defaultIsAiGenerated, setDefaultIsAiGenerated] = useState<boolean>(true);
   const [delayMin, setDelayMin] = useState<string>("60");
   const [delayMax, setDelayMax] = useState<string>("120");
   const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
@@ -52,6 +54,7 @@ export function AutoPostSettingsPanel() {
     setTopViewsLimit(String(s.default_top_views_limit));
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix);
+    setDefaultIsAiGenerated(s.default_is_ai_generated ?? true);
     setDelayMin(String(s.delay_min_seconds));
     setDelayMax(String(s.delay_max_seconds));
     setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
@@ -71,6 +74,7 @@ export function AutoPostSettingsPanel() {
         default_top_views_limit: Math.max(1, Math.min(50, Number(topViewsLimit) || 3)),
         default_comment_enabled: commentEnabled,
         default_comment_prefix: commentPrefix.trim() || "FULL STORY",
+        default_is_ai_generated: defaultIsAiGenerated,
         delay_min_seconds: Math.max(0, Math.min(3600, Number(delayMin) || 0)),
         delay_max_seconds: Math.max(0, Math.min(3600, Number(delayMax) || 0)),
         comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
@@ -243,6 +247,25 @@ export function AutoPostSettingsPanel() {
           </div>
           <p className="text-[11px] text-zinc-500">
             Mặc định 30–60 giây. Hệ thống đăng xong toàn bộ Reels trước, sau đó mới quay lại đi bình luận giãn cách từng bài để hành vi tự nhiên và giảm lỗi processing.
+          </p>
+        </div>
+
+        {/* AI Self-Disclosure Label ("AI info") */}
+        <div className="space-y-2 rounded-xl border border-fuchsia-500/25 bg-fuchsia-950/15 p-4">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-fuchsia-200">
+            <input
+              type="checkbox"
+              checked={defaultIsAiGenerated}
+              onChange={(e) => setDefaultIsAiGenerated(e.target.checked)}
+              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-fuchsia-500"
+            />
+            <Sparkles className="h-3.5 w-3.5 text-fuchsia-400" />
+            Tự động gắn nhãn AI (AI info) khi đăng Reels
+          </label>
+          <p className="text-[11px] text-zinc-400">
+            Mặc định bật. Khi xuất bản Reels qua Meta Graph API, hệ thống tự gửi{" "}
+            <code className="rounded bg-fuchsia-500/15 px-1 py-0.5 text-fuchsia-200">is_ai_generated=true</code>{" "}
+            để Facebook hiển thị nhãn minh bạch nội dung AI (có thể bật/tắt riêng cho từng chiến dịch).
           </p>
         </div>
 
