@@ -1,14 +1,23 @@
 import asyncio
 from dataclasses import dataclass
+import json
 import random
 from typing import Any
 import httpx
 
 from app.core.config import get_settings
 from app.core.meta_rate_guard import (
+    WRITE_USAGE_COOLDOWN_THRESHOLD_PCT,
+    UsageSnapshot,
     ensure_token_ready,
     inspect_response_usage,
+    parse_usage_headers,
     record_meta_error,
+)
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
 )
 from app.modules.facebook.graph_client import MetaGraphError
 
@@ -85,17 +94,21 @@ class MetaBmClient:
     ) -> dict[str, Any]:
         ensure_token_ready(token)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     method,
                     url,
                     headers=self._headers(token),
                     params=params,
                 )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Business API (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Business API: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API")
+            ) from exc
 
         try:
             data = self._raise_for_meta_error(response)
@@ -258,6 +271,153 @@ class MetaBmClient:
                     fan_count=int(r.get("fan_count") or 0),
                 )
         return list(by_id.values())
+
+    async def remove_page_assigned_user(
+        self,
+        admin_token: str,
+        fb_page_id: str,
+        system_user_id: str,
+        *,
+        business_id: str | None = None,
+    ) -> tuple[bool, UsageSnapshot]:
+        """Official Meta Graph API DELETE /{page_id}/assigned_users with strict 50% write usage guard."""
+        ensure_token_ready(admin_token)
+        params: dict[str, Any] = {"user": system_user_id.strip()}
+        if business_id and business_id.strip():
+            params["business"] = business_id.strip()
+
+        url = f"{self.base_url}/{fb_page_id.strip()}/assigned_users"
+        try:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
+                response = await client.request(
+                    "DELETE",
+                    url,
+                    headers=self._headers(admin_token),
+                    params=params,
+                )
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gỡ Page")
+            ) from exc
+
+        usage_snap = parse_usage_headers(response.headers)
+        try:
+            data = self._raise_for_meta_error(response)
+        except MetaGraphError as exc:
+            record_meta_error(admin_token, exc)
+            raise
+
+        # Enforce stricter 50% threshold for BM write mutations (cooldown + circuit breaker if exceeded)
+        inspect_response_usage(
+            admin_token,
+            response.headers,
+            threshold_pct=WRITE_USAGE_COOLDOWN_THRESHOLD_PCT,
+            raise_on_cooldown=True,
+        )
+        return bool(data.get("success", True)), usage_snap
+
+    async def remove_page_from_business(
+        self,
+        admin_token: str,
+        business_id: str,
+        fb_page_id: str,
+    ) -> tuple[bool, UsageSnapshot]:
+        """Official Meta Graph API DELETE /{business_id}/pages?page_id={fb_page_id}
+        with strict 50% write usage guard.
+        """
+        ensure_token_ready(admin_token)
+        url = f"{self.base_url}/{business_id.strip()}/pages"
+        params: dict[str, Any] = {"page_id": fb_page_id.strip()}
+        try:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
+                response = await client.request(
+                    "DELETE",
+                    url,
+                    headers=self._headers(admin_token),
+                    params=params,
+                )
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gỡ Page khỏi BM")
+            ) from exc
+
+        usage_snap = parse_usage_headers(response.headers)
+        try:
+            data = self._raise_for_meta_error(response)
+        except MetaGraphError as exc:
+            record_meta_error(admin_token, exc)
+            raise
+
+        inspect_response_usage(
+            admin_token,
+            response.headers,
+            threshold_pct=WRITE_USAGE_COOLDOWN_THRESHOLD_PCT,
+            raise_on_cooldown=True,
+        )
+        return bool(data.get("success", True)), usage_snap
+
+    async def assign_page_user(
+        self,
+        admin_token: str,
+        fb_page_id: str,
+        system_user_id: str,
+        *,
+        business_id: str | None = None,
+        tasks: list[str] | None = None,
+    ) -> tuple[bool, UsageSnapshot]:
+        """Official Meta Graph API POST /{page_id}/assigned_users with strict 50% write usage guard."""
+        ensure_token_ready(admin_token)
+        task_list = [str(t).strip().upper() for t in (tasks or []) if str(t).strip()]
+        if not task_list:
+            task_list = ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
+
+        form_data: dict[str, Any] = {
+            "user": system_user_id.strip(),
+            "tasks": json.dumps(task_list),
+        }
+        if business_id and business_id.strip():
+            form_data["business"] = business_id.strip()
+
+        url = f"{self.base_url}/{fb_page_id.strip()}/assigned_users"
+        try:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
+                response = await client.request(
+                    "POST",
+                    url,
+                    headers=self._headers(admin_token),
+                    data=form_data,
+                )
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Business API gán Page vào Token")
+            ) from exc
+
+        usage_snap = parse_usage_headers(response.headers)
+        try:
+            data = self._raise_for_meta_error(response)
+        except MetaGraphError as exc:
+            record_meta_error(admin_token, exc)
+            raise
+
+        inspect_response_usage(
+            admin_token,
+            response.headers,
+            threshold_pct=WRITE_USAGE_COOLDOWN_THRESHOLD_PCT,
+            raise_on_cooldown=True,
+        )
+        return bool(data.get("success", True)), usage_snap
 
 
 def get_bm_client() -> MetaBmClient:

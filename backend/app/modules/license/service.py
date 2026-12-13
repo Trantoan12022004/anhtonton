@@ -131,7 +131,7 @@ DEFAULT_PLANS: list[LicensePlanOut] = [
         name="Studio · 1 Tháng",
         duration_days=30,
         price_label="999.000đ",
-        description="Không giới hạn, tối đa 8 luồng song song",
+        description="Không giới hạn, tối đa 8 luồng song song & mở Bản Full",
         is_active=True,
         sort_order=8,
         tier="studio",
@@ -500,6 +500,9 @@ def _build_status_out(
         ent_out = LicenseEntitlementsOut(**ent_dict)
 
     usage_today = get_today_usage_out(db)
+    full_features_enabled = bool(
+        effective_unlocked and eff_tier == "studio" and ent_out.allow_full_features
+    )
 
     return LicenseStatusOut(
         machine_id=machine_id,
@@ -508,6 +511,7 @@ def _build_status_out(
         app_version=settings.app_version,
         status=effective_status,
         is_unlocked=effective_unlocked,
+        full_features_enabled=full_features_enabled,
         enforcement_enabled=settings.license_enforcement_enabled,
         sheet_configured=sheet_configured,
         offline_grace_active=offline_grace_active,
@@ -550,6 +554,33 @@ def require_valid_license(db: Session = Depends(get_db)) -> None:
         raise HTTPException(
             status_code=403,
             detail="Ứng dụng chưa được kích hoạt bản quyền. Vui lòng vào tab Bản quyền để gửi yêu cầu kích hoạt.",
+        )
+
+
+def require_full_features_license(db: Session = Depends(get_db)) -> None:
+    """Enforce that Full-mode modules (Facebook/Analytics/AutoPost) are only accessible on Studio tier with Full mode enabled."""
+    settings = get_settings()
+    if not settings.license_enforcement_enabled:
+        return
+    tier, ent = get_effective_entitlements(db)
+    if tier != "studio" or not ent.allow_full_features:
+        if tier != "studio":
+            msg = (
+                f"Tính năng này thuộc chế độ Bản Full — chỉ mở khóa trên gói Studio "
+                f"(gói hiện tại: {TIER_LABELS.get(tier, tier.title())}). "
+                "Vui lòng nâng cấp lên gói Studio trong tab Bản quyền."
+            )
+        else:
+            msg = (
+                "Chế độ Bản Full hiện đang tạm tắt cho máy này bởi Quản trị viên (đang chạy ở chế độ Lite). "
+                "Vui lòng liên hệ Admin hoặc bấm 'Kiểm tra lại' trong tab Bản quyền sau khi được bật."
+            )
+        raise_plan_error(
+            "FULL_FEATURES_REQUIRED",
+            msg,
+            feature="allow_full_features",
+            current_tier=tier,
+            required_tier="studio",
         )
 
 

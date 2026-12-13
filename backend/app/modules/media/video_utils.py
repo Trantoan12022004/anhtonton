@@ -230,6 +230,60 @@ def ensure_first_frame_thumbnail(
     return None
 
 
+def extract_video_avatar_frame(
+    video_path: Path,
+    output_dir: Path,
+    ffmpeg_path: str = "ffmpeg",
+    *,
+    crop_mode: str = "square_center",
+    size: int = 720,
+) -> Path:
+    """Extract the first video preview frame as a crisp JPEG suitable for a Facebook Page avatar.
+
+    crop_mode:
+      - "square_center": center-crop 1:1 and scale to `size x size` (avoids top/bottom 9:16 banners)
+      - "original_frame": keep original preview frame aspect ratio, scaling width up to `size`
+    """
+    if not video_path.is_file():
+        raise RuntimeError(f"Không tìm thấy file video để cắt ảnh Avatar: {video_path}")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = (output_dir / f"page_avatar_{secrets.token_hex(6)}.jpg").resolve()
+
+    if crop_mode == "original_frame":
+        vf = f"scale='max(320,min({size},iw))':-2:flags=lanczos"
+    else:
+        vf = f"crop='min(iw,ih)':'min(iw,ih)',scale={size}:{size}:flags=lanczos"
+
+    proc = subprocess.run(
+        [
+            ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            vf,
+            "-q:v",
+            "2",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size <= 0:
+        err = (proc.stderr or "").strip() or f"FFmpeg exit code {proc.returncode}"
+        out_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Không cắt được frame preview làm Avatar từ video: {err}")
+    return out_path
+
+
 def sanitize_filename(new_name: str, fallback_ext: str) -> str:
     cleaned = new_name.strip()
     if not cleaned or cleaned in (".", ".."):

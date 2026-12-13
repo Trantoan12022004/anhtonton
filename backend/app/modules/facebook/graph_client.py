@@ -8,6 +8,11 @@ from app.core.meta_rate_guard import (
     inspect_response_usage,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 
 CANDIDATE_INSIGHTS_METRICS = [
     "page_post_engagements",
@@ -125,7 +130,11 @@ class MetaGraphClient:
     ) -> dict[str, Any]:
         ensure_token_ready(token)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            proxy_kwargs, _proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs) as client:
                 response = await client.request(
                     method,
                     url,
@@ -133,10 +142,10 @@ class MetaGraphClient:
                     params=params,
                     data=data,
                 )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Hết thời gian kết nối tới Meta Graph API (timeout).") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi gọi Meta Graph API: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, proxy_label, "gọi Meta Graph API")
+            ) from exc
 
         inspect_response_usage(token, response.headers)
         try:
@@ -233,6 +242,22 @@ class MetaGraphClient:
             page_access_token,
         )
         return bool(payload.get("success", True))
+
+    async def fetch_page_picture_url(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+    ) -> str | None:
+        """Fetch the latest 128x128 profile picture URL for a Facebook Page."""
+        payload = await self._request(
+            "GET",
+            f"{self.base_url}/{fb_page_id}",
+            page_access_token,
+            params={"fields": "picture.width(128).height(128){url}"},
+        )
+        pic = (payload.get("picture") or {}).get("data") or {}
+        url = pic.get("url")
+        return str(url).strip() if isinstance(url, str) and url.strip() else None
 
     async def probe_page_insights(self, page_access_token: str, fb_page_id: str) -> MetaInsightsProbe:
         metrics_tested: list[str] = []

@@ -5,8 +5,10 @@ import {
   CalendarPlus,
   Check,
   Loader2,
+  Lock,
   Plus,
   Search,
+  Sparkles,
   X,
   XCircle,
 } from "lucide-react";
@@ -16,6 +18,7 @@ import {
   extendLicense,
   rejectLicense,
   revokeLicense,
+  updateLicenseAdmin,
 } from "../api/adminApi";
 import {
   TIER_LIST,
@@ -131,6 +134,28 @@ export function LicenseTable({
   const [modal, setModal] = useState<ActionModalState | null>(null);
   const [detailRec, setDetailRec] = useState<AdminLicenseRecord | null>(null);
   const [busy, setBusy] = useState(false);
+  const [togglingModeId, setTogglingModeId] = useState<string | null>(null);
+
+  const handleToggleFullMode = async (rec: AdminLicenseRecord, enableFull: boolean) => {
+    setTogglingModeId(rec.machine_id);
+    try {
+      await updateLicenseAdmin(creds, {
+        machine_id: rec.machine_id,
+        full_mode_override: enableFull ? "full" : "lite",
+      });
+      onBanner(
+        "ok",
+        enableFull
+          ? `Đã bật chế độ BẢN FULL cho máy Studio ${rec.machine_id}.`
+          : `Đã chuyển máy Studio ${rec.machine_id} về chế độ BẢN LITE.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      onBanner("error", err instanceof Error ? err.message : "Chuyển chế độ Lite/Full thất bại.");
+    } finally {
+      setTogglingModeId(null);
+    }
+  };
 
   const tierCounts = useMemo(() => {
     const map: Record<LicenseTier, { total: number; active: number }> = {
@@ -331,6 +356,9 @@ export function LicenseTable({
                 const effTier = rec.effective_tier || inferTier(rec.tier, rec.plan_code);
                 const tMeta = TIER_META[effTier] || TIER_META.basic;
                 const effEnt = rec.effective_entitlements;
+                const isStudioTier = effTier === "studio";
+                const isFullMode = isStudioTier && Boolean(effEnt?.allow_full_features ?? true);
+                const isTogglingMode = togglingModeId === rec.machine_id;
                 const uSum = rec.usage_summary;
 
                 return (
@@ -364,6 +392,40 @@ export function LicenseTable({
                       <div className="text-zinc-200">
                         {rec.plan_name || rec.plan_code || "—"}{" "}
                         {rec.plan_days ? `(${rec.plan_days}d)` : ""}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {isStudioTier ? (
+                          <button
+                            type="button"
+                            disabled={isTogglingMode}
+                            onClick={() => void handleToggleFullMode(rec, !isFullMode)}
+                            title={
+                              isFullMode
+                                ? "Đang bật Bản Full — bấm để chuyển máy này về Bản Lite"
+                                : "Đang khóa về Bản Lite — bấm để bật Bản Full cho máy Studio này"
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition disabled:opacity-50 ${
+                              isFullMode
+                                ? "border-fuchsia-500/50 bg-fuchsia-500/20 text-fuchsia-200 hover:bg-fuchsia-500/30"
+                                : "border-zinc-700 bg-zinc-800/90 text-zinc-300 hover:border-fuchsia-500/40 hover:text-fuchsia-200"
+                            }`}
+                          >
+                            {isTogglingMode ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            <span>{isFullMode ? "FULL · Bấm tắt về Lite" : "LITE · Bấm bật Full"}</span>
+                          </button>
+                        ) : (
+                          <span
+                            title="Chỉ gói Studio mới được phép bật Bản Full. Hãy nâng hạng máy này sang Studio để bật."
+                            className="inline-flex items-center gap-1 rounded-full border border-zinc-800 bg-zinc-900/90 px-2 py-0.5 text-[10px] text-zinc-500"
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            Chỉ bản Lite (Cần gói Studio)
+                          </span>
+                        )}
                       </div>
                       {rec.custom_entitlements_json && (
                         <div className="inline-flex rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] text-fuchsia-300">

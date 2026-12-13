@@ -1255,3 +1255,556 @@ def test_sequential_campaign_queue_and_pause_resume_and_live_progress(tmp_path: 
         assert started_q.json()["status"] == "completed"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_first_post_auto_avatar_crop_modes_skip_rules_and_non_fatal_error(tmp_path: Path):
+    import subprocess
+    from PIL import Image
+    from app.core.config import get_settings
+    from app.modules.facebook.models import FbPage
+    from app.modules.media.video_utils import extract_video_avatar_frame
+
+    app_settings = get_settings()
+
+    # Generate a real 1-second 360x640 (9:16) sample MP4 using FFmpeg
+    sample_v1 = tmp_path / "real_v1.mp4"
+    sample_v2 = tmp_path / "real_v2.mp4"
+    sample_v3 = tmp_path / "real_v3.mp4"
+    cmd = [
+        app_settings.ffmpeg_path,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x336699:s=360x640:d=1",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(sample_v1),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    sample_v2.write_bytes(sample_v1.read_bytes())
+    sample_v3.write_bytes(sample_v1.read_bytes())
+
+    # 1. Verify extract_video_avatar_frame for both crop modes
+    sq_img = extract_video_avatar_frame(
+        sample_v1, tmp_path / "av_sq", app_settings.ffmpeg_path, crop_mode="square_center", size=720
+    )
+    with Image.open(sq_img) as im:
+        assert im.size == (720, 720)
+
+    orig_img = extract_video_avatar_frame(
+        sample_v1, tmp_path / "av_orig", app_settings.ffmpeg_path, crop_mode="original_frame", size=720
+    )
+    with Image.open(orig_img) as im:
+        assert im.size == (360, 640)
+
+    # 2. Build client with avatar-capable fake publisher
+    class FakeReelsPublisherWithAvatar(FakeReelsPublisher):
+        def __init__(self) -> None:
+            super().__init__()
+            self.avatar_calls: list[dict] = []
+            self.next_avatar_error: MetaGraphError | None = None
+
+        async def update_page_avatar(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            image_path: Path,
+        ) -> str | None:
+            if self.next_avatar_error is not None:
+                err = self.next_avatar_error
+                self.next_avatar_error = None
+                raise err
+            with Image.open(image_path) as im:
+                size = im.size
+            self.event_log.append(f"avatar:{fb_page_id}")
+            self.avatar_calls.append(
+                {
+                    "fb_page_id": fb_page_id,
+                    "size": size,
+                    "exists": image_path.exists(),
+                }
+            )
+            return f"https://graph.facebook.com/{fb_page_id}/picture?auto=1"
+
+    client, TestingSession, _ = _build_client(tmp_path)
+    avatar_pub = FakeReelsPublisherWithAvatar()
+    app.dependency_overrides[get_reels_publisher] = lambda: avatar_pub
+    try:
+        # Verify settings defaults and persistence of avatar_crop_mode
+        s0 = client.get("/api/v1/autopost/settings").json()
+        assert s0["auto_set_avatar_on_first_post"] is True
+        assert s0["avatar_crop_mode"] == "square_center"
+        assert s0["avatar_delay_min_seconds"] == 30
+        assert s0["avatar_delay_max_seconds"] == 60
+
+        s1 = client.put(
+            "/api/v1/autopost/settings",
+            json={
+                "auto_set_avatar_on_first_post": True,
+                "avatar_crop_mode": "original_frame",
+                "avatar_delay_min_seconds": 0,
+                "avatar_delay_max_seconds": 0,
+            },
+        )
+        assert s1.status_code == 200
+        assert s1.json()["avatar_crop_mode"] == "original_frame"
+
+        s2 = client.put(
+            "/api/v1/autopost/settings",
+            json={"avatar_crop_mode": "square_center"},
+        )
+        assert s2.status_code == 200
+        assert s2.json()["avatar_crop_mode"] == "square_center"
+
+        # Seed token + 2 brand-new pages + 3 real videos
+        g_resp = client.post("/api/v1/facebook/groups", json={"name": "Avatar Group"}).json()
+        tg_id = g_resp["id"]
+        client.post(
+            "/api/v1/facebook/tokens",
+            json={
+                "name": "SU Avatar",
+                "group_id": tg_id,
+                "access_token": "EAAB_AVATAR_TOKEN_0001",
+            },
+        )
+        pages = sorted(
+            client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()["pages"],
+            key=lambda p: p["fb_page_id"],
+        )
+        p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+
+        c1_id = client.post(
+            "/api/v1/content",
+            json={"title": "V1", "video_path": str(sample_v1), "caption": "Cap 1", "status": "ready"},
+        ).json()["id"]
+        c2_id = client.post(
+            "/api/v1/content",
+            json={"title": "V2", "video_path": str(sample_v2), "caption": "Cap 2", "status": "ready"},
+        ).json()["id"]
+        c3_id = client.post(
+            "/api/v1/content",
+            json={"title": "V3", "video_path": str(sample_v3), "caption": "Cap 3", "status": "ready"},
+        ).json()["id"]
+
+        # A. First normal post on brand-new p1 -> sets 720x720 avatar BEFORE publishing Reel
+        r_first = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+            },
+        )
+        assert r_first.status_code == 201, r_first.text
+        camp1 = r_first.json()
+        assert camp1["status"] == "completed"
+        assert camp1["items"][0]["avatar_updated"] is True
+        assert camp1["items"][0]["avatar_error"] is None
+        assert len(avatar_pub.avatar_calls) == 1
+        assert avatar_pub.avatar_calls[0]["size"] == (720, 720)
+        assert avatar_pub.event_log[:2] == ["avatar:2001", "publish:2001"]
+
+        with TestingSession() as db:
+            p1_row = db.get(FbPage, p1_id)
+            assert p1_row is not None
+            assert p1_row.avatar_auto_set_at is not None
+            assert p1_row.avatar_url == "https://graph.facebook.com/2001/picture?auto=1"
+
+        # B. Second normal post on p1 -> MUST SKIP avatar setting
+        r_second = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p1_id, "content_item_id": c2_id}],
+            },
+        )
+        assert r_second.status_code == 201, r_second.text
+        camp2 = r_second.json()
+        assert camp2["status"] == "completed"
+        assert camp2["items"][0]["avatar_updated"] is False
+        assert len(avatar_pub.avatar_calls) == 1  # unchanged!
+
+        # C. Single Repost on p1 -> MUST SKIP avatar setting
+        r_repost = client.post(
+            "/api/v1/autopost/repost/single?inline=true",
+            json={
+                "page_id": p1_id,
+                "token_group_id": tg_id,
+                "content_item_id": c1_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_repost.status_code == 201, r_repost.text
+        assert r_repost.json()["items"][0]["avatar_updated"] is False
+        assert len(avatar_pub.avatar_calls) == 1
+
+        # D. Non-fatal avatar error on brand-new p2 -> records avatar_error, still publishes Reel!
+        avatar_pub.next_avatar_error = MetaGraphError(
+            "Temporary picture upload error", code=200, status_code=403
+        )
+        r_p2 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+                "pairs": [{"page_id": p2_id, "content_item_id": c3_id}],
+            },
+        )
+        assert r_p2.status_code == 201, r_p2.text
+        camp_p2 = r_p2.json()
+        assert camp_p2["status"] == "completed"
+        assert camp_p2["items"][0]["status"] == "published"
+        assert camp_p2["items"][0]["avatar_updated"] is False
+        assert "Temporary picture upload error" in (camp_p2["items"][0]["avatar_error"] or "")
+        with TestingSession() as db:
+            p2_row = db.get(FbPage, p2_id)
+            assert p2_row is not None and p2_row.avatar_auto_set_at is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_proxy_parser_fail_closed_and_client_generation_refresh() -> None:
+    import pytest
+    from app.core.proxy import (
+        ProxyConfigurationError,
+        build_meta_httpx_kwargs,
+        format_meta_proxy_network_error,
+        parse_proxy_string,
+        reset_meta_proxy_runtime,
+        sanitize_proxy_secrets,
+        set_meta_proxy_runtime,
+    )
+    from app.modules.analytics.graph_analytics import MetaAnalyticsClient
+    from app.modules.autopost.publisher import MetaReelsPublisher, classify_publish_error
+    from app.modules.facebook.graph_client import MetaGraphError
+
+    try:
+        # 1. Parse host:port:user:pass (including special characters in password)
+        p1 = parse_proxy_string("proxy.example.net:15951:demo-user:Pa@ss:123")
+        assert p1.scheme == "http"
+        assert p1.host == "proxy.example.net"
+        assert p1.port == 15951
+        assert p1.username == "demo-user"
+        assert p1.password == "Pa@ss:123"
+        assert p1.proxy_url == "http://demo-user:Pa%40ss%3A123@proxy.example.net:15951"
+        assert "Pa@ss:123" not in p1.masked_display
+        assert "proxy.example.net:15951" in p1.masked_display
+
+        # 2. Parse host:port, user:pass@host:port, and http:// URL
+        p2 = parse_proxy_string("10.0.0.5:8080")
+        assert p2.proxy_url == "http://10.0.0.5:8080"
+        assert p2.username is None
+
+        p3 = parse_proxy_string("alice:secret@proxy2.example.net:3128")
+        assert p3.proxy_url == "http://alice:secret@proxy2.example.net:3128"
+
+        p4 = parse_proxy_string("https://bob:pw@secure.example.net:443")
+        assert p4.scheme == "https"
+        assert p4.proxy_url == "https://bob:pw@secure.example.net:443"
+
+        # 3. Invalid formats rejected cleanly
+        for bad in ("", "badhost", "host:99999", "host:abc", "socks5://1.2.3.4:1080", "host:8080 with space"):
+            with pytest.raises(ProxyConfigurationError):
+                parse_proxy_string(bad)
+
+        # 4. Secret scrubbing & transient error classification
+        scrubbed = sanitize_proxy_secrets("ConnectError to http://alice:SuperSecret@1.2.3.4:8080")
+        assert "SuperSecret" not in scrubbed
+        assert "***:***@" in scrubbed
+
+        proxy_err = MetaGraphError(
+            format_meta_proxy_network_error(
+                RuntimeError("407 Proxy Authentication Required"),
+                "proxy.example.net:15951",
+                "khởi tạo phiên tải Reels",
+            )
+        )
+        assert "407" in proxy_err.message
+        assert classify_publish_error(proxy_err) == "transient"
+
+        # 5. Fail-closed when proxy enabled without valid URL
+        set_meta_proxy_runtime(True, None)
+        with pytest.raises(ProxyConfigurationError):
+            build_meta_httpx_kwargs()
+        pub = MetaReelsPublisher()
+        with pytest.raises(MetaGraphError, match="bảo vệ IP thật"):
+            pub._get_client()
+        ana = MetaAnalyticsClient()
+        with pytest.raises(MetaGraphError, match="bảo vệ IP thật"):
+            ana._get_client()
+
+        # 6. Enabling valid proxy injects proxy kwargs & changing proxy recreates httpx client
+        set_meta_proxy_runtime(True, "proxy1.example.net:8000:u1:p1")
+        kwargs1, gen1, label1 = build_meta_httpx_kwargs()
+        assert kwargs1 == {"proxy": "http://u1:p1@proxy1.example.net:8000", "trust_env": False}
+        assert label1 and "proxy1.example.net:8000" in label1
+
+        c_pub_1 = pub._get_client()
+        c_ana_1 = ana._get_client()
+        assert pub._get_client() is c_pub_1
+        assert ana._get_client() is c_ana_1
+
+        set_meta_proxy_runtime(True, "proxy2.example.net:9000:u2:p2")
+        kwargs2, gen2, _ = build_meta_httpx_kwargs()
+        assert gen2 > gen1
+        assert kwargs2["proxy"] == "http://u2:p2@proxy2.example.net:9000"
+        c_pub_2 = pub._get_client()
+        c_ana_2 = ana._get_client()
+        assert c_pub_2 is not c_pub_1
+        assert c_ana_2 is not c_ana_1
+
+        # Turning off proxy switches back to direct (no proxy kwargs)
+        set_meta_proxy_runtime(False, None)
+        kwargs3, _gen3, label3 = build_meta_httpx_kwargs()
+        assert kwargs3 == {}
+        assert label3 is None
+        assert pub._get_client() is not c_pub_2
+    finally:
+        reset_meta_proxy_runtime()
+
+
+def test_autopost_proxy_settings_api_and_test_endpoint(tmp_path: Path, monkeypatch) -> None:
+    from app.core import proxy as proxy_mod
+    from app.modules.autopost import service as autopost_svc
+
+    client, _TestingSession, _ = _build_client(tmp_path)
+    tested_inputs: list[str] = []
+
+    async def _fake_test_outbound_proxy(raw_proxy: str, *, timeout: float = 15.0):
+        tested_inputs.append(raw_proxy)
+        parsed = proxy_mod.parse_proxy_string(raw_proxy)
+        return proxy_mod.ProxyTestResult(
+            ok=True,
+            outbound_ip="203.0.113.55",
+            latency_ms=142,
+            meta_reachable=True,
+            meta_latency_ms=188,
+            proxy_masked=parsed.masked_display,
+            message=f"Kết nối Proxy thành công! IP đầu ra: 203.0.113.55 (142 ms).",
+        )
+
+    monkeypatch.setattr(autopost_svc, "test_outbound_proxy", _fake_test_outbound_proxy)
+
+    try:
+        proxy_mod.reset_meta_proxy_runtime()
+
+        # 1. Enabling proxy without configuring a proxy string must return 400
+        r_bad = client.put("/api/v1/autopost/settings", json={"proxy_enabled": True})
+        assert r_bad.status_code == 400
+
+        # 2. Save valid host:port:user:pass and enable proxy -> password NEVER returned in response
+        r_save = client.put(
+            "/api/v1/autopost/settings",
+            json={
+                "proxy_enabled": True,
+                "proxy_raw": "proxy.demo.net:15951:demo_user:VerySecret99",
+            },
+        )
+        assert r_save.status_code == 200, r_save.text
+        assert "VerySecret99" not in r_save.text
+        body = r_save.json()
+        assert body["proxy_enabled"] is True
+        assert body["proxy_configured"] is True
+        assert body["proxy_host"] == "proxy.demo.net"
+        assert body["proxy_port"] == 15951
+        assert body["proxy_username"] == "demo_user"
+        assert "proxy.demo.net:15951" in (body["proxy_masked"] or "")
+
+        # Verify runtime proxy was updated immediately
+        kw, _gen, _lbl = proxy_mod.build_meta_httpx_kwargs()
+        assert kw["proxy"] == "http://demo_user:VerySecret99@proxy.demo.net:15951"
+        assert kw["trust_env"] is False
+
+        # 3. Test saved proxy (omitting proxy_raw) -> uses DB stored proxy cleanly
+        r_test_saved = client.post("/api/v1/autopost/proxy/test", json={})
+        assert r_test_saved.status_code == 200, r_test_saved.text
+        t_data = r_test_saved.json()
+        assert t_data["ok"] is True
+        assert t_data["outbound_ip"] == "203.0.113.55"
+        assert t_data["meta_reachable"] is True
+        assert "VerySecret99" not in r_test_saved.text
+        assert tested_inputs[-1] == "proxy.demo.net:15951:demo_user:VerySecret99"
+
+        # 4. Test an unsaved candidate proxy before saving
+        r_test_cand = client.post(
+            "/api/v1/autopost/proxy/test",
+            json={"proxy_raw": "cand.demo.net:9090:u2:p2"},
+        )
+        assert r_test_cand.status_code == 200
+        assert tested_inputs[-1] == "cand.demo.net:9090:u2:p2"
+
+        # 5. Clear proxy -> disables proxy and clears runtime cache
+        r_clear = client.put("/api/v1/autopost/settings", json={"clear_proxy": True})
+        assert r_clear.status_code == 200
+        c_body = r_clear.json()
+        assert c_body["proxy_enabled"] is False
+        assert c_body["proxy_configured"] is False
+        assert c_body["proxy_masked"] is None
+        kw_after, _, _ = proxy_mod.build_meta_httpx_kwargs()
+        assert kw_after == {}
+    finally:
+        proxy_mod.reset_meta_proxy_runtime()
+        app.dependency_overrides.clear()
+
+
+def test_reels_publisher_sends_is_ai_generated_flag_on_finish(tmp_path: Path) -> None:
+    import asyncio
+    from urllib.parse import parse_qs
+    import httpx
+    from app.modules.autopost.publisher import MetaReelsPublisher
+
+    default_pub = get_reels_publisher()
+    assert default_pub.graph_version == "v27.0"
+
+    video = tmp_path / "ai_reel.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42aireel")
+
+    finish_bodies: list[dict[str, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/1384650821408369/video_reels"):
+            body_str = request.content.decode("utf-8", errors="ignore")
+            parsed = parse_qs(body_str)
+            if parsed.get("upload_phase") == ["start"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "video_id": "999888777",
+                        "upload_url": "https://rupload.facebook.com/video-upload/v27.0/999888777",
+                    },
+                )
+            finish_bodies.append(parsed)
+            return httpx.Response(200, json={"success": True, "post_id": "122096280741570547"})
+        if "rupload.facebook.com" in url:
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404, json={"error": {"message": f"Unexpected URL {url}", "code": 404}})
+
+    async def run() -> None:
+        pub = MetaReelsPublisher()
+        assert pub.graph_version == "v27.0"
+        pub._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            await pub.publish_reel(
+                "ptok",
+                "1384650821408369",
+                video,
+                "AI tagged reel",
+                is_ai_generated=True,
+            )
+            await pub.publish_reel(
+                "ptok",
+                "1384650821408369",
+                video,
+                "Non-AI reel",
+                is_ai_generated=False,
+            )
+        finally:
+            await pub.aclose()
+
+    asyncio.run(run())
+    assert len(finish_bodies) == 2
+    assert finish_bodies[0].get("is_ai_generated") == ["true"]
+    assert "is_ai_generated" not in finish_bodies[1]
+
+
+def test_autopost_is_ai_generated_default_and_override(tmp_path: Path) -> None:
+    class AiAwareFakeReelsPublisher(FakeReelsPublisher):
+        async def publish_reel(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            video_path: Path,
+            description: str,
+            *,
+            is_ai_generated: bool = False,
+        ) -> PublishedReelResult:
+            res = await super().publish_reel(
+                page_access_token, fb_page_id, video_path, description
+            )
+            self.published_calls[-1]["is_ai_generated"] = is_ai_generated
+            return res
+
+    client, _TestingSession, _ = _build_client(tmp_path)
+    ai_pub = AiAwareFakeReelsPublisher()
+    app.dependency_overrides[get_reels_publisher] = lambda: ai_pub
+
+    try:
+        # 1. Default settings should have default_is_ai_generated=True
+        s_get = client.get("/api/v1/autopost/settings")
+        assert s_get.status_code == 200
+        assert s_get.json()["default_is_ai_generated"] is True
+
+        tg_id, _tok_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(client, tmp_path)
+
+        # 2. Campaign without explicit is_ai_generated inherits settings default (True)
+        r_camp1 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_camp1.status_code == 201, r_camp1.text
+        assert r_camp1.json()["is_ai_generated"] is True
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is True
+
+        # 3. Campaign with explicit is_ai_generated=False overrides default
+        r_camp2 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p2_id, "content_item_id": c2_id}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+                "is_ai_generated": False,
+            },
+        )
+        assert r_camp2.status_code == 201, r_camp2.text
+        assert r_camp2.json()["is_ai_generated"] is False
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is False
+
+        # 4. Updating settings default_is_ai_generated=False propagates to new campaigns
+        s_put = client.put(
+            "/api/v1/autopost/settings",
+            json={"default_is_ai_generated": False},
+        )
+        assert s_put.status_code == 200
+        assert s_put.json()["default_is_ai_generated"] is False
+
+        v3 = tmp_path / "video_3.mp4"
+        v3.write_bytes(b"\x00\x00\x00\x18ftypmp42video3")
+        c3 = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Truyện 3",
+                "video_path": str(v3),
+                "caption": "Caption 3",
+                "status": "ready",
+            },
+        )
+        assert c3.status_code == 201
+        r_camp3 = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c3.json()["id"]}],
+                "cooldown_hours": 0.0,
+                "comment_enabled": False,
+            },
+        )
+        assert r_camp3.status_code == 201, r_camp3.text
+        assert r_camp3.json()["is_ai_generated"] is False
+        assert ai_pub.published_calls[-1]["is_ai_generated"] is False
+    finally:
+        app.dependency_overrides.clear()

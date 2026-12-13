@@ -7,6 +7,7 @@ import {
   Loader2,
   RotateCcw,
   Search,
+  UserPlus,
 } from "lucide-react";
 import {
   bulkSetBmPagesExcluded,
@@ -20,12 +21,14 @@ interface BmUnassignedPagesPanelProps {
   bmId: number;
   unassignedCount: number;
   excludedCount: number;
+  onAssignPagesToToken?: (fbPageIds: string[], bmId: number) => void;
 }
 
 export function BmUnassignedPagesPanel({
   bmId,
   unassignedCount,
   excludedCount,
+  onAssignPagesToToken,
 }: BmUnassignedPagesPanelProps) {
   const queryClient = useQueryClient();
   const [filterMode, setFilterMode] = useState<PageSubFilter>("unassigned");
@@ -162,6 +165,16 @@ export function BmUnassignedPagesPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onAssignPagesToToken && filterMode !== "excluded" && (
+              <button
+                type="button"
+                onClick={() => onAssignPagesToToken(selectedPageIds, bmId)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Gán vào Token ({selectedPageIds.length})
+              </button>
+            )}
             {filterMode !== "excluded" ? (
               <button
                 type="button"

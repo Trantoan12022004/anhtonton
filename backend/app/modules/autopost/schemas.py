@@ -8,11 +8,14 @@ CampaignStatus = Literal[
 ]
 AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped"]
 AutoPostErrorType = Literal["none", "token_error", "page_error", "transient"]
+AvatarCropMode = Literal["square_center", "original_frame"]
 RuntimeActivityType = Literal[
     "idle",
     "queued",
     "paused",
     "downloading",
+    "setting_avatar",
+    "delay_avatar",
     "publishing",
     "commenting",
     "delay_post",
@@ -22,6 +25,8 @@ RuntimeActivityType = Literal[
 ItemActivePhase = Literal[
     "idle",
     "downloading",
+    "setting_avatar",
+    "waiting_avatar",
     "publishing",
     "commenting",
     "waiting_post",
@@ -35,11 +40,22 @@ class AutoPostSettingsOut(BaseModel):
     default_top_views_limit: int = 3
     default_comment_enabled: bool = True
     default_comment_prefix: str = "FULL STORY"
+    default_is_ai_generated: bool = True
     delay_min_seconds: int = 60
     delay_max_seconds: int = 120
     comment_delay_min_seconds: int = 30
     comment_delay_max_seconds: int = 60
     max_posts_per_token_per_hour: int = 8
+    auto_set_avatar_on_first_post: bool = True
+    avatar_crop_mode: AvatarCropMode = "square_center"
+    avatar_delay_min_seconds: int = 30
+    avatar_delay_max_seconds: int = 60
+    proxy_enabled: bool = False
+    proxy_configured: bool = False
+    proxy_host: str | None = None
+    proxy_port: int | None = None
+    proxy_username: str | None = None
+    proxy_masked: str | None = None
     updated_at: datetime
 
 
@@ -48,11 +64,33 @@ class AutoPostSettingsUpdate(BaseModel):
     default_top_views_limit: int | None = Field(default=None, ge=1, le=50)
     default_comment_enabled: bool | None = None
     default_comment_prefix: str | None = Field(default=None, min_length=1, max_length=120)
+    default_is_ai_generated: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     comment_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
     comment_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
     max_posts_per_token_per_hour: int | None = Field(default=None, ge=0, le=60)
+    auto_set_avatar_on_first_post: bool | None = None
+    avatar_crop_mode: AvatarCropMode | None = None
+    avatar_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
+    avatar_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
+    proxy_enabled: bool | None = None
+    proxy_raw: str | None = Field(default=None, max_length=512)
+    clear_proxy: bool | None = None
+
+
+class AutoPostProxyTestRequest(BaseModel):
+    proxy_raw: str | None = Field(default=None, max_length=512)
+
+
+class AutoPostProxyTestResponse(BaseModel):
+    ok: bool
+    outbound_ip: str | None = None
+    latency_ms: int | None = None
+    meta_reachable: bool = False
+    meta_latency_ms: int | None = None
+    proxy_masked: str | None = None
+    message: str
 
 
 # --- Targets (Token Groups, Page Groups, Eligible Pages) ---
@@ -220,6 +258,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    is_ai_generated: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     scheduled_at: datetime | None = None
@@ -234,6 +273,7 @@ class AutoPostSingleRepostRequest(BaseModel):
     first_chapter_url_override: str | None = None
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    is_ai_generated: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     scheduled_at: datetime | None = None
 
@@ -245,6 +285,7 @@ class BulkTopViewRepostRequest(BaseModel):
     page_group_id: int | None = None
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    is_ai_generated: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -305,6 +346,8 @@ class AutoPostItemOut(BaseModel):
     permalink_url: str | None = None
     comment_id: str | None = None
     comment_error: str | None = None
+    avatar_updated: bool = False
+    avatar_error: str | None = None
     error_type: AutoPostErrorType
     error_message: str | None = None
     published_at: datetime | None = None
@@ -328,6 +371,7 @@ class AutoPostCampaignOut(BaseModel):
     cooldown_hours: float
     comment_enabled: bool
     comment_prefix: str
+    is_ai_generated: bool = False
     delay_min_seconds: int
     delay_max_seconds: int
     scheduled_at: datetime | None = None

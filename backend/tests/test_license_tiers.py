@@ -50,6 +50,8 @@ class FakeTierSheetClient:
             "videos_rendered": 0,
         }
         self.legacy_v1_mode = False
+        self.custom_entitlements: dict[str, Any] | None = None
+        self.raw_entitlements_json_override: str | None = None
 
     async def fetch_status(
         self,
@@ -80,8 +82,12 @@ class FakeTierSheetClient:
             }
 
         tier = str(self.record.get("tier") or "basic")
-        ent_dict = resolve_entitlements_dict(tier, None)
-        ent_json = canonicalize_entitlements_json(tier, ent_dict)
+        ent_dict = resolve_entitlements_dict(tier, self.custom_entitlements)
+        ent_json = (
+            self.raw_entitlements_json_override
+            if self.raw_entitlements_json_override is not None
+            else canonicalize_entitlements_json(tier, ent_dict)
+        )
         sig = compute_license_hmac_v2(
             secret=self.secret,
             machine_id=machine_id,
@@ -405,3 +411,60 @@ def test_usage_sync_anti_reset_and_active_jobs_health(tmp_path: Path, monkeypatc
     assert busy_res.status_code == 200
     assert busy_res.json()["has_active_jobs"] is True
     assert busy_res.json()["auto_pipeline_active"] == 1
+
+
+def test_studio_only_full_features_toggle_and_backward_compat(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+
+    client, _SessionLocal, fake = _setup_tier_env(tmp_path, monkeypatch)
+
+    # 1. Pro tier (even if someone tries to force allow_full_features=True) stays strictly Lite
+    fake.record.update({"plan_code": "pro_30d", "plan_name": "Pro · 1 Tháng", "tier": "pro"})
+    fake.custom_entitlements = {"allow_full_features": True}
+    pro_status = client.get("/api/v1/license/status?force=true").json()
+    assert pro_status["is_unlocked"] is True
+    assert pro_status["tier"] == "pro"
+    assert pro_status["entitlements"]["allow_full_features"] is False
+    assert pro_status["full_features_enabled"] is False
+
+    # Full-only routes return 403 FULL_FEATURES_REQUIRED on Pro tier
+    for full_url in ("/api/v1/facebook/pages", "/api/v1/analytics/pages", "/api/v1/autopost/settings"):
+        r = client.get(full_url)
+        assert r.status_code == 403, f"Expected 403 for {full_url}, got {r.status_code}"
+        assert r.json()["detail"]["code"] == "FULL_FEATURES_REQUIRED"
+    # Lite routes still work cleanly
+    assert client.get("/api/v1/content/sources").status_code == 200
+
+    # 2. Studio tier defaults to Full mode ON -> all Full routes unlock (200)
+    fake.custom_entitlements = None
+    fake.record.update({"plan_code": "studio_30d", "plan_name": "Studio · 1 Tháng", "tier": "studio"})
+    studio_full = client.get("/api/v1/license/status?force=true").json()
+    assert studio_full["tier"] == "studio"
+    assert studio_full["entitlements"]["allow_full_features"] is True
+    assert studio_full["full_features_enabled"] is True
+
+    assert client.get("/api/v1/facebook/pages").status_code == 200
+    assert client.get("/api/v1/analytics/pages").status_code == 200
+    assert client.get("/api/v1/autopost/settings").status_code == 200
+
+    # 3. Admin toggles this Studio machine back to Lite (allow_full_features=False)
+    fake.custom_entitlements = {"allow_full_features": False}
+    studio_lite = client.get("/api/v1/license/status?force=true").json()
+    assert studio_lite["tier"] == "studio"
+    assert studio_lite["entitlements"]["allow_full_features"] is False
+    assert studio_lite["full_features_enabled"] is False
+
+    r_blocked = client.get("/api/v1/autopost/settings")
+    assert r_blocked.status_code == 403
+    assert r_blocked.json()["detail"]["code"] == "FULL_FEATURES_REQUIRED"
+    assert client.get("/api/v1/content/sources").status_code == 200
+
+    # 4. Backward-compatibility: older Apps Script payload omitting allow_full_features still passes HMAC v2
+    fake.custom_entitlements = None
+    legacy_ent = resolve_entitlements_dict("studio", None)
+    legacy_ent.pop("allow_full_features", None)
+    fake.raw_entitlements_json_override = _json.dumps(legacy_ent, separators=(",", ":"), sort_keys=True)
+    studio_compat = client.get("/api/v1/license/status?force=true").json()
+    assert studio_compat["is_unlocked"] is True
+    assert studio_compat["full_features_enabled"] is True
+    assert client.get("/api/v1/facebook/pages").status_code == 200

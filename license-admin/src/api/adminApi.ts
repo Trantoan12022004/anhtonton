@@ -104,6 +104,7 @@ export function updateLicenseAdmin(
     plan_code?: string;
     tier?: LicenseTier;
     custom_entitlements_json?: string;
+    full_mode_override?: "full" | "lite" | "default";
     admin_note?: string;
   },
 ): Promise<{ ok: boolean; license: AdminLicenseRecord }> {

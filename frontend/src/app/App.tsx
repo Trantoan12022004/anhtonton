@@ -85,18 +85,33 @@ const NAV_ITEMS: NavItem[] = [
   },
 ];
 
-// Bản Lite chỉ hiển thị Content, Media Studio & Bản quyền trên UI.
-// Toàn bộ logic/module của các tab khác vẫn giữ nguyên; muốn mở lại tab nào chỉ cần thêm id vào mảng này.
-const VISIBLE_NAV_IDS: readonly NavItemId[] = ["content", "media", "license"];
-const VISIBLE_NAV_ITEMS = NAV_ITEMS.filter((item) => VISIBLE_NAV_IDS.includes(item.id));
-const DEFAULT_NAV_ID: NavItemId = VISIBLE_NAV_ITEMS[0]?.id ?? "content";
+// Chế độ Lite mặc định chỉ hiển thị Content, Media Studio & Bản quyền.
+// Khi máy kích hoạt gói Studio và được bật chế độ Full từ Web Admin -> mở đủ 8 tab Bản Full.
+const LITE_NAV_IDS: readonly NavItemId[] = ["content", "media", "license"];
+const FULL_NAV_IDS: readonly NavItemId[] = [
+  "analytics",
+  "facebook",
+  "content",
+  "autopost",
+  "media",
+  "issues",
+  "system",
+  "license",
+];
+const DEFAULT_NAV_ID: NavItemId = "content";
 
 export function App() {
   const updater = useAppUpdater();
   const license = useLicenseGate();
   const [activeNav, setActiveNav] = useState<NavItemId>(DEFAULT_NAV_ID);
-  const isTabVisible = (id: NavItemId) => VISIBLE_NAV_IDS.includes(id);
-  const effectiveNav: NavItemId = !license.isUnlocked ? "license" : activeNav;
+  const visibleNavIds = license.hasFullFeatures ? FULL_NAV_IDS : LITE_NAV_IDS;
+  const visibleNavItems = NAV_ITEMS.filter((item) => visibleNavIds.includes(item.id));
+  const isTabVisible = (id: NavItemId) => visibleNavIds.includes(id);
+  const effectiveNav: NavItemId = !license.isUnlocked
+    ? "license"
+    : visibleNavIds.includes(activeNav)
+      ? activeNav
+      : DEFAULT_NAV_ID;
   const [autopostInitialTab, setAutopostInitialTab] = useState<"compose" | "campaigns">("compose");
   const [autopostHighlightId, setAutopostHighlightId] = useState<number | null>(null);
   const [globalRepostModal, setGlobalRepostModal] = useState<{
@@ -117,13 +132,28 @@ export function App() {
             <Layers className="h-4 w-4" />
           </div>
           <div>
-            <div className="text-sm font-semibold text-white">{APP_BRAND_NAME}</div>
-            <div className="text-[11px] text-zinc-500">{APP_SUBTITLE}</div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-sm font-semibold text-white">{APP_BRAND_NAME}</span>
+              {license.isUnlocked && (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${
+                    license.hasFullFeatures
+                      ? "bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40"
+                      : "bg-zinc-800 text-zinc-400 border border-zinc-700"
+                  }`}
+                >
+                  {license.hasFullFeatures ? "Full" : "Lite"}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-zinc-500">
+              {license.hasFullFeatures ? "Studio · Full Features" : APP_SUBTITLE}
+            </div>
           </div>
         </div>
 
         <nav className="mt-6 flex-1 space-y-1">
-          {VISIBLE_NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const lockedTab = !license.isUnlocked && item.id !== "license";
             const selected = item.id === effectiveNav;
             const daysLeft = license.statusData?.days_remaining ?? null;

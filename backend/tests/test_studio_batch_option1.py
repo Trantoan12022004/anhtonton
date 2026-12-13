@@ -293,3 +293,200 @@ def test_option1_batch_uses_settings_concurrency_and_serializes_heavy_ai(tmp_pat
 
     engine.dispose()
     get_settings.cache_clear()
+
+
+def test_option1_batch_cancel_mid_execution_stops_running_and_pending_items(tmp_path, monkeypatch):
+    import threading
+    import time
+    from app.modules.studio import pipeline as studio_pipeline
+    from app.modules.studio.render_engine import RenderCancelledError, RenderVideoResult
+
+    db_file = tmp_path / "batch_opt1_cancel.db"
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    v1 = media_dir / "reels_download" / "k1.mp4"
+    v2 = media_dir / "reels_download" / "k2.mp4"
+    v3 = media_dir / "reels_download" / "k3.mp4"
+    _make_sample_video(v1, "0x1e3a8a")
+    _make_sample_video(v2, "0x065f46")
+    _make_sample_video(v3, "0x7c2d12")
+
+    second_started = threading.Event()
+    second_partial_path: list[Path] = []
+    render_calls = 0
+
+    def fake_render(*, input_video, output_video, spec, cancel_event=None, **kwargs):
+        nonlocal render_calls
+        render_calls += 1
+        call_num = render_calls
+        output_video.parent.mkdir(parents=True, exist_ok=True)
+        if call_num == 1:
+            output_video.write_bytes(input_video.read_bytes())
+            return RenderVideoResult(
+                output_path=output_video,
+                subtitle_segments_count=0,
+                encoder_used="libx264",
+            )
+
+        # Simulate a long-running second render writing a partial file
+        output_video.write_bytes(b"partial-mp4-data")
+        second_partial_path.append(output_video)
+        second_started.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RenderCancelledError("Tiến trình render đã bị hủy.")
+            time.sleep(0.02)
+        raise AssertionError("Expected cancel_event to be set before timeout")
+
+    monkeypatch.setattr(studio_pipeline, "render_video_with_preset", fake_render)
+
+    with TestClient(app) as client:
+        p_resp = client.post(
+            "/api/v1/studio/presets",
+            json={"name": "Cancel Test Preset", "enhance_mode": "none"},
+        )
+        assert p_resp.status_code == 201, p_resp.text
+        preset_id = p_resp.json()["id"]
+
+        start_resp = client.post(
+            "/api/v1/studio/jobs/batch",
+            json={
+                "video_paths": [str(v1), str(v2), str(v3)],
+                "preset_ids": [preset_id],
+                "max_concurrency": 1,
+            },
+        )
+        assert start_resp.status_code == 202, start_resp.text
+        job_id = start_resp.json()["id"]
+
+        assert second_started.wait(timeout=5.0), "Second video never started rendering"
+
+        cancel_resp = client.post(f"/api/v1/studio/jobs/batch/{job_id}/cancel")
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        cancelled_job = cancel_resp.json()
+        assert cancelled_job["status"] == "cancelled"
+        assert cancelled_job["completed_items"] == 1
+
+        # Wait briefly for background worker cleanup to remove the partial file
+        deadline = time.monotonic() + 3.0
+        while second_partial_path and second_partial_path[0].exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        assert second_partial_path and not second_partial_path[0].exists()
+        assert render_calls == 2  # 3rd pending video must never start
+
+        detail = client.get(f"/api/v1/studio/jobs/batch/{job_id}").json()
+        assert detail["status"] == "cancelled"
+        statuses = [it["status"] for it in detail["items"]]
+        assert statuses == ["completed", "cancelled", "cancelled"]
+
+        # Only the 1 completed video should exist in Tab Content
+        content_items = client.get("/api/v1/content").json()["items"]
+        assert len(content_items) == 1
+
+        # Cancelled job can be deleted cleanly
+        del_resp = client.delete(f"/api/v1/studio/jobs/batch/{job_id}")
+        assert del_resp.status_code == 204
+
+    engine.dispose()
+    get_settings.cache_clear()
+
+
+def test_option1_orphaned_running_batch_job_auto_recovers_to_cancelled(tmp_path, monkeypatch):
+    from app.modules.studio.models import StudioBatchItem, StudioBatchJob
+
+    db_file = tmp_path / "batch_opt1_orphan.db"
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+    get_settings.cache_clear()
+
+    engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False}
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    with TestingSessionLocal() as seed_db:
+        orphan = StudioBatchJob(
+            batch_slug="batch-orphan-test",
+            status="running",
+            total_items=2,
+            completed_items=0,
+            failed_items=0,
+            output_dir=str(media_dir / "studio_outputs" / "batch-orphan-test"),
+            max_concurrency=2,
+        )
+        seed_db.add(orphan)
+        seed_db.flush()
+        seed_db.add(
+            StudioBatchItem(
+                job_id=orphan.id,
+                source_video_path=str(media_dir / "a.mp4"),
+                source_video_name="a.mp4",
+                preset_id=None,
+                preset_name="Preset A",
+                status="running",
+                progress_percent=42.0,
+                progress_message="Đang render...",
+            )
+        )
+        seed_db.add(
+            StudioBatchItem(
+                job_id=orphan.id,
+                source_video_path=str(media_dir / "b.mp4"),
+                source_video_name="b.mp4",
+                preset_id=None,
+                preset_name="Preset A",
+                status="pending",
+                progress_percent=0.0,
+                progress_message="Đang chờ lượt render...",
+            )
+        )
+        seed_db.commit()
+        orphan_id = orphan.id
+
+    app = create_app()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as client:
+        jobs = client.get("/api/v1/studio/jobs/batch").json()
+        assert len(jobs) == 1
+        assert jobs[0]["id"] == orphan_id
+        assert jobs[0]["status"] == "cancelled"
+        assert [it["status"] for it in jobs[0]["items"]] == ["cancelled", "cancelled"]
+
+        del_resp = client.delete(f"/api/v1/studio/jobs/batch/{orphan_id}")
+        assert del_resp.status_code == 204
+
+    engine.dispose()
+    get_settings.cache_clear()

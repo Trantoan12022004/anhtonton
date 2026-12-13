@@ -49,6 +49,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [campaignName, setCampaignName] = useState("");
   const [commentEnabled, setCommentEnabled] = useState(true);
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
+  const [isAiGenerated, setIsAiGenerated] = useState(true);
   const [cooldownHours, setCooldownHours] = useState("5");
   const [scheduledLocal, setScheduledLocal] = useState("");
 
@@ -60,6 +61,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     if (!s) return;
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
+    setIsAiGenerated(s.default_is_ai_generated ?? true);
     setCooldownHours(String(s.default_cooldown_hours));
   }, [settingsQuery.data]);
 
@@ -157,6 +159,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         cooldown_hours: Math.max(0, Number(cooldownHours) || 0),
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
     },
@@ -596,14 +599,26 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="text-xs text-zinc-400">
-            Đã chọn <strong className="text-white">{selectedPageIds.length}</strong> Fanpage &amp;{" "}
-            <strong className="text-white">
-              {selectedContentIds.length > 0
-                ? `${selectedContentIds.length} video chỉ định`
-                : "tự động lấy từ Kho Content chưa gán Page"}
-            </strong>
-            .
+          <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-400">
+            <span>
+              Đã chọn <strong className="text-white">{selectedPageIds.length}</strong> Fanpage &amp;{" "}
+              <strong className="text-white">
+                {selectedContentIds.length > 0
+                  ? `${selectedContentIds.length} video chỉ định`
+                  : "tự động lấy từ Kho Content chưa gán Page"}
+              </strong>
+              .
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200">
+              <input
+                type="checkbox"
+                checked={isAiGenerated}
+                onChange={(e) => setIsAiGenerated(e.target.checked)}
+                className="accent-fuchsia-500"
+              />
+              <Sparkles className="h-3 w-3 text-fuchsia-400" />
+              Gắn nhãn AI (AI info)
+            </label>
           </div>
           <div className="flex items-center gap-2">
             <button

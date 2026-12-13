@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { CalendarClock, ListChecks, Send, Sliders, Trophy } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { CalendarClock, Globe, ListChecks, Send, Sliders, Trophy } from "lucide-react";
+import { fetchAutoPostSettings } from "./api";
 import { AutoPostComposerPanel } from "./components/AutoPostComposerPanel";
 import { AutoPostSettingsPanel } from "./components/AutoPostSettingsPanel";
 import { CampaignsPanel } from "./components/CampaignsPanel";
@@ -21,6 +23,11 @@ export function AutoPostModule({
   const [highlightCampaignId, setHighlightCampaignId] = useState<number | null>(
     initialHighlightCampaignId,
   );
+  const settingsQuery = useQuery({
+    queryKey: ["autopost-settings"],
+    queryFn: fetchAutoPostSettings,
+    staleTime: 15_000,
+  });
 
   const [repostModal, setRepostModal] = useState<{
     pageId: number;
@@ -56,6 +63,18 @@ export function AutoPostModule({
             </p>
           </div>
         </div>
+
+        {settingsQuery.data?.proxy_enabled && settingsQuery.data?.proxy_configured && (
+          <button
+            type="button"
+            onClick={() => setSubTab("settings")}
+            title="Đang bật Proxy đi ra Internet cho toàn bộ luồng Facebook / Meta — bấm để xem cài đặt"
+            className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+          >
+            <Globe className="h-3.5 w-3.5 text-sky-400" />
+            Proxy ON: {settingsQuery.data.proxy_host}:{settingsQuery.data.proxy_port}
+          </button>
+        )}
       </div>
 
       {/* Sub-navigation */}
