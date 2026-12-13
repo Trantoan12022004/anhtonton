@@ -18,6 +18,7 @@ from app.modules.content.router import router as content_router
 from app.modules.facebook import models as _facebook_models  # noqa: F401
 from app.modules.facebook.router import router as facebook_router
 from app.modules.health.router import router as health_router, system_router
+from app.modules.health.storage_service import load_custom_media_dir_from_db
 from app.modules.media import models as _media_models  # noqa: F401
 from app.modules.media.router import router as media_router
 from app.modules.stories import models as _stories_models  # noqa: F401
@@ -35,6 +36,7 @@ async def lifespan(_app: FastAPI):
     _ = settings.resolved_media_dir
     init_db()
     with SessionLocal() as db:
+        load_custom_media_dir_from_db(db)
         load_meta_proxy_from_db(db)
         analytics_service.recover_orphaned_sync_jobs(db, force_all=True)
         autopost_service.recover_orphaned_campaigns(db)

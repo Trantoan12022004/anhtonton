@@ -8,7 +8,7 @@ import sys
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import get_active_custom_media_dir, get_settings
 from app.modules.health.schemas import (
     ClearCacheResponse,
     DatabaseStatus,
@@ -238,12 +238,30 @@ def _dir_size_bytes(root: Path, *, exclude_dirs: set[Path] | None = None) -> int
     return total
 
 
-def compute_storage_usage() -> StorageUsageOut:
+def compute_storage_usage(db: Session | None = None) -> StorageUsageOut:
     cfg = get_settings()
     media_dir = cfg.resolved_media_dir
+    default_media_dir = cfg.resolved_local_media_dir
     logs_dir = cfg.resolved_logs_dir
     thumbs_dir = cfg.resolved_thumbs_dir
     previews_dir = cfg.resolved_studio_previews_dir
+
+    configured_custom: str | None = None
+    if db is not None:
+        try:
+            from app.modules.studio.service import ensure_studio_settings
+
+            st_row = ensure_studio_settings(db)
+            raw_custom = (st_row.custom_media_dir or "").strip()
+            configured_custom = raw_custom or None
+        except Exception:
+            configured_custom = None
+
+    active_custom = get_active_custom_media_dir()
+    is_custom = active_custom is not None and (
+        os.path.normcase(str(media_dir.resolve())) != os.path.normcase(str(default_media_dir.resolve()))
+    )
+    unavailable = bool(configured_custom and active_custom is None)
 
     disk_total_gb = 0.0
     disk_free_gb = 0.0
@@ -262,6 +280,10 @@ def compute_storage_usage() -> StorageUsageOut:
 
     return StorageUsageOut(
         media_dir=str(media_dir),
+        default_media_dir=str(default_media_dir),
+        is_custom_media_dir=is_custom,
+        configured_custom_media_dir=configured_custom,
+        custom_media_dir_unavailable=unavailable,
         logs_dir=str(logs_dir),
         disk_total_gb=disk_total_gb,
         disk_free_gb=disk_free_gb,
@@ -306,7 +328,7 @@ def get_system_settings(db: Session) -> SystemSettingsOut:
     cfg = get_settings()
     studio_row = ensure_studio_settings(db)
     hardware = detect_hardware_profile()
-    storage = compute_storage_usage()
+    storage = compute_storage_usage(db)
     ffmpeg_status = check_ffmpeg(cfg.ffmpeg_path)
     configured_jobs = max(
         1,

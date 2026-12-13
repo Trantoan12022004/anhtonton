@@ -50,6 +50,10 @@ class HardwareProfileOut(BaseModel):
 
 class StorageUsageOut(BaseModel):
     media_dir: str
+    default_media_dir: str
+    is_custom_media_dir: bool = False
+    configured_custom_media_dir: str | None = None
+    custom_media_dir_unavailable: bool = False
     logs_dir: str
     disk_total_gb: float
     disk_free_gb: float
@@ -79,3 +83,21 @@ class ClearCacheResponse(BaseModel):
     freed_bytes: int
     removed_files: int
     message: str
+
+
+class StorageLocationUpdateRequest(BaseModel):
+    target_dir: str | None = None
+    reset_to_default: bool = False
+    move_existing: bool = False
+
+
+class StorageLocationUpdateResponse(BaseModel):
+    previous_media_dir: str
+    media_dir: str
+    is_custom: bool
+    moved_files: int = 0
+    moved_bytes: int = 0
+    skipped_locked_files: int = 0
+    updated_db_records: int = 0
+    message: str
+    settings: SystemSettingsOut

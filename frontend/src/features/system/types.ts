@@ -46,6 +46,10 @@ export interface HardwareProfile {
 
 export interface StorageUsage {
   media_dir: string;
+  default_media_dir: string;
+  is_custom_media_dir: boolean;
+  configured_custom_media_dir: string | null;
+  custom_media_dir_unavailable: boolean;
   logs_dir: string;
   disk_total_gb: number;
   disk_free_gb: number;
@@ -75,4 +79,22 @@ export interface ClearCacheResponse {
   freed_bytes: number;
   removed_files: number;
   message: string;
+}
+
+export interface StorageLocationUpdatePayload {
+  target_dir?: string | null;
+  reset_to_default?: boolean;
+  move_existing?: boolean;
+}
+
+export interface StorageLocationUpdateResponse {
+  previous_media_dir: string;
+  media_dir: string;
+  is_custom: boolean;
+  moved_files: number;
+  moved_bytes: number;
+  skipped_locked_files: number;
+  updated_db_records: number;
+  message: string;
+  settings: SystemSettings;
 }
