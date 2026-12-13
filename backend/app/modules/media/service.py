@@ -100,7 +100,11 @@ def ensure_default_media_setup(db: Session) -> tuple[MediaSettings, MediaFolderB
 def get_allowed_roots(db: Session) -> list[Path]:
     settings_row, _ = ensure_default_media_setup(db)
     cfg = get_settings()
-    roots: list[Path] = [cfg.resolved_media_dir, Path(settings_row.reels_download_dir)]
+    roots: list[Path] = [
+        cfg.resolved_media_dir,
+        cfg.resolved_local_media_dir,
+        Path(settings_row.reels_download_dir),
+    ]
     bookmarks = db.execute(select(MediaFolderBookmark)).scalars().all()
     for b in bookmarks:
         roots.append(Path(b.dir_path))
