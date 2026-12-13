@@ -37,7 +37,8 @@ from app.modules.sync import models as _sync_models  # noqa: F401
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     _ = settings.resolved_media_dir
-    if get_db not in _app.dependency_overrides:
+    is_isolated_test = get_db in _app.dependency_overrides
+    if not is_isolated_test:
         init_db()
         with SessionLocal() as db:
             load_custom_media_dir_from_db(db)
@@ -46,13 +47,14 @@ async def lifespan(_app: FastAPI):
             autopost_service.recover_orphaned_campaigns(db)
             studio_batch_pipeline.recover_orphaned_batch_jobs(db, force_all=True)
             studio_auto_pipeline.recover_orphaned_auto_jobs(db, force_all=True)
-    analytics_scheduler.start()
-    autopost_scheduler.start()
+        analytics_scheduler.start()
+        autopost_scheduler.start()
     try:
         yield
     finally:
-        autopost_scheduler.shutdown()
-        analytics_scheduler.shutdown()
+        if not is_isolated_test:
+            autopost_scheduler.shutdown()
+            analytics_scheduler.shutdown()
 
 
 def create_app() -> FastAPI:
