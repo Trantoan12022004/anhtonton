@@ -1,17 +1,25 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
+  Crop,
   Gauge,
+  Globe,
+  Image as ImageIcon,
   Loader2,
   MessageSquareText,
   Save,
   ShieldCheck,
   Sliders,
+  Sparkles,
+  Trash2,
   Trophy,
+  Wifi,
 } from "lucide-react";
-import { fetchAutoPostSettings, updateAutoPostSettings } from "../api";
+import { fetchAutoPostSettings, testAutoPostProxy, updateAutoPostSettings } from "../api";
+import type { AutoPostProxyTestResponse, AvatarCropMode } from "../types";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -24,11 +32,19 @@ export function AutoPostSettingsPanel() {
   const [topViewsLimit, setTopViewsLimit] = useState<string>("3");
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [defaultIsAiGenerated, setDefaultIsAiGenerated] = useState<boolean>(true);
   const [delayMin, setDelayMin] = useState<string>("60");
   const [delayMax, setDelayMax] = useState<string>("120");
   const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
   const [commentDelayMax, setCommentDelayMax] = useState<string>("60");
   const [maxPostsPerHour, setMaxPostsPerHour] = useState<string>("8");
+  const [autoSetAvatar, setAutoSetAvatar] = useState<boolean>(true);
+  const [avatarCropMode, setAvatarCropMode] = useState<AvatarCropMode>("square_center");
+  const [avatarDelayMin, setAvatarDelayMin] = useState<string>("30");
+  const [avatarDelayMax, setAvatarDelayMax] = useState<string>("60");
+  const [proxyEnabled, setProxyEnabled] = useState<boolean>(false);
+  const [proxyRawInput, setProxyRawInput] = useState<string>("");
+  const [proxyTestResult, setProxyTestResult] = useState<AutoPostProxyTestResponse | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -38,11 +54,17 @@ export function AutoPostSettingsPanel() {
     setTopViewsLimit(String(s.default_top_views_limit));
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix);
+    setDefaultIsAiGenerated(s.default_is_ai_generated ?? true);
     setDelayMin(String(s.delay_min_seconds));
     setDelayMax(String(s.delay_max_seconds));
     setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
     setCommentDelayMax(String(s.comment_delay_max_seconds ?? 60));
     setMaxPostsPerHour(String(s.max_posts_per_token_per_hour ?? 8));
+    setAutoSetAvatar(s.auto_set_avatar_on_first_post ?? true);
+    setAvatarCropMode(s.avatar_crop_mode ?? "square_center");
+    setAvatarDelayMin(String(s.avatar_delay_min_seconds ?? 30));
+    setAvatarDelayMax(String(s.avatar_delay_max_seconds ?? 60));
+    setProxyEnabled(Boolean(s.proxy_enabled));
   }, [settingsQuery.data]);
 
   const saveMutation = useMutation({
@@ -52,16 +74,54 @@ export function AutoPostSettingsPanel() {
         default_top_views_limit: Math.max(1, Math.min(50, Number(topViewsLimit) || 3)),
         default_comment_enabled: commentEnabled,
         default_comment_prefix: commentPrefix.trim() || "FULL STORY",
+        default_is_ai_generated: defaultIsAiGenerated,
         delay_min_seconds: Math.max(0, Math.min(3600, Number(delayMin) || 0)),
         delay_max_seconds: Math.max(0, Math.min(3600, Number(delayMax) || 0)),
         comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
         comment_delay_max_seconds: Math.max(0, Math.min(1800, Number(commentDelayMax) || 0)),
         max_posts_per_token_per_hour: Math.max(0, Math.min(60, Number(maxPostsPerHour) || 0)),
+        auto_set_avatar_on_first_post: autoSetAvatar,
+        avatar_crop_mode: avatarCropMode,
+        avatar_delay_min_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMin) || 0)),
+        avatar_delay_max_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMax) || 0)),
+        proxy_enabled: proxyEnabled,
+        proxy_raw: proxyRawInput.trim() ? proxyRawInput.trim() : undefined,
       }),
     onSuccess: () => {
+      setProxyRawInput("");
       void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
       setSavedNotice("Đã lưu cài đặt Auto Post thành công!");
       setTimeout(() => setSavedNotice(null), 3500);
+    },
+  });
+
+  const clearProxyMutation = useMutation({
+    mutationFn: () => updateAutoPostSettings({ clear_proxy: true, proxy_enabled: false }),
+    onSuccess: () => {
+      setProxyRawInput("");
+      setProxyEnabled(false);
+      setProxyTestResult(null);
+      void queryClient.invalidateQueries({ queryKey: ["autopost-settings"] });
+      setSavedNotice("Đã xóa cấu hình Proxy và chuyển về kết nối trực tiếp.");
+      setTimeout(() => setSavedNotice(null), 3500);
+    },
+  });
+
+  const testProxyMutation = useMutation({
+    mutationFn: () => testAutoPostProxy(proxyRawInput.trim() || null),
+    onSuccess: (res) => {
+      setProxyTestResult(res);
+    },
+    onError: (err) => {
+      setProxyTestResult({
+        ok: false,
+        outbound_ip: null,
+        latency_ms: null,
+        meta_reachable: false,
+        meta_latency_ms: null,
+        proxy_masked: null,
+        message: (err as Error).message,
+      });
     },
   });
 
@@ -188,6 +248,236 @@ export function AutoPostSettingsPanel() {
           <p className="text-[11px] text-zinc-500">
             Mặc định 30–60 giây. Hệ thống đăng xong toàn bộ Reels trước, sau đó mới quay lại đi bình luận giãn cách từng bài để hành vi tự nhiên và giảm lỗi processing.
           </p>
+        </div>
+
+        {/* AI Self-Disclosure Label ("AI info") */}
+        <div className="space-y-2 rounded-xl border border-fuchsia-500/25 bg-fuchsia-950/15 p-4">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-fuchsia-200">
+            <input
+              type="checkbox"
+              checked={defaultIsAiGenerated}
+              onChange={(e) => setDefaultIsAiGenerated(e.target.checked)}
+              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-fuchsia-500"
+            />
+            <Sparkles className="h-3.5 w-3.5 text-fuchsia-400" />
+            Tự động gắn nhãn AI (AI info) khi đăng Reels
+          </label>
+          <p className="text-[11px] text-zinc-400">
+            Mặc định bật. Khi xuất bản Reels qua Meta Graph API, hệ thống tự gửi{" "}
+            <code className="rounded bg-fuchsia-500/15 px-1 py-0.5 text-fuchsia-200">is_ai_generated=true</code>{" "}
+            để Facebook hiển thị nhãn minh bạch nội dung AI (có thể bật/tắt riêng cho từng chiến dịch).
+          </p>
+        </div>
+
+        {/* First-Post Auto Avatar from Video Preview Frame */}
+        <div className="space-y-3 rounded-xl border border-indigo-500/25 bg-indigo-950/15 p-4">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-indigo-200">
+            <input
+              type="checkbox"
+              checked={autoSetAvatar}
+              onChange={(e) => setAutoSetAvatar(e.target.checked)}
+              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
+            />
+            <ImageIcon className="h-3.5 w-3.5 text-indigo-400" />
+            Tự động đặt Avatar Page từ frame preview video (chỉ bài đăng đầu tiên)
+          </label>
+          <p className="text-[11px] text-zinc-400">
+            Khi đăng bài mới đầu tiên lên Page mới (0 bài đăng, chưa từng tự đổi avatar), hệ thống cắt frame preview đầu tiên của video để đặt ảnh đại diện Page, nghỉ chờ rồi mới đăng Reels. Các bài sau &amp; bài Đăng lại / Top View sẽ tự động bỏ qua.
+          </p>
+
+          <div className={`space-y-3 pt-1 ${!autoSetAvatar ? "opacity-50" : ""}`}>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                <Crop className="h-3.5 w-3.5 text-indigo-400" />
+                Kiểu cắt khung hình Avatar (lưu cố định cho mọi lần đăng sau)
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={!autoSetAvatar}
+                  onClick={() => setAvatarCropMode("square_center")}
+                  className={`rounded-lg border p-3 text-left transition ${
+                    avatarCropMode === "square_center"
+                      ? "border-indigo-500 bg-indigo-500/15 text-white"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>Cắt vuông chính giữa (1:1)</span>
+                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                      Khuyên dùng
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    Cắt chính giữa 720×720px vừa khít hình tròn Avatar Facebook, không bị lệch khung.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!autoSetAvatar}
+                  onClick={() => setAvatarCropMode("original_frame")}
+                  className={`rounded-lg border p-3 text-left transition ${
+                    avatarCropMode === "original_frame"
+                      ? "border-indigo-500 bg-indigo-500/15 text-white"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">Giữ nguyên khung preview gốc</div>
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    Giữ nguyên tỉ lệ gốc 9:16 của frame preview video và để Facebook tự căn khung.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-zinc-300">
+                  Thời gian nghỉ chờ sau đổi Avatar tối thiểu (giây)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="1800"
+                  disabled={!autoSetAvatar}
+                  value={avatarDelayMin}
+                  onChange={(e) => setAvatarDelayMin(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500 disabled:opacity-50"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-zinc-300">
+                  Thời gian nghỉ chờ sau đổi Avatar tối đa (giây)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="1800"
+                  disabled={!autoSetAvatar}
+                  value={avatarDelayMax}
+                  onChange={(e) => setAvatarDelayMax(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-indigo-500 disabled:opacity-50"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Mặc định 30–60 giây. Nếu đổi Avatar gặp lỗi không nghiêm trọng, hệ thống vẫn ghi cảnh báo và tiếp tục đăng Reels bình thường.
+            </p>
+          </div>
+        </div>
+
+        {/* Outbound Proxy for all Facebook / Meta API traffic */}
+        <div className="space-y-3 rounded-xl border border-sky-500/25 bg-sky-950/15 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-sky-200">
+              <input
+                type="checkbox"
+                checked={proxyEnabled}
+                onChange={(e) => setProxyEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+              />
+              <Globe className="h-3.5 w-3.5 text-sky-400" />
+              Bật Proxy đi ra Internet cho toàn bộ kết nối Facebook / Meta
+            </label>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                settingsQuery.data?.proxy_enabled && settingsQuery.data?.proxy_configured
+                  ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "border border-zinc-700 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              {settingsQuery.data?.proxy_enabled && settingsQuery.data?.proxy_configured
+                ? `Đang dùng Proxy (${settingsQuery.data.proxy_host}:${settingsQuery.data.proxy_port})`
+                : "Đang đi thẳng IP máy"}
+            </span>
+          </div>
+
+          <p className="text-[11px] text-zinc-400">
+            Áp dụng cho toàn bộ luồng gọi Meta Graph API: <strong>Đăng Reels, Bình luận đầu tiên, Đổi Avatar, Đồng bộ Analytics, Kiểm tra Token &amp; BM</strong>. Chế độ <strong>Fail-closed</strong>: khi đã bật Proxy, nếu proxy lỗi/hết hạn hệ thống sẽ báo lỗi và <strong>không</strong> tự rớt về IP thật của máy.
+          </p>
+
+          {settingsQuery.data?.proxy_configured && settingsQuery.data.proxy_masked && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
+              <span>
+                Proxy đã lưu:{" "}
+                <code className="rounded bg-zinc-900 px-1.5 py-0.5 text-sky-300">
+                  {settingsQuery.data.proxy_masked}
+                </code>
+              </span>
+              <button
+                type="button"
+                onClick={() => clearProxyMutation.mutate()}
+                disabled={clearProxyMutation.isPending}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" />
+                Xóa proxy
+              </button>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-zinc-300">
+              {settingsQuery.data?.proxy_configured
+                ? "Nhập chuỗi Proxy mới để thay thế (để trống nếu giữ nguyên Proxy đã lưu)"
+                : "Chuỗi cấu hình HTTP Proxy (host:port:user:pass hoặc http://user:pass@host:port)"}
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={proxyRawInput}
+                onChange={(e) => setProxyRawInput(e.target.value)}
+                placeholder="host:port:username:password (hoặc host:port)"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => testProxyMutation.mutate()}
+                disabled={
+                  testProxyMutation.isPending ||
+                  (!proxyRawInput.trim() && !settingsQuery.data?.proxy_configured)
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                {testProxyMutation.isPending ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="h-3.5 w-3.5" />
+                )}
+                Kiểm tra Proxy
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Hỗ trợ dán nhanh dạng <code>host:port:user:pass</code>, <code>host:port</code>, <code>user:pass@host:port</code> hoặc <code>http://user:pass@host:port</code>. Mật khẩu luôn được ẩn khỏi log và giao diện sau khi lưu.
+            </p>
+          </div>
+
+          {proxyTestResult && (
+            <div
+              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                proxyTestResult.ok
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+              }`}
+            >
+              {proxyTestResult.ok ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              )}
+              <div className="space-y-0.5">
+                <div>{proxyTestResult.message}</div>
+                {proxyTestResult.ok && proxyTestResult.proxy_masked && (
+                  <div className="text-[11px] text-emerald-400/80">
+                    Endpoint: <code>{proxyTestResult.proxy_masked}</code>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Phase 1 Publish Delay & Hourly Cap */}

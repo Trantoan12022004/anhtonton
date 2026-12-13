@@ -15,6 +15,7 @@ export interface LicenseEntitlements {
   max_concurrency: number;
   allow_enhance_hd_fast: boolean;
   allow_ai_subtitles: boolean;
+  allow_full_features?: boolean;
   stories_daily_limit: number;
   offline_grace_hours: number;
 }
@@ -52,6 +53,7 @@ export interface LicenseStatus {
   app_version: string;
   status: LicenseStatusCode;
   is_unlocked: boolean;
+  full_features_enabled?: boolean;
   enforcement_enabled: boolean;
   sheet_configured: boolean;
   offline_grace_active: boolean;

@@ -130,10 +130,7 @@ def upscale_video_realesrgan_vulkan(
         )
 
     def _run_cancellable_cmd(
-        cmd: list[str],
-        *,
-        cwd: str | None = None,
-        timeout_sec: float = 600.0,
+        cmd: list[str], *, cwd: str | None = None, timeout_sec: float = 600.0
     ) -> tuple[int, str, str]:
         if cancel_event is not None and cancel_event.is_set():
             raise RenderCancelledError("Tiến trình render đã bị hủy.")

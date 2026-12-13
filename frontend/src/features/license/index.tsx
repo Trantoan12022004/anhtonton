@@ -68,6 +68,7 @@ const FALLBACK_ENTITLEMENTS: Record<LicenseTier, LicenseEntitlements> = {
     max_concurrency: 1,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: false,
+    allow_full_features: false,
     stories_daily_limit: 5,
     offline_grace_hours: 0,
   },
@@ -78,6 +79,7 @@ const FALLBACK_ENTITLEMENTS: Record<LicenseTier, LicenseEntitlements> = {
     max_concurrency: 2,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 50,
     offline_grace_hours: 24,
   },
@@ -88,6 +90,7 @@ const FALLBACK_ENTITLEMENTS: Record<LicenseTier, LicenseEntitlements> = {
     max_concurrency: 5,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 150,
     offline_grace_hours: 48,
   },
@@ -98,6 +101,7 @@ const FALLBACK_ENTITLEMENTS: Record<LicenseTier, LicenseEntitlements> = {
     max_concurrency: 8,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: true,
     stories_daily_limit: -1,
     offline_grace_hours: 72,
   },
@@ -257,6 +261,11 @@ function buildTierFeatures(tier: LicenseTier, ent: LicenseEntitlements): Compari
         : "Không giới hạn sản lượng Auto Reels & Đăng Truyện mỗi ngày",
       unlocked: isStudio,
       highlight: isStudio,
+    },
+    {
+      label: "Mở khóa Bản Full (Fanpage Analytics, Token/BM, Auto Post, Proxy, Cài đặt)",
+      unlocked: isStudio && Boolean(ent.allow_full_features ?? isStudio),
+      highlight: isStudio && Boolean(ent.allow_full_features ?? isStudio),
     },
     {
       label: "AI Phụ đề tiếng Anh offline (Whisper)",
@@ -535,6 +544,19 @@ export function LicenseModule({
                 >
                   <Crown className="h-3 w-3" />
                   Hạng {currentTierMeta.label}
+                </span>
+              )}
+
+              {isActive && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                    statusData?.full_features_enabled
+                      ? "border-fuchsia-500/40 bg-fuchsia-500/20 text-fuchsia-200"
+                      : "border-zinc-700 bg-zinc-800/80 text-zinc-300"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {statusData?.full_features_enabled ? "Chế độ: Bản Full" : "Chế độ: Bản Lite"}
                 </span>
               )}
 

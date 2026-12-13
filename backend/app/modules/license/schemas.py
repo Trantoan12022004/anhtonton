@@ -8,6 +8,7 @@ class LicenseEntitlementsOut(BaseModel):
     max_concurrency: int = 2
     allow_enhance_hd_fast: bool = True
     allow_ai_subtitles: bool = True
+    allow_full_features: bool = False
     stories_daily_limit: int = 50
     offline_grace_hours: int = 24
 
@@ -39,6 +40,7 @@ class LicenseStatusOut(BaseModel):
     app_version: str
     status: str  # unlicensed | pending | active | expired | revoked | rejected
     is_unlocked: bool
+    full_features_enabled: bool = False
     enforcement_enabled: bool
     sheet_configured: bool
     offline_grace_active: bool = False

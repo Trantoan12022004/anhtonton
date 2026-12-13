@@ -15,6 +15,7 @@ export interface PlanEntitlements {
   max_concurrency: number;
   allow_enhance_hd_fast: boolean;
   allow_ai_subtitles: boolean;
+  allow_full_features: boolean;
   stories_daily_limit: number;
   offline_grace_hours: number;
 }
@@ -184,6 +185,7 @@ export const TIER_DEFAULT_ENTITLEMENTS: Record<LicenseTier, PlanEntitlements> = 
     max_concurrency: 1,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: false,
+    allow_full_features: false,
     stories_daily_limit: 5,
     offline_grace_hours: 0,
   },
@@ -194,6 +196,7 @@ export const TIER_DEFAULT_ENTITLEMENTS: Record<LicenseTier, PlanEntitlements> = 
     max_concurrency: 2,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 50,
     offline_grace_hours: 24,
   },
@@ -204,6 +207,7 @@ export const TIER_DEFAULT_ENTITLEMENTS: Record<LicenseTier, PlanEntitlements> = 
     max_concurrency: 5,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 150,
     offline_grace_hours: 48,
   },
@@ -214,6 +218,7 @@ export const TIER_DEFAULT_ENTITLEMENTS: Record<LicenseTier, PlanEntitlements> = 
     max_concurrency: 8,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: true,
     stories_daily_limit: -1,
     offline_grace_hours: 72,
   },

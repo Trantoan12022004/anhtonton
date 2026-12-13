@@ -47,12 +47,18 @@ export function useLicenseGate() {
   const statusData = query.data ?? null;
   const isInitialLoading = query.isLoading && !statusData;
   const isUnlocked = Boolean(statusData?.is_unlocked);
+  const hasFullFeatures = Boolean(
+    isUnlocked &&
+      (statusData?.full_features_enabled ??
+        (statusData?.tier === "studio" && Boolean(statusData?.entitlements?.allow_full_features))),
+  );
 
   return {
     statusData,
     isInitialLoading,
     isRefreshing: isManualRefreshing || query.isFetching,
     isUnlocked,
+    hasFullFeatures,
     error: query.error?.message ?? null,
     refreshStatus,
     setLicenseData,

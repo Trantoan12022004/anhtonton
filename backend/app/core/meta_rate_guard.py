@@ -10,13 +10,16 @@ import time
 from typing import Any
 
 # Meta error codes that indicate rate limits or spam/action blocks -> must trip circuit breaker immediately.
-CIRCUIT_BREAKER_ERROR_CODES: frozenset[int] = frozenset({368, 4, 17, 32, 613})
+# Includes BUC Page/Account rate-limit codes (80000, 80001, 80003).
+CIRCUIT_BREAKER_ERROR_CODES: frozenset[int] = frozenset({368, 4, 17, 32, 613, 80000, 80001, 80003})
 
 # Auth/session/app-deleted fatal errors that should immediately abort bulk sync/publish runs.
 AUTH_FATAL_ERROR_CODES: frozenset[int] = frozenset({190, 102, 463, 467})
 
-# Trigger automatic cooldown whenever Meta usage headers exceed 70%.
+# Trigger automatic cooldown whenever Meta usage headers exceed 70% (reads) or 50% (BM write mutations).
 USAGE_COOLDOWN_THRESHOLD_PCT: float = 70.0
+WRITE_USAGE_COOLDOWN_THRESHOLD_PCT: float = 50.0
+WRITE_USAGE_SLOWDOWN_THRESHOLD_PCT: float = 35.0
 
 DEFAULT_CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = 1800  # 30 minutes
 
@@ -301,10 +304,11 @@ def inspect_response_usage(
     token: str,
     headers: Mapping[str, str] | None,
     *,
+    threshold_pct: float | None = None,
     raise_on_cooldown: bool = False,
 ) -> CooldownState | None:
-    """Record Meta usage headers and optionally raise immediately when usage exceeds 70%."""
-    state = meta_rate_guard.record_response_headers(token, headers)
+    """Record Meta usage headers and optionally raise immediately when usage exceeds threshold."""
+    state = meta_rate_guard.record_response_headers(token, headers, threshold_pct=threshold_pct)
     if state is not None and raise_on_cooldown:
         rem = max(1, state.remaining_seconds())
         from app.modules.facebook.graph_client import MetaGraphError

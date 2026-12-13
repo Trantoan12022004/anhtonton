@@ -1,10 +1,15 @@
+import asyncio
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
+import random
+from typing import Any
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import delete, desc, func, select
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
+from app.core.database import SessionLocal
+from app.core.meta_rate_guard import AUTH_FATAL_ERROR_CODES, is_circuit_breaker_error, meta_rate_guard
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
 from app.modules.analytics.models import (
     FbPageSnapshot,
@@ -13,7 +18,15 @@ from app.modules.analytics.models import (
     FbReelSnapshot,
 )
 from app.modules.facebook.graph_client import MetaGraphClient, MetaGraphError
-from app.modules.facebook.models import FbPage, FbToken, FbTokenGroup, FbTokenPage
+from app.modules.facebook.models import (
+    FbBmPage,
+    FbBmSystemUser,
+    FbPage,
+    FbToken,
+    FbTokenGroup,
+    FbTokenPage,
+    FbTokenPageExclusion,
+)
 from app.modules.facebook.schemas import (
     GroupSyncResponse,
     InsightMetricSample,
@@ -326,6 +339,192 @@ def _purge_orphan_pages(db: Session, candidate_page_ids: list[int] | None = None
     return len(orphan_ids)
 
 
+def detach_page_link_locally(
+    db: Session,
+    token_id: int,
+    page_id: int,
+    *,
+    record_exclusion: bool,
+    purge_orphan: bool = True,
+    reason: str | None = None,
+    fb_system_user_id: str | None = None,
+    sync_bm_cache: bool = False,
+) -> dict[str, Any]:
+    """Detach a single (token, page) link in local DB, update exclusions/priorities/BM cache, and optionally purge orphan Page."""
+    link = db.execute(
+        select(FbTokenPage)
+        .options(selectinload(FbTokenPage.page), selectinload(FbTokenPage.token))
+        .where(FbTokenPage.token_id == token_id, FbTokenPage.page_id == page_id)
+    ).scalar_one_or_none()
+    if link is None:
+        return {"removed": False, "page_purged": False, "fb_page_id": None}
+
+    fb_page_id = link.page.fb_page_id if link.page else None
+    page_name = link.page.name if link.page else None
+    su_id = fb_system_user_id or (link.token.fb_user_id if link.token else None)
+    now = _utcnow()
+
+    db.delete(link)
+    db.flush()
+
+    if fb_page_id:
+        existing_exc = db.execute(
+            select(FbTokenPageExclusion).where(
+                FbTokenPageExclusion.token_id == token_id,
+                FbTokenPageExclusion.fb_page_id == fb_page_id,
+            )
+        ).scalar_one_or_none()
+        if record_exclusion:
+            if existing_exc is None:
+                db.add(
+                    FbTokenPageExclusion(
+                        token_id=token_id,
+                        fb_page_id=fb_page_id,
+                        page_name=page_name,
+                        reason=(reason or "").strip() or None,
+                        excluded_at=now,
+                    )
+                )
+            else:
+                existing_exc.page_name = page_name
+                existing_exc.reason = (reason or "").strip() or existing_exc.reason
+                existing_exc.excluded_at = now
+        elif existing_exc is not None:
+            db.delete(existing_exc)
+
+        if sync_bm_cache and su_id:
+            # Keep local BM Admin Center cache consistent without triggering another Meta scan
+            bm_sus = (
+                db.execute(
+                    select(FbBmSystemUser).where(FbBmSystemUser.fb_system_user_id == su_id)
+                )
+                .scalars()
+                .all()
+            )
+            for bsu in bm_sus:
+                cur_pids = _loads_str_list(bsu.assigned_page_ids_json)
+                if fb_page_id in cur_pids:
+                    bsu.assigned_page_ids_json = json.dumps([p for p in cur_pids if p != fb_page_id])
+
+            bm_pages = (
+                db.execute(select(FbBmPage).where(FbBmPage.fb_page_id == fb_page_id))
+                .scalars()
+                .all()
+            )
+            for bp in bm_pages:
+                try:
+                    raw_au = json.loads(bp.assigned_users_json or "[]")
+                except json.JSONDecodeError:
+                    raw_au = []
+                if isinstance(raw_au, list):
+                    filtered_au = [
+                        item
+                        for item in raw_au
+                        if not (isinstance(item, dict) and str(item.get("user_id") or "") == su_id)
+                    ]
+                    if len(filtered_au) != len(raw_au):
+                        bp.assigned_users_json = json.dumps(filtered_au, ensure_ascii=False)
+
+    db.flush()
+    purged_count = _purge_orphan_pages(db, [page_id]) if purge_orphan else 0
+    if purged_count == 0:
+        _normalize_page_token_priorities(db, [page_id])
+    return {
+        "removed": True,
+        "page_purged": purged_count > 0,
+        "fb_page_id": fb_page_id,
+    }
+
+
+def remove_bm_page_from_local_cache(db: Session, bm_conn_id: int | None, fb_page_id: str) -> bool:
+    """Remove a Page from local BM Admin Center cache (FbBmPage & FbBmSystemUser) after BM removal."""
+    pid = (fb_page_id or "").strip()
+    if not pid:
+        return False
+
+    page_stmt = select(FbBmPage).where(FbBmPage.fb_page_id == pid)
+    su_stmt = select(FbBmSystemUser)
+    if bm_conn_id is not None:
+        page_stmt = page_stmt.where(FbBmPage.bm_id == bm_conn_id)
+        su_stmt = su_stmt.where(FbBmSystemUser.bm_id == bm_conn_id)
+
+    removed_any = False
+    for bp in db.execute(page_stmt).scalars().all():
+        db.delete(bp)
+        removed_any = True
+
+    for bsu in db.execute(su_stmt).scalars().all():
+        cur_pids = _loads_str_list(bsu.assigned_page_ids_json)
+        if pid in cur_pids:
+            bsu.assigned_page_ids_json = json.dumps([p for p in cur_pids if p != pid])
+
+    db.flush()
+    return removed_any
+
+
+def add_bm_page_assignment_to_local_cache(
+    db: Session,
+    bm_conn_id: int | None,
+    fb_page_id: str,
+    su_id: str,
+    tasks: list[str],
+) -> None:
+    """Update local BM Admin Center cache immediately after POST /{page_id}/assigned_users succeeds."""
+    pid = (fb_page_id or "").strip()
+    uid = (su_id or "").strip()
+    if not pid or not uid:
+        return
+
+    su_stmt = select(FbBmSystemUser).where(FbBmSystemUser.fb_system_user_id == uid)
+    page_stmt = select(FbBmPage).where(FbBmPage.fb_page_id == pid)
+    if bm_conn_id is not None:
+        su_stmt = su_stmt.where(FbBmSystemUser.bm_id == bm_conn_id)
+        page_stmt = page_stmt.where(FbBmPage.bm_id == bm_conn_id)
+
+    for bsu in db.execute(su_stmt).scalars().all():
+        cur_pids = _loads_str_list(bsu.assigned_page_ids_json)
+        if pid not in cur_pids:
+            cur_pids.append(pid)
+            bsu.assigned_page_ids_json = json.dumps(cur_pids)
+
+    clean_tasks = [str(t).strip().upper() for t in tasks if str(t).strip()]
+    for bp in db.execute(page_stmt).scalars().all():
+        try:
+            raw_au = json.loads(bp.assigned_users_json or "[]")
+        except json.JSONDecodeError:
+            raw_au = []
+        if not isinstance(raw_au, list):
+            raw_au = []
+        updated = False
+        for item in raw_au:
+            if isinstance(item, dict) and str(item.get("user_id") or "") == uid:
+                item["tasks"] = clean_tasks
+                updated = True
+                break
+        if not updated:
+            raw_au.append({"user_id": uid, "tasks": clean_tasks})
+        bp.assigned_users_json = json.dumps(raw_au, ensure_ascii=False)
+    db.flush()
+
+
+def clear_token_page_exclusion(db: Session, token_id: int, fb_page_id: str) -> bool:
+    """Remove local sync exclusion for (token_id, fb_page_id) when user explicitly re-assigns a Page."""
+    pid = (fb_page_id or "").strip()
+    if not pid:
+        return False
+    existing = db.execute(
+        select(FbTokenPageExclusion).where(
+            FbTokenPageExclusion.token_id == token_id,
+            FbTokenPageExclusion.fb_page_id == pid,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        return False
+    db.delete(existing)
+    db.flush()
+    return True
+
+
 # --- Tokens & Page Sync ---
 
 
@@ -360,10 +559,20 @@ async def _apply_page_sync(
         if link.page is not None
     }
 
+    excluded_fb_page_ids = set(
+        db.execute(
+            select(FbTokenPageExclusion.fb_page_id).where(FbTokenPageExclusion.token_id == token.id)
+        )
+        .scalars()
+        .all()
+    )
+
     seen_fb_page_ids: set[str] = set()
     added_count = 0
 
     for rp in remote_pages:
+        if rp.fb_page_id in excluded_fb_page_ids:
+            continue
         seen_fb_page_ids.add(rp.fb_page_id)
         page = db.execute(
             select(FbPage).where(FbPage.fb_page_id == rp.fb_page_id)
@@ -1160,6 +1369,7 @@ def list_pages_overview(
                 name=page.name,
                 category=page.category,
                 avatar_url=page.avatar_url,
+                avatar_auto_set_at=page.avatar_auto_set_at,
                 followers_count=page.followers_count,
                 fan_count=page.fan_count,
                 token_count=token_count,

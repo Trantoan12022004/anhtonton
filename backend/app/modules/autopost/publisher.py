@@ -14,6 +14,11 @@ from app.core.meta_rate_guard import (
     is_circuit_breaker_error,
     record_meta_error,
 )
+from app.core.proxy import (
+    ProxyConfigurationError,
+    build_meta_httpx_kwargs,
+    format_meta_proxy_network_error,
+)
 from app.modules.facebook.graph_client import MetaGraphError
 
 
@@ -68,7 +73,7 @@ def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_
 
     if exc.status_code is not None and exc.status_code >= 500:
         return "transient"
-    if "timeout" in msg or "lỗi mạng" in msg or "connection" in msg:
+    if "timeout" in msg or "lỗi mạng" in msg or "connection" in msg or "proxy" in msg:
         return "transient"
 
     if exc.code is not None:
@@ -81,21 +86,40 @@ class MetaReelsPublisher:
 
     def __init__(self, graph_version: str | None = None, timeout: float = 120.0) -> None:
         settings = get_settings()
-        self.graph_version = (graph_version or settings.meta_graph_api_version).strip()
+        self.graph_version = (graph_version or settings.meta_reels_graph_api_version).strip()
         self.base_url = f"https://graph.facebook.com/{self.graph_version}"
         self.rupload_base = f"https://rupload.facebook.com/video-upload/{self.graph_version}"
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
+        self._client_proxy_gen: int | None = None
+        self._active_proxy_label: str | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self.timeout)
+        try:
+            proxy_kwargs, proxy_gen, proxy_label = build_meta_httpx_kwargs()
+        except ProxyConfigurationError as exc:
+            raise MetaGraphError(str(exc)) from exc
+
+        needs_recreate = (
+            self._client is None
+            or self._client.is_closed
+            or (self._client_proxy_gen is not None and self._client_proxy_gen != proxy_gen)
+            or (bool(proxy_kwargs) and self._client_proxy_gen != proxy_gen)
+        )
+        if needs_recreate:
+            self._client = httpx.AsyncClient(timeout=self.timeout, **proxy_kwargs)
+            self._client_proxy_gen = proxy_gen
+            self._active_proxy_label = proxy_label
+        else:
+            self._active_proxy_label = proxy_label
         return self._client
 
     async def aclose(self) -> None:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
         self._client = None
+        self._client_proxy_gen = None
+        self._active_proxy_label = None
 
     def _parse(self, response: httpx.Response) -> dict[str, Any]:
         try:
@@ -127,6 +151,7 @@ class MetaReelsPublisher:
         video_path: Path,
         description: str,
         *,
+        is_ai_generated: bool = False,
         on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> PublishedReelResult:
         if not video_path.is_file():
@@ -155,10 +180,10 @@ class MetaReelsPublisher:
                 headers=auth_headers,
                 data={"upload_phase": "start"},
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi khởi tạo phiên tải Reels lên Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi khởi tạo phiên tải Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "khởi tạo phiên tải Reels")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_start.headers)
         try:
@@ -211,10 +236,10 @@ class MetaReelsPublisher:
                 },
                 content=_stream_video_chunks(),
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi tải file video lên máy chủ rupload của Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi upload binary Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "upload binary Reels lên Meta")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_upload.headers)
         try:
@@ -227,21 +252,24 @@ class MetaReelsPublisher:
 
         # Phase 3: Finish & Publish Reel
         _emit("publishing", 88, 5.0, "Đang xuất bản Reels lên Fanpage...")
+        finish_payload: dict[str, str] = {
+            "upload_phase": "finish",
+            "video_id": video_id,
+            "video_state": "PUBLISHED",
+            "description": description or "",
+        }
+        if is_ai_generated:
+            finish_payload["is_ai_generated"] = "true"
         try:
             r_finish = await client.post(
                 f"{self.base_url}/{fb_page_id}/video_reels",
                 headers=auth_headers,
-                data={
-                    "upload_phase": "finish",
-                    "video_id": video_id,
-                    "video_state": "PUBLISHED",
-                    "description": description or "",
-                },
+                data=finish_payload,
             )
-        except httpx.TimeoutException as exc:
-            raise MetaGraphError("Timeout khi xác nhận xuất bản Reels trên Meta.") from exc
-        except httpx.HTTPError as exc:
-            raise MetaGraphError(f"Lỗi mạng khi xuất bản Reels: {exc}") from exc
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "xác nhận xuất bản Reels")
+            ) from exc
 
         inspect_response_usage(page_access_token, r_finish.headers)
         try:
@@ -343,12 +371,68 @@ class MetaReelsPublisher:
                     # Only retry transient / processing errors on next attempt (avoid spamming all targets)
                     break
                 except httpx.HTTPError as exc:
-                    last_exc = MetaGraphError(f"Lỗi mạng khi gửi bình luận đầu tiên: {exc}")
+                    last_exc = MetaGraphError(
+                        format_meta_proxy_network_error(exc, self._active_proxy_label, "gửi bình luận đầu tiên")
+                    )
                     break
 
         if isinstance(last_exc, MetaGraphError):
             raise last_exc
         raise MetaGraphError("Không thể đăng bình luận đầu tiên sau 2 lần thử.")
+
+    async def update_page_avatar(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        image_path: Path,
+    ) -> str | None:
+        """Upload a local JPEG/PNG image as the Facebook Page profile picture via Graph API."""
+        if not image_path.is_file():
+            raise MetaGraphError(f"Không tìm thấy file ảnh Avatar trên ổ đĩa: {image_path}")
+        image_bytes = await asyncio.to_thread(image_path.read_bytes)
+        if not image_bytes:
+            raise MetaGraphError("File ảnh Avatar rỗng (0 bytes).")
+
+        ensure_token_ready(page_access_token)
+        client = self._get_client()
+        auth_headers = {"Authorization": f"Bearer {page_access_token}"}
+
+        try:
+            resp = await client.post(
+                f"{self.base_url}/{fb_page_id}/picture",
+                headers=auth_headers,
+                files={"source": (image_path.name or "avatar.jpg", image_bytes, "image/jpeg")},
+            )
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            raise MetaGraphError(
+                format_meta_proxy_network_error(exc, self._active_proxy_label, "đổi ảnh đại diện Fanpage")
+            ) from exc
+
+        inspect_response_usage(page_access_token, resp.headers)
+        try:
+            data = self._parse(resp)
+        except MetaGraphError as exc:
+            record_meta_error(page_access_token, exc)
+            raise
+
+        if data.get("success") is False:
+            raise MetaGraphError(f"Meta từ chối cập nhật ảnh đại diện Fanpage: {data}")
+
+        # Best-effort fetch updated avatar URL so local UI refreshes immediately
+        try:
+            r_pic = await client.get(
+                f"{self.base_url}/{fb_page_id}",
+                headers=auth_headers,
+                params={"fields": "picture.width(128).height(128){url}"},
+            )
+            inspect_response_usage(page_access_token, r_pic.headers)
+            pic_data = self._parse(r_pic)
+            pic_url = ((pic_data.get("picture") or {}).get("data") or {}).get("url")
+            if isinstance(pic_url, str) and pic_url.strip():
+                return pic_url.strip()
+        except Exception:
+            pass
+        return None
 
 
 def get_reels_publisher() -> MetaReelsPublisher:

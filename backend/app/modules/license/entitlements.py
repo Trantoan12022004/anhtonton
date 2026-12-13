@@ -22,6 +22,7 @@ TIER_LABELS: dict[str, str] = {
 ENTITLEMENT_SORTED_KEYS: tuple[str, ...] = (
     "allow_ai_subtitles",
     "allow_enhance_hd_fast",
+    "allow_full_features",
     "auto_reels_daily_limit",
     "auto_reels_max_presets_per_job",
     "auto_reels_max_urls_per_job",
@@ -38,6 +39,7 @@ TIER_DEFAULT_ENTITLEMENTS: dict[str, dict[str, Any]] = {
         "max_concurrency": 1,
         "allow_enhance_hd_fast": True,
         "allow_ai_subtitles": False,
+        "allow_full_features": False,
         "stories_daily_limit": 5,
         "offline_grace_hours": 0,
     },
@@ -48,6 +50,7 @@ TIER_DEFAULT_ENTITLEMENTS: dict[str, dict[str, Any]] = {
         "max_concurrency": 2,
         "allow_enhance_hd_fast": True,
         "allow_ai_subtitles": True,
+        "allow_full_features": False,
         "stories_daily_limit": 50,
         "offline_grace_hours": 24,
     },
@@ -58,6 +61,7 @@ TIER_DEFAULT_ENTITLEMENTS: dict[str, dict[str, Any]] = {
         "max_concurrency": 5,
         "allow_enhance_hd_fast": True,
         "allow_ai_subtitles": True,
+        "allow_full_features": False,
         "stories_daily_limit": 150,
         "offline_grace_hours": 48,
     },
@@ -68,6 +72,7 @@ TIER_DEFAULT_ENTITLEMENTS: dict[str, dict[str, Any]] = {
         "max_concurrency": 8,
         "allow_enhance_hd_fast": True,
         "allow_ai_subtitles": True,
+        "allow_full_features": True,
         "stories_daily_limit": -1,
         "offline_grace_hours": 72,
     },
@@ -170,6 +175,15 @@ def resolve_entitlements_dict(
         "allow_enhance_hd_fast": _to_bool(
             parsed.get("allow_enhance_hd_fast", base["allow_enhance_hd_fast"]),
             bool(base["allow_enhance_hd_fast"]),
+        ),
+        # Strict rule: Full mode is ONLY available on Studio tier; lower tiers stay locked to Lite.
+        "allow_full_features": (
+            _to_bool(
+                parsed.get("allow_full_features", base["allow_full_features"]),
+                bool(base["allow_full_features"]),
+            )
+            if norm_tier == "studio"
+            else False
         ),
         "auto_reels_daily_limit": _to_int_with_unlimited(
             parsed.get("auto_reels_daily_limit"),

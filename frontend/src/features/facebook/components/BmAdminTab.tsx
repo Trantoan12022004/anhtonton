@@ -24,7 +24,11 @@ import { BmUnassignedPagesPanel } from "./BmUnassignedPagesPanel";
 
 type BmSubTab = "system_users" | "pages";
 
-export function BmAdminTab() {
+interface BmAdminTabProps {
+  onAssignPagesToToken?: (fbPageIds: string[], bmId: number) => void;
+}
+
+export function BmAdminTab({ onAssignPagesToToken }: BmAdminTabProps = {}) {
   const queryClient = useQueryClient();
   const [selectedBmId, setSelectedBmId] = useState<number | null>(null);
   const [subTab, setSubTab] = useState<BmSubTab>("system_users");
@@ -271,6 +275,7 @@ export function BmAdminTab() {
               bmId={activeConn.id}
               unassignedCount={activeConn.unassigned_pages_count}
               excludedCount={activeConn.excluded_pages_count}
+              onAssignPagesToToken={onAssignPagesToToken}
             />
           )}
         </>

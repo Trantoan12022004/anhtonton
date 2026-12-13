@@ -61,8 +61,22 @@ export function UserUsageDetailModal({
   const [error, setError] = useState<string | null>(null);
 
   const initTier = rec.effective_tier || inferTier(rec.tier, rec.plan_code);
+  const initFullModeOverride = ((): "default" | "full" | "lite" => {
+    if (rec.custom_entitlements_json) {
+      try {
+        const parsed = JSON.parse(rec.custom_entitlements_json);
+        if (parsed && typeof parsed === "object" && "allow_full_features" in parsed) {
+          return parsed.allow_full_features ? "full" : "lite";
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+    return "default";
+  })();
   const [editTier, setEditTier] = useState<LicenseTier>(initTier);
   const [editPlanCode, setEditPlanCode] = useState<string>(rec.plan_code || `${initTier}_30d`);
+  const [editFullMode, setEditFullMode] = useState<"default" | "full" | "lite">(initFullModeOverride);
   const [editCustomJson, setEditCustomJson] = useState<string>(rec.custom_entitlements_json || "");
   const [editAdminNote, setEditAdminNote] = useState<string>(rec.admin_note || "");
   const [saving, setSaving] = useState(false);
@@ -105,6 +119,7 @@ export function UserUsageDetailModal({
         plan_code: editPlanCode,
         tier: editTier,
         custom_entitlements_json: editCustomJson.trim(),
+        full_mode_override: editTier === "studio" ? editFullMode : "default",
         admin_note: editAdminNote.trim(),
       });
       onBanner("ok", `Đã cập nhật hạng gói / hạn mức riêng cho ${rec.machine_id}.`);
@@ -389,6 +404,27 @@ export function UserUsageDetailModal({
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white outline-none focus:border-indigo-500"
                 />
               </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-zinc-400">
+                Chế độ giao diện trên máy này (Lite ⇄ Full)
+              </label>
+              <select
+                disabled={editTier !== "studio"}
+                value={editTier === "studio" ? editFullMode : "lite"}
+                onChange={(e) => setEditFullMode(e.target.value as "default" | "full" | "lite")}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white outline-none focus:border-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {editTier === "studio" ? (
+                  <>
+                    <option value="default">Theo mặc định của hạng Studio (mở Bản Full)</option>
+                    <option value="full">Bật Bản Full (8 tab — Analytics, Token, Auto Post, Proxy...)</option>
+                    <option value="lite">Khóa về Bản Lite (chỉ 3 tab Content, Media Studio, Bản quyền)</option>
+                  </>
+                ) : (
+                  <option value="lite">Chỉ bản Lite — cần chuyển hạng gói sang Studio để bật Bản Full</option>
+                )}
+              </select>
             </div>
             <div>
               <label className="mb-1 block text-zinc-400">

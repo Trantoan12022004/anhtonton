@@ -19,11 +19,20 @@ class AutoPostSettings(Base):
     default_comment_prefix: Mapped[str] = mapped_column(
         String(120), default="FULL STORY", nullable=False
     )
+    default_is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     delay_min_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     delay_max_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
     comment_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     comment_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     max_posts_per_token_per_hour: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    auto_set_avatar_on_first_post: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # "square_center" (720x720 center crop) | "original_frame" (raw 9:16 preview frame)
+    avatar_crop_mode: Mapped[str] = mapped_column(String(32), default="square_center", nullable=False)
+    avatar_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    avatar_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
+    proxy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    encrypted_proxy_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proxy_masked: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
@@ -42,6 +51,7 @@ class AutoPostCampaign(Base):
     cooldown_hours: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
     comment_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     comment_prefix: Mapped[str] = mapped_column(String(120), default="FULL STORY", nullable=False)
+    is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     delay_min_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     delay_max_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
 
@@ -105,6 +115,8 @@ class AutoPostItem(Base):
     permalink_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     comment_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     comment_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avatar_updated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    avatar_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # none | token_error | page_error | transient
     error_type: Mapped[str] = mapped_column(String(24), default="none", nullable=False)
