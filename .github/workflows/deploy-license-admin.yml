@@ -3,7 +3,6 @@ name: Deploy License Admin Web (GitHub Pages)
 on:
   push:
     branches:
-      - "lite/dev"
       - "main"
     paths:
       - "license-admin/**"
