@@ -96,9 +96,13 @@ export function PlansManager({
     const firstOfTier = plans.find(
       (p) => inferTier(p.tier, p.plan_code) === selectedTier && p.plan_code !== "plan_30d",
     );
-    const nextEnt = {
+    const nextEnt: PlanEntitlements = {
       ...TIER_DEFAULT_ENTITLEMENTS[selectedTier],
       ...(firstOfTier?.entitlements || {}),
+      allow_full_features:
+        selectedTier === "studio"
+          ? Boolean(firstOfTier?.entitlements?.allow_full_features ?? true)
+          : false,
     };
     setTierEnt(nextEnt);
     if (firstOfTier) {
@@ -121,7 +125,11 @@ export function PlansManager({
   const handleSaveTierEntitlements = async () => {
     setSavingTier(true);
     try {
-      await saveTierEntitlements(creds, selectedTier, tierEnt);
+      const normalizedEnt: PlanEntitlements = {
+        ...tierEnt,
+        allow_full_features: selectedTier === "studio" ? Boolean(tierEnt.allow_full_features) : false,
+      };
+      await saveTierEntitlements(creds, selectedTier, normalizedEnt);
       onBanner(
         "ok",
         `Đã lưu hạn mức chung cho toàn bộ các gói thuộc hạng ${TIER_META[selectedTier].label}.`,
@@ -310,6 +318,33 @@ export function PlansManager({
               className="h-4 w-4 accent-sky-500"
             />
             AI Phụ đề tiếng Anh offline (Whisper)
+          </label>
+          <label
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 ${
+              selectedTier === "studio"
+                ? "cursor-pointer border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-100"
+                : "cursor-not-allowed border-zinc-800 bg-zinc-950/40 text-zinc-500 opacity-75"
+            }`}
+          >
+            <input
+              type="checkbox"
+              disabled={selectedTier !== "studio"}
+              checked={selectedTier === "studio" ? Boolean(tierEnt.allow_full_features) : false}
+              onChange={(e) => {
+                if (selectedTier === "studio") {
+                  setTierEnt({ ...tierEnt, allow_full_features: e.target.checked });
+                }
+              }}
+              className="h-4 w-4 accent-fuchsia-500"
+            />
+            <span>
+              Mở khóa toàn bộ tính năng Bản Full (Analytics, Token/BM, Auto Post, Proxy, Cài đặt)
+            </span>
+            {selectedTier !== "studio" && (
+              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                Chỉ mở ở hạng Studio
+              </span>
+            )}
           </label>
         </div>
       </div>

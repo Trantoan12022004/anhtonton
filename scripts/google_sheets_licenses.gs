@@ -102,6 +102,7 @@ const AUTOREELS_HEADERS = [
 const ENTITLEMENT_SORTED_KEYS = [
   "allow_ai_subtitles",
   "allow_enhance_hd_fast",
+  "allow_full_features",
   "auto_reels_daily_limit",
   "auto_reels_max_presets_per_job",
   "auto_reels_max_urls_per_job",
@@ -118,6 +119,7 @@ const DEFAULT_TIER_ENTITLEMENTS = {
     max_concurrency: 1,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: false,
+    allow_full_features: false,
     stories_daily_limit: 5,
     offline_grace_hours: 0,
   },
@@ -128,6 +130,7 @@ const DEFAULT_TIER_ENTITLEMENTS = {
     max_concurrency: 2,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 50,
     offline_grace_hours: 24,
   },
@@ -138,6 +141,7 @@ const DEFAULT_TIER_ENTITLEMENTS = {
     max_concurrency: 5,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: false,
     stories_daily_limit: 150,
     offline_grace_hours: 48,
   },
@@ -148,6 +152,7 @@ const DEFAULT_TIER_ENTITLEMENTS = {
     max_concurrency: 8,
     allow_enhance_hd_fast: true,
     allow_ai_subtitles: true,
+    allow_full_features: true,
     stories_daily_limit: -1,
     offline_grace_hours: 72,
   },
@@ -203,6 +208,13 @@ function canonicalizeEntitlements_(tier, rawInput) {
       parsed.allow_enhance_hd_fast !== undefined
         ? toBool_(parsed.allow_enhance_hd_fast)
         : Boolean(base.allow_enhance_hd_fast),
+    // Strict rule: Full mode is ONLY available on Studio tier; lower tiers are always locked to Lite.
+    allow_full_features:
+      normTier === "studio"
+        ? parsed.allow_full_features !== undefined
+          ? toBool_(parsed.allow_full_features)
+          : Boolean(base.allow_full_features)
+        : false,
     auto_reels_daily_limit: toIntWithUnlimited_(
       parsed.auto_reels_daily_limit,
       base.auto_reels_daily_limit,
@@ -1533,16 +1545,58 @@ function doPost(e) {
           lic.custom_entitlements_json = JSON.stringify(parsed);
         }
       }
+      let modeAuditNote = "";
+      if (body.full_mode_override !== undefined && body.full_mode_override !== null) {
+        const modeReq = String(body.full_mode_override || "").trim().toLowerCase();
+        const effTierNow = normalizeTier_(lic.tier, lic.plan_code);
+        if (modeReq === "full" && effTierNow !== "studio") {
+          return jsonOut_({
+            ok: false,
+            error: "Chỉ gói hạng Studio mới được phép bật chế độ Bản Full.",
+          });
+        }
+        let customObj = {};
+        if (lic.custom_entitlements_json) {
+          try {
+            const parsedCur = JSON.parse(String(lic.custom_entitlements_json));
+            if (parsedCur && typeof parsedCur === "object" && !Array.isArray(parsedCur)) {
+              customObj = parsedCur;
+            }
+          } catch (_err) {
+            customObj = {};
+          }
+        }
+        if (modeReq === "full") {
+          customObj.allow_full_features = true;
+          modeAuditNote = " [Bật chế độ FULL]";
+        } else if (modeReq === "lite") {
+          customObj.allow_full_features = false;
+          modeAuditNote = " [Chuyển về chế độ LITE]";
+        } else if (modeReq === "default") {
+          delete customObj.allow_full_features;
+          modeAuditNote = " [Chế độ theo mặc định gói]";
+        }
+        lic.custom_entitlements_json =
+          Object.keys(customObj).length > 0 ? JSON.stringify(customObj) : "";
+      }
       if (body.admin_note !== undefined) {
         lic.admin_note = String(body.admin_note || "").trim();
       }
 
       sheet.getRange(found.rowNum, 1, 1, LICENSE_HEADERS.length).setValues([licenseToRow_(lic)]);
+      const resolvedAfter = resolveEffectiveEntitlements_(lic, plans);
+      lic.effective_tier = resolvedAfter.tier;
+      lic.effective_entitlements = resolvedAfter.entitlements;
       appendAudit_(
         "admin",
         "update_license",
         machineId,
-        "Cập nhật hạng " + (lic.tier || "basic") + " / gói " + (lic.plan_code || "") + (lic.custom_entitlements_json ? " (có ghi đè VIP)" : "")
+        "Cập nhật hạng " +
+          (lic.tier || "basic") +
+          " / gói " +
+          (lic.plan_code || "") +
+          modeAuditNote +
+          (lic.custom_entitlements_json ? " (có ghi đè VIP)" : "")
       );
       return jsonOut_({ ok: true, server_time: serverTime, license: lic });
     }
