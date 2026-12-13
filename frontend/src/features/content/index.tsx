@@ -18,6 +18,7 @@ import {
   FolderKanban,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   LayoutGrid,
   Link2,
   List,
@@ -63,6 +64,8 @@ import {
 } from "./api";
 import { ContentCreateModal } from "./components/ContentCreateModal";
 import { ContentEditModal } from "./components/ContentEditModal";
+import { fetchSystemSettings } from "../system/api";
+import { StorageLocationModal } from "../system/components/StorageLocationModal";
 import {
   contentItemOriginalToVideoFile,
   contentItemToVideoFile,
@@ -174,6 +177,7 @@ export function ContentWarehouseModule() {
   const [bulkProjectTarget, setBulkProjectTarget] = useState<string>("");
 
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showStorageModal, setShowStorageModal] = useState(false);
   const [editingItem, setEditingItem] = useState<ContentItem | null>(null);
   const [editingSource, setEditingSource] = useState<ContentSource | null>(null);
   const [sourceTitleDraft, setSourceTitleDraft] = useState("");
@@ -227,6 +231,13 @@ export function ContentWarehouseModule() {
   useEffect(() => {
     void getBackendBaseUrl().then(setBackendBaseUrl);
   }, []);
+
+  const systemSettingsQuery = useQuery({
+    queryKey: ["system-settings"],
+    queryFn: fetchSystemSettings,
+    staleTime: 30_000,
+  });
+  const storageInfo = systemSettingsQuery.data?.storage;
 
   const projectsQuery = useQuery({
     queryKey: ["content-projects"],
@@ -828,6 +839,38 @@ export function ContentWarehouseModule() {
           <p className="mt-1 text-sm text-zinc-400">
             Quản lý tập trung tất cả video đã biên tập, gói chờ gắn video, video gốc đối chiếu, caption và Link Chương 1.
           </p>
+          {storageInfo && (
+            <div className="mt-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1.5 text-[11px] text-zinc-400">
+              <HardDrive className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span>Nơi lưu:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.desktopApi?.openLocalFolder) {
+                    void window.desktopApi.openLocalFolder(storageInfo.media_dir);
+                  } else if (window.desktopApi?.revealInExplorer) {
+                    void window.desktopApi.revealInExplorer(storageInfo.media_dir);
+                  }
+                }}
+                title={`Mở thư mục: ${storageInfo.media_dir}`}
+                className="max-w-[340px] truncate font-mono text-zinc-200 hover:text-emerald-300 hover:underline"
+              >
+                {storageInfo.media_dir}
+              </button>
+              <span className="text-zinc-600">•</span>
+              <span className="text-zinc-500">
+                Trống <strong className="text-emerald-300">{storageInfo.disk_free_gb} GB</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowStorageModal(true)}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25"
+              >
+                <FolderOpen className="h-3 w-3" />
+                Đổi chỗ lưu
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -3116,6 +3159,16 @@ export function ContentWarehouseModule() {
           </div>
         </div>
       )}
+
+      <StorageLocationModal
+        open={showStorageModal}
+        storage={storageInfo}
+        onClose={() => setShowStorageModal(false)}
+        onUpdated={(res) => {
+          setBanner({ tone: "ok", text: res.message });
+          invalidate();
+        }}
+      />
     </div>
   );
 }

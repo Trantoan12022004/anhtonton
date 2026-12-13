@@ -14,6 +14,7 @@ DEFAULT_ISSUE_TRACKER_SHEET_URL: str | None = "https://script.google.com/macros/
 DEFAULT_ISSUE_TRACKER_SHEET_SECRET: str | None = None
 
 _active_sync_media_dir: Path | None = None
+_active_custom_media_dir: Path | None = None
 _runtime_electron_bridge_url: str | None = None
 _runtime_electron_bridge_token: str | None = None
 
@@ -57,6 +58,22 @@ def set_active_sync_media_dir(path: Path | str | None) -> Path | None:
 
 def get_active_sync_media_dir() -> Path | None:
     return _active_sync_media_dir
+
+
+def set_active_custom_media_dir(path: Path | str | None) -> Path | None:
+    """Override resolved_media_dir with a user-selected Content & Media storage directory."""
+    global _active_custom_media_dir
+    if path is None or str(path).strip() == "":
+        _active_custom_media_dir = None
+        return None
+    resolved = Path(str(path).strip()).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    _active_custom_media_dir = resolved
+    return resolved
+
+
+def get_active_custom_media_dir() -> Path | None:
+    return _active_custom_media_dir
 
 
 class Settings(BaseSettings):
@@ -136,12 +153,15 @@ class Settings(BaseSettings):
         if _active_sync_media_dir is not None:
             _active_sync_media_dir.mkdir(parents=True, exist_ok=True)
             return _active_sync_media_dir
+        if _active_custom_media_dir is not None:
+            _active_custom_media_dir.mkdir(parents=True, exist_ok=True)
+            return _active_custom_media_dir
         return self.resolved_local_media_dir
 
     @property
     def resolved_local_cache_dir(self) -> Path:
-        # Always keep thumbnails & transient previews on local disk so Google Drive doesn't sync cache junk
-        if _active_sync_media_dir is not None:
+        # Always keep thumbnails & transient previews on local app cache so custom/Drive media folders stay clean
+        if _active_sync_media_dir is not None or _active_custom_media_dir is not None:
             cache_dir = self.resolved_app_data_root / "data" / "cache"
             cache_dir.mkdir(parents=True, exist_ok=True)
             return cache_dir
@@ -191,7 +211,7 @@ class Settings(BaseSettings):
 
     @property
     def resolved_studio_previews_dir(self) -> Path:
-        if _active_sync_media_dir is not None:
+        if _active_sync_media_dir is not None or _active_custom_media_dir is not None:
             path = self.resolved_local_cache_dir / "studio_previews"
         else:
             path = self.resolved_studio_dir / ".previews"

@@ -2,6 +2,8 @@ import { apiGet, apiPatch, apiPost } from "../../shared/api/client";
 import type {
   ClearCacheResponse,
   HealthResponse,
+  StorageLocationUpdatePayload,
+  StorageLocationUpdateResponse,
   SystemSettings,
   SystemSettingsUpdatePayload,
 } from "./types";
@@ -22,4 +24,10 @@ export function updateSystemSettings(
 
 export function clearSystemCache(): Promise<ClearCacheResponse> {
   return apiPost<ClearCacheResponse>("/system/clear-cache");
+}
+
+export function updateStorageLocation(
+  payload: StorageLocationUpdatePayload,
+): Promise<StorageLocationUpdateResponse> {
+  return apiPost<StorageLocationUpdateResponse>("/system/storage-dir", payload);
 }
