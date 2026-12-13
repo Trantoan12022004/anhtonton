@@ -317,7 +317,7 @@ def export_workspace_snapshot(
                     val = decrypt_secret(val)
                 elif tbl_name == "story_cms_configs" and cname == "story_output_dir":
                     val = f"{WORKSPACE_MEDIA_TOKEN}story"
-                elif tbl_name == "studio_settings" and cname in ("capcut_cache_dir", "realesrgan_bin_path"):
+                elif tbl_name == "studio_settings" and cname in ("capcut_cache_dir", "realesrgan_bin_path", "custom_media_dir"):
                     val = None
                 elif cname in file_cols:
                     val = _to_portable_file_path(
@@ -380,6 +380,7 @@ def import_workspace_snapshot(
     preserved_studio_local: dict[str, str | None] = {
         "capcut_cache_dir": None,
         "realesrgan_bin_path": None,
+        "custom_media_dir": None,
     }
     if "studio_settings" in Base.metadata.tables:
         st_tbl = Base.metadata.tables["studio_settings"]
@@ -387,6 +388,7 @@ def import_workspace_snapshot(
         if cur_st is not None:
             preserved_studio_local["capcut_cache_dir"] = cur_st.get("capcut_cache_dir")
             preserved_studio_local["realesrgan_bin_path"] = cur_st.get("realesrgan_bin_path")
+            preserved_studio_local["custom_media_dir"] = cur_st.get("custom_media_dir")
 
     dummy_stats = {"copied_external_files": 0}
     try:
@@ -425,7 +427,7 @@ def import_workspace_snapshot(
                         story_dir = (media_root / "story").resolve()
                         story_dir.mkdir(parents=True, exist_ok=True)
                         val = str(story_dir)
-                    elif tbl_name == "studio_settings" and cname in ("capcut_cache_dir", "realesrgan_bin_path"):
+                    elif tbl_name == "studio_settings" and cname in ("capcut_cache_dir", "realesrgan_bin_path", "custom_media_dir"):
                         val = preserved_studio_local[cname]
                     elif tbl_name == "auto_post_campaigns" and cname == "status" and val == "running":
                         val = "paused"

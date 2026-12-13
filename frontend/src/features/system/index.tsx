@@ -44,6 +44,7 @@ import {
   type CmsTargetSite,
 } from "../media/components/story/types";
 import { clearSystemCache, fetchSystemSettings, updateSystemSettings } from "./api";
+import { StorageLocationModal } from "./components/StorageLocationModal";
 
 export interface SystemOverviewUpdaterProps {
   status: UpdaterStatus;
@@ -60,6 +61,7 @@ interface SystemOverviewProps {
 export function SystemOverview({ updater }: SystemOverviewProps) {
   const queryClient = useQueryClient();
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [showStorageModal, setShowStorageModal] = useState(false);
 
   const settingsQuery = useQuery({
     queryKey: ["system-settings"],
@@ -585,9 +587,20 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
           {/* Disk Bar */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-zinc-200">
-                Dung lượng ổ đĩa chứa kho Video
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-zinc-200">
+                  Dung lượng ổ đĩa chứa kho Content &amp; Video
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    storage?.is_custom_media_dir
+                      ? "border border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                      : "border border-zinc-700 bg-zinc-800 text-zinc-300"
+                  }`}
+                >
+                  {storage?.is_custom_media_dir ? "Thư mục tùy chỉnh" : "Mặc định"}
+                </span>
+              </div>
               <span className="text-zinc-400">
                 Còn trống <strong className="text-emerald-300">{storage?.disk_free_gb ?? 0} GB</strong> /{" "}
                 {storage?.disk_total_gb ?? 0} GB ({storage?.disk_used_percent ?? 0}% đã dùng)
@@ -599,9 +612,24 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
                 style={{ width: `${Math.min(100, Math.max(2, storage?.disk_used_percent ?? 0))}%` }}
               />
             </div>
-            <div className="mt-2 truncate text-[11px] text-zinc-500" title={storage?.media_dir ?? ""}>
-              Thư mục lưu: {storage?.media_dir ?? "..."}
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1 truncate text-[11px] text-zinc-400" title={storage?.media_dir ?? ""}>
+                Thư mục lưu: <span className="font-mono text-zinc-300">{storage?.media_dir ?? "..."}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStorageModal(true)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+              >
+                <Pencil className="h-3 w-3" />
+                Đổi thư mục lưu
+              </button>
             </div>
+            {storage?.custom_media_dir_unavailable && storage.configured_custom_media_dir && (
+              <div className="mt-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                Thư mục tùy chỉnh trước đó (<code>{storage.configured_custom_media_dir}</code>) không truy cập được khi khởi động, hệ thống đang tạm dùng thư mục mặc định.
+              </div>
+            )}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1224,6 +1252,15 @@ export function SystemOverview({ updater }: SystemOverviewProps) {
           </div>
         </div>
       </section>
+
+      <StorageLocationModal
+        open={showStorageModal}
+        storage={storage}
+        onClose={() => setShowStorageModal(false)}
+        onUpdated={(res) => {
+          setBanner({ tone: "ok", text: res.message });
+        }}
+      />
     </div>
   );
 }
