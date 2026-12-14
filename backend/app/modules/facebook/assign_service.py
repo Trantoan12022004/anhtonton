@@ -105,7 +105,12 @@ def _estimate_duration_seconds(pair_count: int, pace_preset: str) -> int:
 
 def _build_bm_maps(
     db: Session,
-) -> tuple[dict[int, FbBmConnection], dict[str, FbBmConnection], dict[str, tuple[FbBmConnection, FbBmPage]]]:
+) -> tuple[
+    dict[int, FbBmConnection],
+    dict[str, FbBmConnection],
+    dict[str, tuple[FbBmConnection, FbBmPage]],
+    dict[int, list[FbBmSystemUser]],
+]:
     conns = (
         db.execute(
             select(FbBmConnection)
@@ -117,16 +122,20 @@ def _build_bm_maps(
     )
     conn_by_id = {c.id: c for c in conns}
     if not conn_by_id:
-        return {}, {}, {}
+        return {}, {}, {}, {}
 
     bm_by_su_id: dict[str, FbBmConnection] = {}
+    bm_sus_by_bm_id: dict[int, list[FbBmSystemUser]] = {}
     for bsu in (
         db.execute(select(FbBmSystemUser).where(FbBmSystemUser.bm_id.in_(list(conn_by_id.keys()))))
         .scalars()
         .all()
     ):
         conn = conn_by_id.get(bsu.bm_id)
-        if conn is not None and bsu.fb_system_user_id and bsu.fb_system_user_id not in bm_by_su_id:
+        if conn is None:
+            continue
+        bm_sus_by_bm_id.setdefault(conn.id, []).append(bsu)
+        if bsu.fb_system_user_id and bsu.fb_system_user_id not in bm_by_su_id:
             bm_by_su_id[bsu.fb_system_user_id] = conn
 
     bm_page_by_pid: dict[str, tuple[FbBmConnection, FbBmPage]] = {}
@@ -139,7 +148,106 @@ def _build_bm_maps(
         if conn is not None and bp.fb_page_id and bp.fb_page_id not in bm_page_by_pid:
             bm_page_by_pid[bp.fb_page_id] = (conn, bp)
 
-    return conn_by_id, bm_by_su_id, bm_page_by_pid
+    return conn_by_id, bm_by_su_id, bm_page_by_pid, bm_sus_by_bm_id
+
+
+def _resolve_target_su_id_for_bm(
+    token: FbToken,
+    bm_conn_id: int | None,
+    bm_sus_by_bm_id: dict[int, list[FbBmSystemUser]],
+    token_linked_pids: set[str] | None = None,
+) -> str | None:
+    """Resolve the exact System User ID scoped to the BM Admin Token's Meta App.
+
+    If the BM Admin Token (e.g. Human Admin via Graph Explorer App A) and the target
+    System User Token (created under App B) belong to different Meta Apps, token.fb_user_id
+    is App-B-scoped and Meta rejects POST /{page_id}/assigned_users with #100
+    'Param user is not a valid app-scoped ID'.
+
+    We map to the BM's own App-A-scoped FbBmSystemUser.fb_system_user_id by:
+      1. Exact ID match
+      2. Unique case-insensitive name match against token.fb_user_name
+      3. Unique case-insensitive name match against token.name
+      4. Unique highest assigned-page overlap with token_linked_pids
+      5. Fallback to token.fb_user_id
+    """
+    raw_su_id = (token.fb_user_id or "").strip()
+    if bm_conn_id is None:
+        return raw_su_id or None
+
+    bm_sus = bm_sus_by_bm_id.get(bm_conn_id) or []
+    if not bm_sus:
+        return raw_su_id or None
+
+    # 1. Exact ID match inside this BM's App scope
+    if raw_su_id and any(bsu.fb_system_user_id == raw_su_id for bsu in bm_sus):
+        return raw_su_id
+
+    # 2. Unique case-insensitive match by token.fb_user_name (exact Meta System User name from /me)
+    fb_name = (token.fb_user_name or "").strip().lower()
+    if fb_name:
+        matches = [bsu for bsu in bm_sus if (bsu.name or "").strip().lower() == fb_name]
+        if len(matches) == 1 and matches[0].fb_system_user_id:
+            return matches[0].fb_system_user_id
+
+    # 3. Unique case-insensitive match by token.name (local label)
+    tok_name = (token.name or "").strip().lower()
+    if tok_name:
+        matches = [bsu for bsu in bm_sus if (bsu.name or "").strip().lower() == tok_name]
+        if len(matches) == 1 and matches[0].fb_system_user_id:
+            return matches[0].fb_system_user_id
+
+    # 4. Unique highest overlap of already-assigned Page IDs
+    if token_linked_pids:
+        scored: list[tuple[int, FbBmSystemUser]] = []
+        for bsu in bm_sus:
+            if not bsu.fb_system_user_id:
+                continue
+            su_pids = {str(p) for p in _loads_json_list(bsu.assigned_page_ids_json) if p}
+            overlap = len(su_pids & token_linked_pids)
+            if overlap > 0:
+                scored.append((overlap, bsu))
+        if scored:
+            scored.sort(key=lambda item: -item[0])
+            if len(scored) == 1 or scored[0][0] > scored[1][0]:
+                return scored[0][1].fb_system_user_id
+
+    return raw_su_id or None
+
+
+def _find_bm_for_token_by_name_or_pages(
+    token: FbToken,
+    conn_by_id: dict[int, FbBmConnection],
+    bm_sus_by_bm_id: dict[int, list[FbBmSystemUser]],
+    token_linked_pids: set[str] | None = None,
+) -> tuple[FbBmConnection | None, str | None]:
+    """Find matching active BM & App-scoped SU ID when token.fb_user_id is from another Meta App."""
+    fb_name = (token.fb_user_name or "").strip().lower()
+    tok_name = (token.name or "").strip().lower()
+    for cid, conn in conn_by_id.items():
+        bm_sus = bm_sus_by_bm_id.get(cid) or []
+        if fb_name:
+            matches = [bsu for bsu in bm_sus if (bsu.name or "").strip().lower() == fb_name]
+            if len(matches) == 1 and matches[0].fb_system_user_id:
+                return conn, matches[0].fb_system_user_id
+        if tok_name:
+            matches = [bsu for bsu in bm_sus if (bsu.name or "").strip().lower() == tok_name]
+            if len(matches) == 1 and matches[0].fb_system_user_id:
+                return conn, matches[0].fb_system_user_id
+        if token_linked_pids:
+            scored: list[tuple[int, FbBmSystemUser]] = []
+            for bsu in bm_sus:
+                if not bsu.fb_system_user_id:
+                    continue
+                su_pids = {str(p) for p in _loads_json_list(bsu.assigned_page_ids_json) if p}
+                overlap = len(su_pids & token_linked_pids)
+                if overlap > 0:
+                    scored.append((overlap, bsu))
+            if scored:
+                scored.sort(key=lambda item: -item[0])
+                if len(scored) == 1 or scored[0][0] > scored[1][0]:
+                    return conn, scored[0][1].fb_system_user_id
+    return None, None
 
 
 def _resolve_assign_authority(
@@ -147,27 +255,42 @@ def _resolve_assign_authority(
     fb_page_id: str,
     bm_by_su_id: dict[str, FbBmConnection],
     bm_page_by_pid: dict[str, tuple[FbBmConnection, FbBmPage]],
-) -> tuple[bool, str | None, int | None, str | None, bool]:
-    """Resolve BM Admin credential for POST /{fb_page_id}/assigned_users.
-    Returns (can_remote, via_label, bm_conn_id, business_id, use_self_token).
+    *,
+    conn_by_id: dict[int, FbBmConnection] | None = None,
+    bm_sus_by_bm_id: dict[int, list[FbBmSystemUser]] | None = None,
+    token_linked_pids: set[str] | None = None,
+) -> tuple[bool, str | None, int | None, str | None, bool, str | None]:
+    """Resolve BM Admin credential + App-scoped target System User ID for POST /{fb_page_id}/assigned_users.
+    Returns (can_remote, via_label, bm_conn_id, business_id, use_self_token, target_su_id).
     """
     su_id = (token.fb_user_id or "").strip()
-    if not su_id:
-        return False, None, None, None, False
+    sus_map = bm_sus_by_bm_id or {}
 
     if fb_page_id in bm_page_by_pid:
         bm, _bp = bm_page_by_pid[fb_page_id]
-        return True, f"BM Admin: {bm.name}", bm.id, bm.business_id, False
+        target_su = _resolve_target_su_id_for_bm(token, bm.id, sus_map, token_linked_pids)
+        if target_su:
+            return True, f"BM Admin: {bm.name}", bm.id, bm.business_id, False, target_su
 
-    if su_id in bm_by_su_id:
+    if su_id and su_id in bm_by_su_id:
         bm = bm_by_su_id[su_id]
-        return True, f"BM Admin: {bm.name}", bm.id, bm.business_id, False
+        target_su = _resolve_target_su_id_for_bm(token, bm.id, sus_map, token_linked_pids)
+        if target_su:
+            return True, f"BM Admin: {bm.name}", bm.id, bm.business_id, False, target_su
 
-    scopes = [str(s) for s in _loads_json_list(token.granted_scopes_json)]
-    if not token.is_locked and "business_management" in scopes:
-        return True, f"Chính Token ({token.name})", None, None, True
+    if conn_by_id and sus_map:
+        bm_match, mapped_su_id = _find_bm_for_token_by_name_or_pages(
+            token, conn_by_id, sus_map, token_linked_pids
+        )
+        if bm_match is not None and mapped_su_id:
+            return True, f"BM Admin: {bm_match.name}", bm_match.id, bm_match.business_id, False, mapped_su_id
 
-    return False, None, None, None, False
+    if su_id:
+        scopes = [str(s) for s in _loads_json_list(token.granted_scopes_json)]
+        if not token.is_locked and "business_management" in scopes:
+            return True, f"Chính Token ({token.name})", None, None, True, su_id
+
+    return False, None, None, None, False, su_id or None
 
 
 def list_assignable_catalog(
@@ -176,7 +299,7 @@ def list_assignable_catalog(
     bm_id: int | None = None,
     search: str | None = None,
 ) -> AssignableCatalogResponse:
-    conn_by_id, bm_by_su_id, bm_page_by_pid = _build_bm_maps(db)
+    conn_by_id, bm_by_su_id, bm_page_by_pid, bm_sus_by_bm_id = _build_bm_maps(db)
 
     tokens = (
         db.execute(
@@ -272,13 +395,22 @@ def list_assignable_catalog(
         su_id = (tok.fb_user_id or "").strip()
         bm_conn = bm_by_su_id.get(su_id) if su_id else None
         if bm_conn is None and conn_by_id:
+            bm_conn, _mapped_su = _find_bm_for_token_by_name_or_pages(
+                tok, conn_by_id, bm_sus_by_bm_id
+            )
+        if bm_conn is None and conn_by_id:
             # Fallback to newest active BM Admin connection if user has only 1 BM or SU not synced yet
             bm_conn = next(iter(conn_by_id.values()))
+        resolved_su = _resolve_target_su_id_for_bm(
+            tok, bm_conn.id if bm_conn else None, bm_sus_by_bm_id
+        )
         scopes = [str(s) for s in _loads_json_list(tok.granted_scopes_json)]
-        can_remote = bool(su_id and (bm_conn is not None or (not tok.is_locked and "business_management" in scopes)))
+        can_remote = bool(
+            resolved_su and (bm_conn is not None or (not tok.is_locked and "business_management" in scopes))
+        )
         via = (
             f"BM Admin: {bm_conn.name}"
-            if (su_id and bm_conn is not None)
+            if (resolved_su and bm_conn is not None)
             else (f"Chính Token ({tok.name})" if can_remote else None)
         )
         token_items.append(
@@ -287,7 +419,7 @@ def list_assignable_catalog(
                 token_name=tok.name,
                 group_name=tok.group.name if tok.group else None,
                 group_color=tok.group.color if tok.group else None,
-                fb_user_id=tok.fb_user_id,
+                fb_user_id=resolved_su or tok.fb_user_id,
                 is_locked=bool(tok.is_locked),
                 page_count=len(tok.page_links or []),
                 can_remote_assign=can_remote,
@@ -312,6 +444,8 @@ def _build_pair_plan(
     bm_by_su_id: dict[str, FbBmConnection],
     bm_page_by_pid: dict[str, tuple[FbBmConnection, FbBmPage]],
     *,
+    conn_by_id: dict[int, FbBmConnection] | None = None,
+    bm_sus_by_bm_id: dict[int, list[FbBmSystemUser]] | None = None,
     distribution_mode: str = "all_to_all",
     max_pages_per_token: int = 100,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -345,8 +479,14 @@ def _build_pair_plan(
                 (t for t in tokens if pid in token_linked_pids.get(t.id, set())), None
             )
             if already_tok is not None:
-                can_remote, via, bm_conn_id, business_id, use_self = _resolve_assign_authority(
-                    already_tok, pid, bm_by_su_id, bm_page_by_pid
+                can_remote, via, bm_conn_id, business_id, use_self, target_su_id = _resolve_assign_authority(
+                    already_tok,
+                    pid,
+                    bm_by_su_id,
+                    bm_page_by_pid,
+                    conn_by_id=conn_by_id,
+                    bm_sus_by_bm_id=bm_sus_by_bm_id,
+                    token_linked_pids=token_linked_pids.get(already_tok.id),
                 )
                 specs.append(
                     {
@@ -354,7 +494,7 @@ def _build_pair_plan(
                         "page_name": pname,
                         "token_id": already_tok.id,
                         "token_name": already_tok.name,
-                        "fb_user_id": already_tok.fb_user_id,
+                        "fb_user_id": target_su_id,
                         "already_assigned": True,
                         "can_remote": can_remote,
                         "remote_via": via,
@@ -365,12 +505,22 @@ def _build_pair_plan(
                 )
                 continue
 
-            candidates: list[tuple[int, int, int, FbToken, tuple[bool, str | None, int | None, str | None, bool]]] = []
+            candidates: list[
+                tuple[int, int, int, FbToken, tuple[bool, str | None, int | None, str | None, bool, str | None]]
+            ] = []
             for tok in tokens:
                 cur_cnt = projected_counts.get(tok.id, 0)
                 if cur_cnt >= cap:
                     continue
-                auth = _resolve_assign_authority(tok, pid, bm_by_su_id, bm_page_by_pid)
+                auth = _resolve_assign_authority(
+                    tok,
+                    pid,
+                    bm_by_su_id,
+                    bm_page_by_pid,
+                    conn_by_id=conn_by_id,
+                    bm_sus_by_bm_id=bm_sus_by_bm_id,
+                    token_linked_pids=token_linked_pids.get(tok.id),
+                )
                 can_remote = auth[0]
                 candidates.append((0 if can_remote else 1, cur_cnt, tok.id, tok, auth))
 
@@ -380,7 +530,7 @@ def _build_pair_plan(
 
             candidates.sort(key=lambda item: (item[0], item[1], item[2]))
             _prio, _cnt, _tid, chosen_tok, auth = candidates[0]
-            can_remote, via, bm_conn_id, business_id, use_self = auth
+            can_remote, via, bm_conn_id, business_id, use_self, target_su_id = auth
             projected_counts[chosen_tok.id] = projected_counts.get(chosen_tok.id, 0) + 1
             specs.append(
                 {
@@ -388,7 +538,7 @@ def _build_pair_plan(
                     "page_name": pname,
                     "token_id": chosen_tok.id,
                     "token_name": chosen_tok.name,
-                    "fb_user_id": chosen_tok.fb_user_id,
+                    "fb_user_id": target_su_id,
                     "already_assigned": False,
                     "can_remote": can_remote,
                     "remote_via": via,
@@ -403,8 +553,14 @@ def _build_pair_plan(
         pname = _page_name(pid)
         for tok in tokens:
             already = pid in token_linked_pids.get(tok.id, set())
-            can_remote, via, bm_conn_id, business_id, use_self = _resolve_assign_authority(
-                tok, pid, bm_by_su_id, bm_page_by_pid
+            can_remote, via, bm_conn_id, business_id, use_self, target_su_id = _resolve_assign_authority(
+                tok,
+                pid,
+                bm_by_su_id,
+                bm_page_by_pid,
+                conn_by_id=conn_by_id,
+                bm_sus_by_bm_id=bm_sus_by_bm_id,
+                token_linked_pids=token_linked_pids.get(tok.id),
             )
             specs.append(
                 {
@@ -412,7 +568,7 @@ def _build_pair_plan(
                     "page_name": pname,
                     "token_id": tok.id,
                     "token_name": tok.name,
-                    "fb_user_id": tok.fb_user_id,
+                    "fb_user_id": target_su_id,
                     "already_assigned": already,
                     "can_remote": can_remote,
                     "remote_via": via,
@@ -433,7 +589,7 @@ def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> Page
             detail="Cần chọn ít nhất 1 Fanpage và 1 Token đích.",
         )
 
-    _conn_by_id, bm_by_su_id, bm_page_by_pid = _build_bm_maps(db)
+    conn_by_id, bm_by_su_id, bm_page_by_pid, bm_sus_by_bm_id = _build_bm_maps(db)
 
     tokens = (
         db.execute(
@@ -470,6 +626,8 @@ def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> Page
         token_linked_pids,
         bm_by_su_id,
         bm_page_by_pid,
+        conn_by_id=conn_by_id,
+        bm_sus_by_bm_id=bm_sus_by_bm_id,
         distribution_mode=payload.distribution_mode,
         max_pages_per_token=payload.max_pages_per_token,
     )
@@ -628,7 +786,7 @@ def create_assign_job(
         )
 
     tasks = _sanitize_tasks(payload.tasks)
-    _conn_by_id, bm_by_su_id, bm_page_by_pid = _build_bm_maps(db)
+    conn_by_id, bm_by_su_id, bm_page_by_pid, bm_sus_by_bm_id = _build_bm_maps(db)
 
     tokens = (
         db.execute(
@@ -666,6 +824,8 @@ def create_assign_job(
         token_linked_pids,
         bm_by_su_id,
         bm_page_by_pid,
+        conn_by_id=conn_by_id,
+        bm_sus_by_bm_id=bm_sus_by_bm_id,
         distribution_mode=payload.distribution_mode,
         max_pages_per_token=payload.max_pages_per_token,
     )
@@ -723,6 +883,11 @@ def _format_assign_error(exc: MetaGraphError) -> str:
         return (
             f"Token Quản trị viên BM đã hết hạn hoặc bị thu hồi ({exc.format_short()}). "
             "Hãy vào tab Token → Quản trị BM bấm 'Cập nhật Token BM' để dán Token mới."
+        )
+    if exc.code == 100 and "app-scoped id" in msg_low:
+        return (
+            f"Lệch App-Scoped ID ({exc.format_short()}): Token BM Admin và Token System User đang thuộc 2 Meta App khác nhau. "
+            "Hãy bấm 'Quét lại BM' ở tab Quản trị BM để app tự ánh xạ ID theo tên System User, hoặc lấy User Token ở đúng Meta App đã tạo Token đó."
         )
     if exc.code in {100, 200} and ("task" in msg_low or "manage" in msg_low or "permission" in msg_low):
         return (
@@ -1011,6 +1176,11 @@ async def run_assign_job_by_id(
                                     err_msg = (
                                         f"Token Quản trị viên BM đã hết hạn ({err_msg}). "
                                         "Hãy bấm 'Cập nhật Token BM' ở tab Quản trị BM."
+                                    )
+                                elif bres.error_code == 100 and "app-scoped id" in err_msg.lower():
+                                    err_msg = (
+                                        f"Lệch App-Scoped ID ({err_msg}): Token BM Admin và Token System User thuộc 2 Meta App khác nhau. "
+                                        "Hãy bấm 'Quét lại BM' ở tab Quản trị BM để tự ánh xạ theo tên System User, hoặc lấy User Token ở đúng Meta App đã tạo Token đó."
                                     )
                                 elif bres.error_code in {100, 200} and (
                                     "task" in err_msg.lower()
