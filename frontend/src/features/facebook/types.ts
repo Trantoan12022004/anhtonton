@@ -265,6 +265,7 @@ export interface BmConnection {
   admin_fb_user_id: string;
   admin_fb_user_name: string;
   admin_role: string;
+  is_human_admin: boolean;
   masked_token: string;
   granted_scopes: string[];
   status: string;
@@ -338,7 +339,8 @@ export interface BmPageItem {
 
 // --- Safe Bulk Page Assign to Token ---
 
-export type PageAssignPace = "safe" | "ultra_safe";
+export type PageAssignPace = "batch_fast" | "safe" | "ultra_safe";
+export type PageAssignDistributionMode = "all_to_all" | "distribute_balanced";
 
 export interface AssignablePageItem {
   fb_page_id: string;
@@ -394,8 +396,12 @@ export interface PageAssignPreviewResponse {
   already_assigned_count: number;
   remote_supported_count: number;
   missing_bm_count: number;
+  skipped_by_cap_count: number;
+  distribution_mode: PageAssignDistributionMode;
+  max_pages_per_token: number;
   max_pairs_per_job: number;
   exceeds_batch_limit: boolean;
+  estimated_seconds_batch_fast: number;
   estimated_seconds_safe: number;
   estimated_seconds_ultra_safe: number;
   warnings: string[];
@@ -406,6 +412,8 @@ export interface PageAssignExecutePayload {
   token_ids: number[];
   tasks: string[];
   pace_preset: PageAssignPace;
+  distribution_mode?: PageAssignDistributionMode;
+  max_pages_per_token?: number;
   auto_sync_tokens?: boolean;
 }
 
@@ -438,4 +446,53 @@ export interface PageAssignJob {
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
+}
+
+// --- BM Apps & 1-Click Auto-Provision System User Token (Way 2) ---
+
+export interface BmAppItem {
+  id: number;
+  bm_id: number;
+  fb_app_id: string;
+  name: string;
+  ownership_type: string;
+  link: string | null;
+  icon_url: string | null;
+  has_app_secret: boolean;
+  masked_app_secret: string | null;
+  app_secret_verified: boolean;
+  last_synced_at: string | null;
+}
+
+export interface BmAutoProvisionTokenPayload {
+  fb_app_id: string;
+  app_secret?: string | null;
+  save_app_secret?: boolean;
+  app_name?: string | null;
+  system_user_mode: "create" | "existing";
+  new_system_user_name?: string | null;
+  new_system_user_role?: "EMPLOYEE" | "ADMIN";
+  existing_system_user_id?: string | null;
+  token_name?: string | null;
+  group_id?: number | null;
+  scopes: string[];
+  assign_pages_mode: "none" | "unassigned_n" | "explicit";
+  assign_page_count?: number;
+  fb_page_ids?: string[];
+  tasks?: string[];
+  pace_preset?: PageAssignPace;
+  auto_sync_tokens?: boolean;
+}
+
+export interface BmAutoProvisionTokenResponse {
+  token: FbTokenItem;
+  system_user_id: string;
+  system_user_name: string;
+  system_user_created: boolean;
+  fb_app_id: string;
+  masked_generated_token: string;
+  assign_job: PageAssignJob | null;
+  assigned_pages_queued: number;
+  warnings: string[];
+  message: string;
 }

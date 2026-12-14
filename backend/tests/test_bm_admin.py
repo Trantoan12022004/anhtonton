@@ -186,8 +186,10 @@ def test_bm_readonly_sync_users_pages_and_local_exclude_persistence():
         assert bulk_restore.status_code == 200
         assert bulk_restore.json()["updated_count"] == 1
 
-        # 7. All removed write / App endpoints must return 404/405
-        assert client.get(f"/api/v1/facebook/bm/connections/{bm_id}/apps").status_code == 404
+        # 7. BM Apps list is supported; removed legacy BM endpoints still return 404/405
+        apps_resp = client.get(f"/api/v1/facebook/bm/connections/{bm_id}/apps")
+        assert apps_resp.status_code == 200
+        assert isinstance(apps_resp.json(), list)
         assert client.post(
             f"/api/v1/facebook/bm/connections/{bm_id}/system-users",
             json={"name": "Nope", "role": "EMPLOYEE"},
@@ -223,5 +225,96 @@ def test_bm_business_id_url_extraction_and_app_scoped_su_matching():
         assert res.status_code == 201, res.text
         assert res.json()["connection"]["business_id"] == fake_bm.business_id
         assert res.json()["connection"]["admin_fb_user_id"] == "su_admin"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_human_bm_admin_connection_exchange_60_days_and_token_update():
+    from app.modules.facebook.bm_client import MetaBmBusinessUserItem
+
+    client, fake_bm, _SessionLocal = _setup_client()
+    human_admin_short = "EAA_HUMAN_ADMIN_SHORT_111"
+    human_admin_long = "EAA_HUMAN_ADMIN_LONG_60D_222"
+    human_emp_tok = "EAA_HUMAN_EMP_TOKEN_333"
+    exchange_calls: list[tuple[str, str, str]] = []
+
+    orig_fetch_me = fake_bm.fetch_me
+
+    async def custom_fetch_me(token: str) -> tuple[str, str]:
+        if token in (human_admin_short, human_admin_long):
+            return "human_uid_admin", "Nguyen Van Admin"
+        if token == human_emp_tok:
+            return "human_uid_emp", "Tran Thi Emp"
+        return await orig_fetch_me(token)
+
+    async def fake_fetch_business_users(token: str, business_id: str):
+        return [
+            MetaBmBusinessUserItem(fb_user_id="human_uid_admin", name="Nguyen Van Admin", role="ADMIN"),
+            MetaBmBusinessUserItem(fb_user_id="human_uid_emp", name="Tran Thi Emp", role="EMPLOYEE"),
+        ]
+
+    async def fake_exchange(short_token: str, fb_app_id: str, app_secret: str):
+        exchange_calls.append((short_token, fb_app_id, app_secret))
+        return human_admin_long, 60 * 86400
+
+    fake_bm.fetch_me = custom_fetch_me  # type: ignore[method-assign]
+    fake_bm.fetch_business_users = fake_fetch_business_users  # type: ignore[attr-defined]
+    fake_bm.exchange_long_lived_user_token = fake_exchange  # type: ignore[attr-defined]
+
+    try:
+        # 1. Human EMPLOYEE user token must still be rejected
+        bad = client.post(
+            "/api/v1/facebook/bm/connections",
+            json={"access_token": human_emp_tok},
+        )
+        assert bad.status_code == 400
+        assert "ADMIN" in bad.json()["detail"]
+
+        # 2. Human ADMIN user token with exchange_long_lived=True exchanges to 60-day token & connects!
+        created = client.post(
+            "/api/v1/facebook/bm/connections",
+            json={
+                "name": "BM Human Way2",
+                "access_token": human_admin_short,
+                "exchange_long_lived": True,
+                "fb_app_id": "444555666",
+                "app_secret": "app_secret_way2_xyz",
+            },
+        )
+        assert created.status_code == 201, created.text
+        data = created.json()
+        bm_id = data["connection"]["id"]
+        assert data["connection"]["admin_role"] == "HUMAN_ADMIN"
+        assert data["connection"]["is_human_admin"] is True
+        assert data["connection"]["admin_fb_user_name"] == "Nguyen Van Admin"
+        assert "60 ngày" in data["message"]
+        assert exchange_calls == [(human_admin_short, "444555666", "app_secret_way2_xyz")]
+
+        # App secret was persisted and masked
+        apps_res = client.get(f"/api/v1/facebook/bm/connections/{bm_id}/apps")
+        assert apps_res.status_code == 200
+        assert len(apps_res.json()) == 1
+        assert apps_res.json()[0]["has_app_secret"] is True
+        assert "app_secret_way2_xyz" not in str(apps_res.json()[0])
+
+        # Exclude 1 page locally
+        client.post(
+            f"/api/v1/facebook/bm/connections/{bm_id}/pages/pg_4/exclude",
+            json={"exclude": True, "reason": "Test keep across token update"},
+        )
+
+        # 3. Update BM Token (reusing saved app_secret for 60-day exchange) preserves local exclusions!
+        updated = client.patch(
+            f"/api/v1/facebook/bm/connections/{bm_id}",
+            json={
+                "access_token": human_admin_short,
+                "exchange_long_lived": True,
+                "fb_app_id": "444555666",
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["is_human_admin"] is True
+        assert updated.json()["excluded_pages_count"] == 1
+        assert len(exchange_calls) == 2
     finally:
         app.dependency_overrides.clear()

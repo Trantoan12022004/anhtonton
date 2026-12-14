@@ -37,6 +37,7 @@ export function BmUnassignedPagesPanel({
     "followers_desc",
   );
   const [selectedPageIds, setSelectedPageIds] = useState<string[]>([]);
+  const [quickPickCount, setQuickPickCount] = useState<number>(100);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const pagesQuery = useQuery({
@@ -156,6 +157,53 @@ export function BmUnassignedPagesPanel({
           </select>
         </div>
       </div>
+
+      {/* Flexible quick-pick N pages bar */}
+      {pages.length > 0 && filterMode !== "excluded" && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-800/90 bg-zinc-900/50 px-3 py-2 text-[11px]">
+          <span className="text-zinc-400">Chọn nhanh theo số lượng:</span>
+          <input
+            type="number"
+            min={1}
+            max={500}
+            value={quickPickCount}
+            onChange={(e) => setQuickPickCount(Number(e.target.value))}
+            className="w-16 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-center text-xs text-white focus:border-emerald-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const target = Math.max(1, Math.min(500, Math.floor(quickPickCount || 1)));
+              setSelectedPageIds(pages.slice(0, target).map((p) => p.fb_page_id));
+            }}
+            className="rounded-md bg-emerald-600/25 px-2.5 py-0.5 font-medium text-emerald-200 hover:bg-emerald-600/40"
+          >
+            Chọn {Math.min(pages.length, Math.max(1, Math.min(500, Math.floor(quickPickCount || 1))))} Page đầu
+          </button>
+          {[20, 50, 100].map((n) => (
+            <button
+              key={n}
+              type="button"
+              onClick={() => {
+                setQuickPickCount(n);
+                setSelectedPageIds(pages.slice(0, n).map((p) => p.fb_page_id));
+              }}
+              className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800"
+            >
+              {n}
+            </button>
+          ))}
+          {selectedPageIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedPageIds([])}
+              className="ml-auto text-zinc-400 hover:text-rose-300"
+            >
+              Bỏ chọn ({selectedPageIds.length})
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Action bar for local exclude / restore */}
       {selectedPageIds.length > 0 && (

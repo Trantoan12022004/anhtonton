@@ -10,9 +10,14 @@ import {
   ShieldCheck,
   UserPlus,
   X,
+  Zap,
 } from "lucide-react";
 import { fetchAssignableCatalog, previewAssignPages } from "../api";
-import type { PageAssignExecutePayload, PageAssignPace } from "../types";
+import type {
+  PageAssignDistributionMode,
+  PageAssignExecutePayload,
+  PageAssignPace,
+} from "../types";
 
 const FULL_TASKS = ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"];
 const CONTENT_ONLY_TASKS = ["CREATE_CONTENT", "MODERATE", "ANALYZE"];
@@ -61,7 +66,11 @@ export function AssignPagesModal({
     initialTokenIds.length > 0 ? "not_in_selected_tokens" : "all",
   );
   const [taskPreset, setTaskPreset] = useState<"full" | "content_only">("full");
-  const [pacePreset, setPacePreset] = useState<PageAssignPace>("safe");
+  const [pacePreset, setPacePreset] = useState<PageAssignPace>("batch_fast");
+  const [distributionMode, setDistributionMode] =
+    useState<PageAssignDistributionMode>("all_to_all");
+  const [maxPagesPerToken, setMaxPagesPerToken] = useState<number>(100);
+  const [quickPickCount, setQuickPickCount] = useState<number>(100);
   const [autoSyncTokens, setAutoSyncTokens] = useState(true);
 
   const catalogQuery = useQuery({
@@ -84,12 +93,22 @@ export function AssignPagesModal({
     return Array.from(new Set([...selectedFbPageIds, ...manualIds]));
   }, [selectedFbPageIds, manualIds]);
 
+  const safeMaxPagesPerToken = Math.max(1, Math.min(500, Number(maxPagesPerToken) || 100));
+
   const previewQuery = useQuery({
-    queryKey: ["fb-assign-preview", effectiveFbPageIds, selectedTokenIds],
+    queryKey: [
+      "fb-assign-preview",
+      effectiveFbPageIds,
+      selectedTokenIds,
+      distributionMode,
+      safeMaxPagesPerToken,
+    ],
     queryFn: () =>
       previewAssignPages({
         fb_page_ids: effectiveFbPageIds,
         token_ids: selectedTokenIds,
+        distribution_mode: distributionMode,
+        max_pages_per_token: safeMaxPagesPerToken,
       }),
     enabled: effectiveFbPageIds.length > 0 && selectedTokenIds.length > 0,
   });
@@ -131,6 +150,23 @@ export function AssignPagesModal({
     }
   };
 
+  const quickSelectNPages = (count: number) => {
+    const target = Math.max(1, Math.min(500, Math.floor(count)));
+    const visIds = filteredCatalogPages.map((p) => p.fb_page_id);
+    setSelectedFbPageIds(visIds.slice(0, target));
+  };
+
+  const fillRemainingSlotsForSelectedTokens = () => {
+    if (!catalog || selectedTokenIds.length === 0) return;
+    const totalRemaining = selectedTokenIds.reduce((acc, tid) => {
+      const tok = catalog.tokens.find((t) => t.token_id === tid);
+      const cur = tok?.page_count ?? 0;
+      return acc + Math.max(0, safeMaxPagesPerToken - cur);
+    }, 0);
+    if (totalRemaining <= 0) return;
+    quickSelectNPages(totalRemaining);
+  };
+
   const toggleToken = (tid: number) => {
     setSelectedTokenIds((prev) =>
       prev.includes(tid) ? prev.filter((x) => x !== tid) : [...prev, tid],
@@ -138,9 +174,11 @@ export function AssignPagesModal({
   };
 
   const estimatedSecs = preview
-    ? pacePreset === "ultra_safe"
-      ? preview.estimated_seconds_ultra_safe
-      : preview.estimated_seconds_safe
+    ? pacePreset === "batch_fast"
+      ? preview.estimated_seconds_batch_fast
+      : pacePreset === "ultra_safe"
+        ? preview.estimated_seconds_ultra_safe
+        : preview.estimated_seconds_safe
     : 0;
 
   const canSubmit =
@@ -160,6 +198,8 @@ export function AssignPagesModal({
       token_ids: selectedTokenIds,
       tasks: taskPreset === "full" ? FULL_TASKS : CONTENT_ONLY_TASKS,
       pace_preset: pacePreset,
+      distribution_mode: distributionMode,
+      max_pages_per_token: safeMaxPagesPerToken,
       auto_sync_tokens: autoSyncTokens,
     });
   };
@@ -178,7 +218,7 @@ export function AssignPagesModal({
                 Thêm (Gán) Fanpage vào System User Token
               </h2>
               <p className="text-xs text-zinc-400">
-                Gọi Meta Graph API <code className="text-zinc-300">POST /{"{page_id}"}/assigned_users</code> tuần tự chống spam, rồi tự đồng bộ lại Page Access Token.
+                Hỗ trợ <strong>Meta Graph Batch API</strong> (gom 20 Page/lô, tới 500 lượt/đợt) và chia đều linh hoạt N Page/Token, rồi tự đồng bộ lại Page Access Token.
               </p>
             </div>
           </div>
@@ -358,6 +398,58 @@ export function AssignPagesModal({
                     </button>
                   </div>
 
+                  {/* Quick-select flexible N pages */}
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-800/90 bg-zinc-900/50 px-2.5 py-2 text-[11px]">
+                    <span className="text-zinc-400">Chọn nhanh:</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={quickPickCount}
+                      onChange={(e) => setQuickPickCount(Number(e.target.value))}
+                      className="w-16 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-center text-xs text-white focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => quickSelectNPages(quickPickCount)}
+                      className="rounded-md bg-emerald-600/25 px-2 py-0.5 font-medium text-emerald-200 hover:bg-emerald-600/40"
+                    >
+                      Lấy {Math.max(1, Math.min(500, Math.floor(quickPickCount || 1)))} Page đầu
+                    </button>
+                    {[20, 50, 100].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => {
+                          setQuickPickCount(n);
+                          quickSelectNPages(n);
+                        }}
+                        className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-zinc-300 hover:bg-zinc-800"
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    {selectedTokenIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={fillRemainingSlotsForSelectedTokens}
+                        className="rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-indigo-200 hover:bg-indigo-500/25"
+                        title={`Tự lấy đúng số Page còn thiếu để các Token đang chọn đạt mức ${safeMaxPagesPerToken} Page/Token`}
+                      >
+                        Đủ mức {safeMaxPagesPerToken}/Token
+                      </button>
+                    )}
+                    {selectedFbPageIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFbPageIds([])}
+                        className="ml-auto text-zinc-400 hover:text-rose-300"
+                      >
+                        Bỏ chọn ({selectedFbPageIds.length})
+                      </button>
+                    )}
+                  </div>
+
                   {filteredCatalogPages.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-xs text-zinc-500">
                       Không có Page nào khớp bộ lọc. Bạn có thể đổi bộ lọc hoặc bấm &ldquo;+ Nhập Page ID thủ công&rdquo;.
@@ -450,11 +542,11 @@ export function AssignPagesModal({
               )}
             </div>
 
-            {/* 3. Permissions & Pace */}
+            {/* 3. Distribution Mode, Permissions & Pace */}
             <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-zinc-200">
-                  3. Quyền gán &amp; Nhịp độ chống spam BM
+                  3. Chế độ phân bổ, Quyền gán &amp; Nhịp độ chống spam BM
                 </span>
                 {preview && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-0.5 text-[11px] text-amber-300">
@@ -463,6 +555,84 @@ export function AssignPagesModal({
                   </span>
                 )}
               </div>
+
+              {/* Distribution mode */}
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label
+                  className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-xs ${
+                    distributionMode === "all_to_all"
+                      ? "border-sky-500/60 bg-sky-500/10 text-white"
+                      : "border-zinc-800 bg-zinc-900/50 text-zinc-300"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="assign-dist"
+                    checked={distributionMode === "all_to_all"}
+                    onChange={() => setDistributionMode("all_to_all")}
+                    className="mt-0.5 accent-sky-500"
+                  />
+                  <div>
+                    <div className="font-medium">Gán toàn bộ Page vào mọi Token đã chọn</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Dùng khi gắn 1 nhóm Page vào 1 Token hoặc thêm Token dự phòng chung.
+                    </div>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-xs ${
+                    distributionMode === "distribute_balanced"
+                      ? "border-sky-500/60 bg-sky-500/10 text-white"
+                      : "border-zinc-800 bg-zinc-900/50 text-zinc-300"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="assign-dist"
+                    checked={distributionMode === "distribute_balanced"}
+                    onChange={() => setDistributionMode("distribute_balanced")}
+                    className="mt-0.5 accent-sky-500"
+                  />
+                  <div>
+                    <div className="font-medium">Chia đều 1-1 theo mức tối đa / Token</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Mỗi Page chỉ gán vào 1 Token còn slot trống (không trùng lặp).
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {distributionMode === "distribute_balanced" && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-xs">
+                  <span className="text-zinc-300">Mức tối đa mỗi Token (linh hoạt):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={maxPagesPerToken}
+                    onChange={(e) => setMaxPagesPerToken(Number(e.target.value))}
+                    className="w-20 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-center text-xs font-semibold text-white focus:border-sky-500 focus:outline-none"
+                  />
+                  <span className="text-[11px] text-zinc-400">Page/Token</span>
+                  <div className="flex items-center gap-1">
+                    {[20, 50, 100, 200].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setMaxPagesPerToken(preset)}
+                        className={`rounded px-2 py-0.5 text-[11px] ${
+                          safeMaxPagesPerToken === preset
+                            ? "bg-sky-600 text-white"
+                            : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid gap-2 sm:grid-cols-2">
                 <label
@@ -510,7 +680,32 @@ export function AssignPagesModal({
                 </label>
               </div>
 
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-3">
+                <label
+                  className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-xs ${
+                    pacePreset === "batch_fast"
+                      ? "border-emerald-500/70 bg-emerald-500/10 text-white"
+                      : "border-zinc-800 bg-zinc-900/50 text-zinc-300"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="assign-pace"
+                    checked={pacePreset === "batch_fast"}
+                    onChange={() => setPacePreset("batch_fast")}
+                    className="mt-0.5 accent-emerald-500"
+                  />
+                  <div>
+                    <div className="flex items-center gap-1 font-medium">
+                      <Zap className="h-3 w-3 text-emerald-400" />
+                      Batch Nhanh (20/lô)
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Graph Batch API · nghỉ 6–12s/lô · ~1 phút cho 100 Page
+                    </div>
+                  </div>
+                </label>
+
                 <label
                   className={`flex cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-xs ${
                     pacePreset === "safe"
@@ -526,8 +721,10 @@ export function AssignPagesModal({
                     className="mt-0.5"
                   />
                   <div>
-                    <div className="font-medium">An toàn chuẩn (Khuyên dùng)</div>
-                    <div className="text-[10px] text-zinc-400">4–8 giây/lệnh · nghỉ 25–45s mỗi 10 lệnh</div>
+                    <div className="font-medium">An toàn chuẩn</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Tuần tự 4–8s/lệnh · nghỉ 25–45s mỗi 10 lệnh
+                    </div>
                   </div>
                 </label>
 
@@ -546,8 +743,10 @@ export function AssignPagesModal({
                     className="mt-0.5"
                   />
                   <div>
-                    <div className="font-medium">Siêu an toàn (BM lớn)</div>
-                    <div className="text-[10px] text-zinc-400">8–15 giây/lệnh · tự giãn gấp đôi khi Usage &gt; 35%</div>
+                    <div className="font-medium">Siêu an toàn</div>
+                    <div className="text-[10px] text-zinc-400">
+                      Tuần tự 8–15s/lệnh · giãn gấp đôi khi Usage &gt; 35%
+                    </div>
                   </div>
                 </label>
               </div>
@@ -579,6 +778,12 @@ export function AssignPagesModal({
                     Hợp lệ BM Admin:{" "}
                     <strong className="text-white">{preview.remote_supported_count}</strong>
                   </span>
+                  {preview.skipped_by_cap_count > 0 && (
+                    <span>
+                      Vượt mức {preview.max_pages_per_token}/Token (để đợt sau):{" "}
+                      <strong className="text-sky-300">{preview.skipped_by_cap_count}</strong>
+                    </span>
+                  )}
                 </div>
                 {preview.warnings.length > 0 && (
                   <ul className="mt-2 list-disc space-y-1 pl-5 text-[11px] text-amber-200">
