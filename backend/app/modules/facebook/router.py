@@ -9,6 +9,10 @@ from app.modules.facebook.bm_client import MetaBmClient, get_bm_client
 from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 from app.modules.facebook.schemas import (
     AssignableCatalogResponse,
+    BmAppOut,
+    BmAppSecretSaveRequest,
+    BmAutoProvisionTokenRequest,
+    BmAutoProvisionTokenResponse,
     BmConnectionCreate,
     BmConnectionOut,
     BmConnectionUpdate,
@@ -391,3 +395,42 @@ def post_bulk_exclude_bm_pages(
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
     return bm_service.bulk_set_bm_pages_excluded(db, bm_id, payload)
+
+
+@router.get("/bm/connections/{bm_id}/apps", response_model=list[BmAppOut])
+def get_bm_apps(bm_id: int, db: Session = Depends(get_db)) -> list[BmAppOut]:
+    return bm_service.list_bm_apps(db, bm_id)
+
+
+@router.put("/bm/connections/{bm_id}/apps/{fb_app_id}/secret", response_model=BmAppOut)
+def put_bm_app_secret(
+    bm_id: int,
+    fb_app_id: str,
+    payload: BmAppSecretSaveRequest,
+    db: Session = Depends(get_db),
+) -> BmAppOut:
+    return bm_service.save_bm_app_secret(db, bm_id, fb_app_id, payload)
+
+
+@router.post(
+    "/bm/connections/{bm_id}/auto-provision-token",
+    response_model=BmAutoProvisionTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_auto_provision_bm_token(
+    bm_id: int,
+    payload: BmAutoProvisionTokenRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    bm_client: MetaBmClient = Depends(get_bm_client),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> BmAutoProvisionTokenResponse:
+    return await bm_service.auto_provision_system_user_token(
+        db,
+        bm_id,
+        payload,
+        bm_client,
+        graph_client,
+        inline=inline,
+        background_tasks=_background_tasks,
+    )

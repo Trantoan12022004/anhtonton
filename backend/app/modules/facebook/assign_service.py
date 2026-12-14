@@ -41,11 +41,13 @@ from app.modules.facebook.service import (
     clear_token_page_exclusion,
 )
 
-ASSIGN_MAX_PAIRS_PER_JOB = 50
+ASSIGN_MAX_PAIRS_PER_JOB = 500
 ASSIGN_PACE_DELAYS: dict[str, tuple[float, float]] = {
     "safe": (4.0, 8.0),
     "ultra_safe": (8.0, 15.0),
 }
+ASSIGN_GRAPH_BATCH_CHUNK_SIZE = 20
+ASSIGN_GRAPH_BATCH_DELAY_RANGE: tuple[float, float] = (6.0, 12.0)
 ASSIGN_BATCH_SIZE = 10
 ASSIGN_BATCH_REST_RANGE: tuple[float, float] = (25.0, 45.0)
 ALLOWED_PAGE_TASKS = frozenset({"MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE", "MESSAGING"})
@@ -90,6 +92,10 @@ def _sanitize_tasks(tasks: list[str] | None) -> list[str]:
 def _estimate_duration_seconds(pair_count: int, pace_preset: str) -> int:
     if pair_count <= 0:
         return 0
+    if pace_preset == "batch_fast":
+        chunks = (pair_count + ASSIGN_GRAPH_BATCH_CHUNK_SIZE - 1) // ASSIGN_GRAPH_BATCH_CHUNK_SIZE
+        avg_chunk_delay = sum(ASSIGN_GRAPH_BATCH_DELAY_RANGE) / 2.0
+        return int(round(chunks * 2.5 + max(0, chunks - 1) * avg_chunk_delay))
     low, high = ASSIGN_PACE_DELAYS.get(pace_preset, ASSIGN_PACE_DELAYS["safe"])
     avg_delay = (low + high) / 2.0
     avg_batch_rest = sum(ASSIGN_BATCH_REST_RANGE) / 2.0
@@ -298,6 +304,126 @@ def list_assignable_catalog(
     )
 
 
+def _build_pair_plan(
+    clean_pids: list[str],
+    tokens: list[FbToken],
+    existing_pages: dict[str, FbPage],
+    token_linked_pids: dict[int, set[str]],
+    bm_by_su_id: dict[str, FbBmConnection],
+    bm_page_by_pid: dict[str, tuple[FbBmConnection, FbBmPage]],
+    *,
+    distribution_mode: str = "all_to_all",
+    max_pages_per_token: int = 100,
+) -> tuple[list[dict[str, Any]], int]:
+    """Build target (page, token) assignment pairs.
+
+    - all_to_all: assign every selected Page to every selected Token.
+    - distribute_balanced: assign each unassigned Page to at most 1 Token that still has
+      capacity below max_pages_per_token, balancing load evenly across Tokens.
+    Returns (pair_specs, skipped_by_cap_count).
+    """
+    specs: list[dict[str, Any]] = []
+    skipped_by_cap = 0
+
+    def _page_name(pid: str) -> str:
+        local_p = existing_pages.get(pid)
+        bm_entry = bm_page_by_pid.get(pid)
+        return (
+            local_p.name
+            if local_p is not None
+            else (bm_entry[1].name if bm_entry is not None else f"Page {pid}")
+        )
+
+    if distribution_mode == "distribute_balanced":
+        cap = max(1, int(max_pages_per_token))
+        projected_counts: dict[int, int] = {
+            tok.id: len(token_linked_pids.get(tok.id, set())) for tok in tokens
+        }
+        for pid in clean_pids:
+            pname = _page_name(pid)
+            already_tok = next(
+                (t for t in tokens if pid in token_linked_pids.get(t.id, set())), None
+            )
+            if already_tok is not None:
+                can_remote, via, bm_conn_id, business_id, use_self = _resolve_assign_authority(
+                    already_tok, pid, bm_by_su_id, bm_page_by_pid
+                )
+                specs.append(
+                    {
+                        "fb_page_id": pid,
+                        "page_name": pname,
+                        "token_id": already_tok.id,
+                        "token_name": already_tok.name,
+                        "fb_user_id": already_tok.fb_user_id,
+                        "already_assigned": True,
+                        "can_remote": can_remote,
+                        "remote_via": via,
+                        "bm_conn_id": bm_conn_id,
+                        "business_id": business_id,
+                        "use_self_token": use_self,
+                    }
+                )
+                continue
+
+            candidates: list[tuple[int, int, int, FbToken, tuple[bool, str | None, int | None, str | None, bool]]] = []
+            for tok in tokens:
+                cur_cnt = projected_counts.get(tok.id, 0)
+                if cur_cnt >= cap:
+                    continue
+                auth = _resolve_assign_authority(tok, pid, bm_by_su_id, bm_page_by_pid)
+                can_remote = auth[0]
+                candidates.append((0 if can_remote else 1, cur_cnt, tok.id, tok, auth))
+
+            if not candidates:
+                skipped_by_cap += 1
+                continue
+
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            _prio, _cnt, _tid, chosen_tok, auth = candidates[0]
+            can_remote, via, bm_conn_id, business_id, use_self = auth
+            projected_counts[chosen_tok.id] = projected_counts.get(chosen_tok.id, 0) + 1
+            specs.append(
+                {
+                    "fb_page_id": pid,
+                    "page_name": pname,
+                    "token_id": chosen_tok.id,
+                    "token_name": chosen_tok.name,
+                    "fb_user_id": chosen_tok.fb_user_id,
+                    "already_assigned": False,
+                    "can_remote": can_remote,
+                    "remote_via": via,
+                    "bm_conn_id": bm_conn_id,
+                    "business_id": business_id,
+                    "use_self_token": use_self,
+                }
+            )
+        return specs, skipped_by_cap
+
+    for pid in clean_pids:
+        pname = _page_name(pid)
+        for tok in tokens:
+            already = pid in token_linked_pids.get(tok.id, set())
+            can_remote, via, bm_conn_id, business_id, use_self = _resolve_assign_authority(
+                tok, pid, bm_by_su_id, bm_page_by_pid
+            )
+            specs.append(
+                {
+                    "fb_page_id": pid,
+                    "page_name": pname,
+                    "token_id": tok.id,
+                    "token_name": tok.name,
+                    "fb_user_id": tok.fb_user_id,
+                    "already_assigned": already,
+                    "can_remote": can_remote,
+                    "remote_via": via,
+                    "bm_conn_id": bm_conn_id,
+                    "business_id": business_id,
+                    "use_self_token": use_self,
+                }
+            )
+    return specs, 0
+
+
 def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> PageAssignPreviewResponse:
     clean_pids = list(dict.fromkeys(pid.strip() for pid in payload.fb_page_ids if pid.strip()))
     clean_tids = list(dict.fromkeys(payload.token_ids))
@@ -337,54 +463,56 @@ def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> Page
             if lnk.page is not None and lnk.page.fb_page_id
         }
 
+    plan_specs, skipped_by_cap_count = _build_pair_plan(
+        clean_pids,
+        tokens,
+        existing_pages,
+        token_linked_pids,
+        bm_by_su_id,
+        bm_page_by_pid,
+        distribution_mode=payload.distribution_mode,
+        max_pages_per_token=payload.max_pages_per_token,
+    )
+
     pairs: list[PageAssignPreviewPairOut] = []
     new_pairs_count = 0
     already_assigned_count = 0
     remote_supported_count = 0
     missing_bm_count = 0
-    locked_token_names: list[str] = []
+    locked_token_names = [tok.name for tok in tokens if tok.is_locked]
 
-    for tok in tokens:
-        if tok.is_locked:
-            locked_token_names.append(tok.name)
-
-    for pid in clean_pids:
-        local_p = existing_pages.get(pid)
-        bm_entry = bm_page_by_pid.get(pid)
-        page_name = (
-            local_p.name
-            if local_p is not None
-            else (bm_entry[1].name if bm_entry is not None else f"Page {pid}")
-        )
-        for tok in tokens:
-            already = pid in token_linked_pids.get(tok.id, set())
-            can_remote, via, _bm_id, biz_id, _self = _resolve_assign_authority(
-                tok, pid, bm_by_su_id, bm_page_by_pid
-            )
-            if already:
-                already_assigned_count += 1
+    for sp in plan_specs:
+        already = bool(sp["already_assigned"])
+        can_remote = bool(sp["can_remote"])
+        if already:
+            already_assigned_count += 1
+        else:
+            new_pairs_count += 1
+            if can_remote:
+                remote_supported_count += 1
             else:
-                new_pairs_count += 1
-                if can_remote:
-                    remote_supported_count += 1
-                else:
-                    missing_bm_count += 1
-            pairs.append(
-                PageAssignPreviewPairOut(
-                    fb_page_id=pid,
-                    page_name=page_name,
-                    token_id=tok.id,
-                    token_name=tok.name,
-                    fb_user_id=tok.fb_user_id,
-                    already_assigned=already,
-                    can_remote_assign=can_remote,
-                    remote_assign_via=via,
-                    business_id=biz_id,
-                )
+                missing_bm_count += 1
+        pairs.append(
+            PageAssignPreviewPairOut(
+                fb_page_id=str(sp["fb_page_id"]),
+                page_name=str(sp["page_name"]),
+                token_id=int(sp["token_id"]),
+                token_name=str(sp["token_name"]),
+                fb_user_id=sp.get("fb_user_id"),
+                already_assigned=already,
+                can_remote_assign=can_remote,
+                remote_assign_via=sp.get("remote_via"),
+                business_id=sp.get("business_id"),
             )
+        )
 
     exceeds = new_pairs_count > ASSIGN_MAX_PAIRS_PER_JOB
     warnings: list[str] = []
+    if skipped_by_cap_count > 0:
+        warnings.append(
+            f"Có {skipped_by_cap_count} Page chưa được phân bổ vì các Token đích đã đạt mức tối đa "
+            f"{payload.max_pages_per_token} Page/Token. Hãy chọn thêm Token hoặc tăng mức tối đa."
+        )
     if locked_token_names:
         warnings.append(
             f"Lưu ý: Token {', '.join(locked_token_names)} hiện đang bị khóa. "
@@ -393,7 +521,7 @@ def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> Page
     if missing_bm_count > 0:
         warnings.append(
             f"Có {missing_bm_count}/{new_pairs_count} lượt gán mới chưa khớp được BM Admin Token "
-            "(cần kết nối Admin Token đang hoạt động ở tab Token → Quản trị BM)."
+            "(cần kết nối Token Quản trị viên BM ở tab Token → Quản trị BM)."
         )
     if exceeds:
         warnings.append(
@@ -408,8 +536,12 @@ def build_assign_preview(db: Session, payload: PageAssignPreviewRequest) -> Page
         already_assigned_count=already_assigned_count,
         remote_supported_count=remote_supported_count,
         missing_bm_count=missing_bm_count,
+        skipped_by_cap_count=skipped_by_cap_count,
+        distribution_mode=payload.distribution_mode,
+        max_pages_per_token=payload.max_pages_per_token,
         max_pairs_per_job=ASSIGN_MAX_PAIRS_PER_JOB,
         exceeds_batch_limit=exceeds,
+        estimated_seconds_batch_fast=_estimate_duration_seconds(remote_supported_count, "batch_fast"),
         estimated_seconds_safe=_estimate_duration_seconds(remote_supported_count, "safe"),
         estimated_seconds_ultra_safe=_estimate_duration_seconds(remote_supported_count, "ultra_safe"),
         warnings=warnings,
@@ -527,41 +659,27 @@ def create_assign_job(
         for tok in tokens
     }
 
-    target_pairs: list[dict[str, Any]] = []
-    new_pairs_count = 0
-
-    for pid in clean_pids:
-        local_p = existing_pages.get(pid)
-        bm_entry = bm_page_by_pid.get(pid)
-        page_name = (
-            local_p.name
-            if local_p is not None
-            else (bm_entry[1].name if bm_entry is not None else f"Page {pid}")
-        )
-        for tok in tokens:
-            already = pid in token_linked_pids.get(tok.id, set())
-            can_remote, via, bm_conn_id, business_id, use_self = _resolve_assign_authority(
-                tok, pid, bm_by_su_id, bm_page_by_pid
-            )
-            if not already:
-                new_pairs_count += 1
-            target_pairs.append(
-                {
-                    "fb_page_id": pid,
-                    "page_name": page_name,
-                    "token_id": tok.id,
-                    "token_name": tok.name,
-                    "fb_user_id": tok.fb_user_id,
-                    "already_assigned": already,
-                    "can_remote": can_remote,
-                    "remote_via": via,
-                    "bm_conn_id": bm_conn_id,
-                    "business_id": business_id,
-                    "use_self_token": use_self,
-                }
-            )
+    target_pairs, skipped_by_cap = _build_pair_plan(
+        clean_pids,
+        tokens,
+        existing_pages,
+        token_linked_pids,
+        bm_by_su_id,
+        bm_page_by_pid,
+        distribution_mode=payload.distribution_mode,
+        max_pages_per_token=payload.max_pages_per_token,
+    )
+    new_pairs_count = sum(1 for sp in target_pairs if not sp.get("already_assigned"))
 
     if new_pairs_count == 0:
+        if skipped_by_cap > 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Các Token đích đã đạt mức tối đa {payload.max_pages_per_token} Page/Token nên không còn slot trống. "
+                    "Hãy chọn thêm Token hoặc tăng giới hạn Page/Token."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Tất cả các Page đã chọn đều đã được gắn sẵn vào các Token này.",
@@ -601,6 +719,11 @@ async def _sleep_cancellable(cancel_ev: asyncio.Event, seconds: float) -> bool:
 
 def _format_assign_error(exc: MetaGraphError) -> str:
     msg_low = (exc.message or "").lower()
+    if exc.code in {190, 463, 467}:
+        return (
+            f"Token Quản trị viên BM đã hết hạn hoặc bị thu hồi ({exc.format_short()}). "
+            "Hãy vào tab Token → Quản trị BM bấm 'Cập nhật Token BM' để dán Token mới."
+        )
     if exc.code in {100, 200} and ("task" in msg_low or "manage" in msg_low or "permission" in msg_low):
         return (
             f"Meta từ chối quyền gán ({exc.format_short()}). "
@@ -653,7 +776,10 @@ async def run_assign_job_by_id(
                 for tok in db.execute(select(FbToken).where(FbToken.id.in_(tok_ids))).scalars().all():
                     self_raw_tokens[tok.id] = decrypt_secret(tok.encrypted_token)
 
-        for spec in target_pairs:
+        idx = 0
+        total_specs = len(target_pairs)
+        while idx < total_specs:
+            spec = target_pairs[idx]
             fb_page_id = str(spec["fb_page_id"])
             page_name = str(spec["page_name"])
             token_id = int(spec["token_id"])
@@ -681,6 +807,7 @@ async def run_assign_job_by_id(
                         job_row.skipped_items += 1
                         job_row.results_json = json.dumps(results, ensure_ascii=False)
                         db.commit()
+                idx += 1
                 continue
 
             if cancel_ev.is_set():
@@ -704,6 +831,7 @@ async def run_assign_job_by_id(
                         job_row.skipped_items += 1
                         job_row.results_json = json.dumps(results, ensure_ascii=False)
                         db.commit()
+                idx += 1
                 continue
 
             if circuit_breaker_tripped:
@@ -727,15 +855,8 @@ async def run_assign_job_by_id(
                         job_row.skipped_items += 1
                         job_row.results_json = json.dumps(results, ensure_ascii=False)
                         db.commit()
+                idx += 1
                 continue
-
-            with session_factory() as db:
-                job_row = db.get(FbPageAssignJob, job_id)
-                if job_row is None or job_row.status != "running":
-                    return
-                job_row.current_page_name = page_name
-                job_row.current_token_name = token_name
-                db.commit()
 
             if not spec.get("can_remote") or not fb_user_id:
                 results.append(
@@ -750,7 +871,7 @@ async def run_assign_job_by_id(
                         "via": None,
                         "message": (
                             "Chưa có BM Admin Token hợp lệ để gán Page cho System User này. "
-                            "Hãy kết nối Admin Token đang hoạt động ở tab Token → Quản trị BM."
+                            "Hãy kết nối Quản trị viên BM (Human Admin hoặc Admin SU) ở tab Token → Quản trị BM."
                         ),
                     }
                 )
@@ -761,7 +882,210 @@ async def run_assign_job_by_id(
                         job_row.failed_items += 1
                         job_row.results_json = json.dumps(results, ensure_ascii=False)
                         db.commit()
+                idx += 1
                 continue
+
+            admin_raw = (
+                bm_raw_tokens.get(int(spec["bm_conn_id"]))
+                if spec.get("bm_conn_id") is not None
+                else self_raw_tokens.get(token_id)
+            )
+            if not admin_raw:
+                results.append(
+                    {
+                        "fb_page_id": fb_page_id,
+                        "page_name": page_name,
+                        "token_id": token_id,
+                        "token_name": token_name,
+                        "status": "failed",
+                        "remote_assigned": False,
+                        "error_code": None,
+                        "via": spec.get("remote_via"),
+                        "message": "Không tìm thấy BM Admin Token hợp lệ để thực thi lệnh gán.",
+                    }
+                )
+                with session_factory() as db:
+                    job_row = db.get(FbPageAssignJob, job_id)
+                    if job_row is not None:
+                        job_row.processed_items += 1
+                        job_row.failed_items += 1
+                        job_row.results_json = json.dumps(results, ensure_ascii=False)
+                        db.commit()
+                idx += 1
+                continue
+
+            # Official Meta Graph Batch API path (20 sub-requests per HTTP call)
+            if pace_preset == "batch_fast":
+                chunk_specs: list[dict[str, Any]] = [spec]
+                scan = idx + 1
+                while scan < total_specs and len(chunk_specs) < ASSIGN_GRAPH_BATCH_CHUNK_SIZE:
+                    nxt = target_pairs[scan]
+                    if nxt.get("already_assigned") or not nxt.get("can_remote") or not nxt.get("fb_user_id"):
+                        break
+                    nxt_admin = (
+                        bm_raw_tokens.get(int(nxt["bm_conn_id"]))
+                        if nxt.get("bm_conn_id") is not None
+                        else self_raw_tokens.get(int(nxt["token_id"]))
+                    )
+                    if nxt_admin != admin_raw:
+                        break
+                    chunk_specs.append(nxt)
+                    scan += 1
+
+                if meta_calls_done > 0 and not skip_delays:
+                    low, high = ASSIGN_GRAPH_BATCH_DELAY_RANGE
+                    delay = random.uniform(low, high)
+                    if adaptive_slowdown:
+                        delay *= 2.0
+                    if await _sleep_cancellable(cancel_ev, delay):
+                        continue
+
+                with session_factory() as db:
+                    job_row = db.get(FbPageAssignJob, job_id)
+                    if job_row is None or job_row.status != "running":
+                        return
+                    job_row.current_page_name = (
+                        f"Lô {len(chunk_specs)} Page ({page_name})"
+                        if len(chunk_specs) > 1
+                        else page_name
+                    )
+                    job_row.current_token_name = token_name
+                    db.commit()
+
+                batch_items = [
+                    {
+                        "fb_page_id": str(sp["fb_page_id"]),
+                        "system_user_id": str(sp["fb_user_id"]),
+                        "business_id": sp.get("business_id"),
+                    }
+                    for sp in chunk_specs
+                ]
+                meta_calls_done += 1
+                try:
+                    batch_results, peak_snap, cooldown_reason = await bm_client.assign_page_users_batch(
+                        admin_raw,
+                        batch_items,
+                        tasks=tasks,
+                    )
+                    if peak_snap.max_pct >= WRITE_USAGE_SLOWDOWN_THRESHOLD_PCT:
+                        adaptive_slowdown = True
+
+                    with session_factory() as db:
+                        chunk_succ = 0
+                        chunk_fail = 0
+                        for sp, bres in zip(chunk_specs, batch_results):
+                            sp_pid = str(sp["fb_page_id"])
+                            sp_pname = str(sp["page_name"])
+                            sp_tid = int(sp["token_id"])
+                            sp_tname = str(sp["token_name"])
+                            sp_uid = str(sp["fb_user_id"])
+                            if bres.success:
+                                clear_token_page_exclusion(db, sp_tid, sp_pid)
+                                add_bm_page_assignment_to_local_cache(
+                                    db,
+                                    sp.get("bm_conn_id"),
+                                    sp_pid,
+                                    sp_uid,
+                                    tasks,
+                                )
+                                chunk_succ += 1
+                                meta_success_count += 1
+                                succeeded_token_ids.add(sp_tid)
+                                results.append(
+                                    {
+                                        "fb_page_id": sp_pid,
+                                        "page_name": sp_pname,
+                                        "token_id": sp_tid,
+                                        "token_name": sp_tname,
+                                        "status": "succeeded",
+                                        "remote_assigned": True,
+                                        "error_code": None,
+                                        "via": sp.get("remote_via"),
+                                        "message": "Đã gán Page vào System User qua Meta Graph Batch API thành công.",
+                                    }
+                                )
+                            else:
+                                chunk_fail += 1
+                                err_msg = bres.error_message or "Meta Batch API từ chối yêu cầu gán Page."
+                                if bres.error_code in {190, 463, 467}:
+                                    err_msg = (
+                                        f"Token Quản trị viên BM đã hết hạn ({err_msg}). "
+                                        "Hãy bấm 'Cập nhật Token BM' ở tab Quản trị BM."
+                                    )
+                                elif bres.error_code in {100, 200} and (
+                                    "task" in err_msg.lower()
+                                    or "manage" in err_msg.lower()
+                                    or "permission" in err_msg.lower()
+                                ):
+                                    err_msg = (
+                                        f"Meta từ chối quyền gán ({err_msg}). "
+                                        "Nếu đây là Page đối tác (Client), hãy thử bộ quyền 'Chỉ đăng bài & Thống kê'."
+                                    )
+                                results.append(
+                                    {
+                                        "fb_page_id": sp_pid,
+                                        "page_name": sp_pname,
+                                        "token_id": sp_tid,
+                                        "token_name": sp_tname,
+                                        "status": "failed",
+                                        "remote_assigned": False,
+                                        "error_code": bres.error_code,
+                                        "via": sp.get("remote_via"),
+                                        "message": err_msg,
+                                    }
+                                )
+                                if bres.is_abort_error and not circuit_breaker_tripped:
+                                    circuit_breaker_tripped = True
+                                    abort_reason = err_msg
+                        job_row = db.get(FbPageAssignJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += len(chunk_specs)
+                            job_row.succeeded_items += chunk_succ
+                            job_row.failed_items += chunk_fail
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                        db.commit()
+
+                    if cooldown_reason and not circuit_breaker_tripped:
+                        circuit_breaker_tripped = True
+                        abort_reason = cooldown_reason
+                except MetaGraphError as exc:
+                    err_txt = _format_assign_error(exc)
+                    for sp in chunk_specs:
+                        results.append(
+                            {
+                                "fb_page_id": str(sp["fb_page_id"]),
+                                "page_name": str(sp["page_name"]),
+                                "token_id": int(sp["token_id"]),
+                                "token_name": str(sp["token_name"]),
+                                "status": "failed",
+                                "remote_assigned": False,
+                                "error_code": exc.code,
+                                "via": sp.get("remote_via"),
+                                "message": err_txt,
+                            }
+                        )
+                    if is_sync_abort_error(exc):
+                        circuit_breaker_tripped = True
+                        abort_reason = err_txt
+                    with session_factory() as db:
+                        job_row = db.get(FbPageAssignJob, job_id)
+                        if job_row is not None:
+                            job_row.processed_items += len(chunk_specs)
+                            job_row.failed_items += len(chunk_specs)
+                            job_row.results_json = json.dumps(results, ensure_ascii=False)
+                            db.commit()
+
+                idx += len(chunk_specs)
+                continue
+
+            # Sequential safe / ultra_safe path
+            with session_factory() as db:
+                job_row = db.get(FbPageAssignJob, job_id)
+                if job_row is None or job_row.status != "running":
+                    return
+                job_row.current_page_name = page_name
+                job_row.current_token_name = token_name
+                db.commit()
 
             if meta_calls_done > 0 and not skip_delays:
                 low, high = ASSIGN_PACE_DELAYS.get(pace_preset, ASSIGN_PACE_DELAYS["safe"])
@@ -791,35 +1115,8 @@ async def run_assign_job_by_id(
                             job_row.skipped_items += 1
                             job_row.results_json = json.dumps(results, ensure_ascii=False)
                             db.commit()
+                    idx += 1
                     continue
-
-            admin_raw = (
-                bm_raw_tokens.get(int(spec["bm_conn_id"]))
-                if spec.get("bm_conn_id") is not None
-                else self_raw_tokens.get(token_id)
-            )
-            if not admin_raw:
-                results.append(
-                    {
-                        "fb_page_id": fb_page_id,
-                        "page_name": page_name,
-                        "token_id": token_id,
-                        "token_name": token_name,
-                        "status": "failed",
-                        "remote_assigned": False,
-                        "error_code": None,
-                        "via": spec.get("remote_via"),
-                        "message": "Không tìm thấy BM Admin Token hợp lệ để thực thi lệnh gán.",
-                    }
-                )
-                with session_factory() as db:
-                    job_row = db.get(FbPageAssignJob, job_id)
-                    if job_row is not None:
-                        job_row.processed_items += 1
-                        job_row.failed_items += 1
-                        job_row.results_json = json.dumps(results, ensure_ascii=False)
-                        db.commit()
-                continue
 
             meta_calls_done += 1
             try:
@@ -880,7 +1177,7 @@ async def run_assign_job_by_id(
                 )
                 if is_sync_abort_error(exc):
                     circuit_breaker_tripped = True
-                    abort_reason = exc.format_short()
+                    abort_reason = err_txt
                 with session_factory() as db:
                     job_row = db.get(FbPageAssignJob, job_id)
                     if job_row is not None:
@@ -888,6 +1185,7 @@ async def run_assign_job_by_id(
                         job_row.failed_items += 1
                         job_row.results_json = json.dumps(results, ensure_ascii=False)
                         db.commit()
+            idx += 1
 
         # Post-step: automatically refresh /me/accounts once per affected unlocked Token to fetch page_access_token
         sync_warnings: list[str] = []

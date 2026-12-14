@@ -290,11 +290,17 @@ class BmConnectionCreate(BaseModel):
     name: str | None = Field(default=None, max_length=150)
     access_token: str = Field(..., min_length=10)
     business_id: str | None = Field(default=None, max_length=512)
+    exchange_long_lived: bool = False
+    fb_app_id: str | None = Field(default=None, max_length=64)
+    app_secret: str | None = Field(default=None, max_length=256)
 
 
 class BmConnectionUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     access_token: str | None = Field(default=None, min_length=10)
+    exchange_long_lived: bool = False
+    fb_app_id: str | None = Field(default=None, max_length=64)
+    app_secret: str | None = Field(default=None, max_length=256)
 
 
 class BmConnectionOut(BaseModel):
@@ -305,6 +311,7 @@ class BmConnectionOut(BaseModel):
     admin_fb_user_id: str
     admin_fb_user_name: str
     admin_role: str
+    is_human_admin: bool = False
     masked_token: str
     granted_scopes: list[str] = Field(default_factory=list)
     status: str
@@ -387,10 +394,11 @@ class BmPagesBulkExcludeRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=300)
 
 
-# --- Safe Bulk Page Assign to Token (POST /{page_id}/assigned_users) ---
+# --- Safe Bulk Page Assign to Token (POST /{page_id}/assigned_users & Graph Batch API) ---
 
 
-PageAssignPace = Literal["safe", "ultra_safe"]
+PageAssignPace = Literal["batch_fast", "safe", "ultra_safe"]
+PageAssignDistributionMode = Literal["all_to_all", "distribute_balanced"]
 
 
 class AssignablePageOut(BaseModel):
@@ -429,8 +437,10 @@ class AssignableCatalogResponse(BaseModel):
 
 
 class PageAssignPreviewRequest(BaseModel):
-    fb_page_ids: list[str] = Field(..., min_length=1, max_length=200)
+    fb_page_ids: list[str] = Field(..., min_length=1, max_length=500)
     token_ids: list[int] = Field(..., min_length=1, max_length=50)
+    distribution_mode: PageAssignDistributionMode = "all_to_all"
+    max_pages_per_token: int = Field(default=100, ge=1, le=500)
 
 
 class PageAssignPreviewPairOut(BaseModel):
@@ -452,20 +462,26 @@ class PageAssignPreviewResponse(BaseModel):
     already_assigned_count: int = 0
     remote_supported_count: int = 0
     missing_bm_count: int = 0
-    max_pairs_per_job: int = 50
+    skipped_by_cap_count: int = 0
+    distribution_mode: PageAssignDistributionMode = "all_to_all"
+    max_pages_per_token: int = 100
+    max_pairs_per_job: int = 500
     exceeds_batch_limit: bool = False
+    estimated_seconds_batch_fast: int = 0
     estimated_seconds_safe: int = 0
     estimated_seconds_ultra_safe: int = 0
     warnings: list[str] = Field(default_factory=list)
 
 
 class PageAssignExecuteRequest(BaseModel):
-    fb_page_ids: list[str] = Field(..., min_length=1, max_length=200)
+    fb_page_ids: list[str] = Field(..., min_length=1, max_length=500)
     token_ids: list[int] = Field(..., min_length=1, max_length=50)
     tasks: list[str] = Field(
         default_factory=lambda: ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
     )
     pace_preset: PageAssignPace = "safe"
+    distribution_mode: PageAssignDistributionMode = "all_to_all"
+    max_pages_per_token: int = Field(default=100, ge=1, le=500)
     auto_sync_tokens: bool = True
 
 
@@ -498,3 +514,69 @@ class PageAssignJobOut(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime
+
+
+# --- BM Apps & 1-Click Auto-Provision System User Token (Way 2: EMPLOYEE default) ---
+
+
+class BmAppOut(BaseModel):
+    id: int
+    bm_id: int
+    fb_app_id: str
+    name: str
+    ownership_type: str = "owned"
+    link: str | None = None
+    icon_url: str | None = None
+    has_app_secret: bool = False
+    masked_app_secret: str | None = None
+    app_secret_verified: bool = False
+    last_synced_at: datetime | None = None
+
+
+class BmAppSecretSaveRequest(BaseModel):
+    app_secret: str = Field(..., min_length=8, max_length=256)
+    app_name: str | None = Field(default=None, max_length=200)
+
+
+class BmAutoProvisionTokenRequest(BaseModel):
+    fb_app_id: str = Field(..., min_length=4, max_length=64)
+    app_secret: str | None = Field(default=None, max_length=256)
+    save_app_secret: bool = True
+    app_name: str | None = Field(default=None, max_length=200)
+    system_user_mode: Literal["create", "existing"] = "create"
+    new_system_user_name: str | None = Field(default=None, max_length=120)
+    new_system_user_role: Literal["EMPLOYEE", "ADMIN"] = "EMPLOYEE"
+    existing_system_user_id: str | None = Field(default=None, max_length=64)
+    token_name: str | None = Field(default=None, max_length=150)
+    group_id: int | None = None
+    scopes: list[str] = Field(
+        default_factory=lambda: [
+            "pages_show_list",
+            "pages_read_engagement",
+            "pages_manage_posts",
+            "pages_manage_metadata",
+            "pages_read_user_content",
+            "read_insights",
+        ]
+    )
+    assign_pages_mode: Literal["none", "unassigned_n", "explicit"] = "none"
+    assign_page_count: int = Field(default=100, ge=0, le=500)
+    fb_page_ids: list[str] = Field(default_factory=list, max_length=500)
+    tasks: list[str] = Field(
+        default_factory=lambda: ["MANAGE", "CREATE_CONTENT", "MODERATE", "ADVERTISE", "ANALYZE"]
+    )
+    pace_preset: PageAssignPace = "batch_fast"
+    auto_sync_tokens: bool = True
+
+
+class BmAutoProvisionTokenResponse(BaseModel):
+    token: TokenOut
+    system_user_id: str
+    system_user_name: str
+    system_user_created: bool = False
+    fb_app_id: str
+    masked_generated_token: str
+    assign_job: PageAssignJobOut | None = None
+    assigned_pages_queued: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    message: str

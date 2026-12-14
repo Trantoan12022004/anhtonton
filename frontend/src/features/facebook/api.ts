@@ -1,12 +1,16 @@
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "../../shared/api/client";
 import type {
   AssignableCatalogResponse,
+  BmAppItem,
+  BmAutoProvisionTokenPayload,
+  BmAutoProvisionTokenResponse,
   BmConnection,
   BmPageItem,
   BmSyncResponse,
   BmSystemUser,
   FbTokenItem,
   GroupSyncResponse,
+  PageAssignDistributionMode,
   PageAssignExecutePayload,
   PageAssignJob,
   PageAssignPreviewResponse,
@@ -173,8 +177,24 @@ export function createBmConnection(payload: {
   name?: string | null;
   access_token: string;
   business_id?: string | null;
+  exchange_long_lived?: boolean;
+  fb_app_id?: string | null;
+  app_secret?: string | null;
 }): Promise<BmSyncResponse> {
   return apiPost<BmSyncResponse>("/facebook/bm/connections", payload);
+}
+
+export function updateBmConnection(
+  bmId: number,
+  payload: {
+    name?: string | null;
+    access_token?: string | null;
+    exchange_long_lived?: boolean;
+    fb_app_id?: string | null;
+    app_secret?: string | null;
+  },
+): Promise<BmConnection> {
+  return apiPatch<BmConnection>(`/facebook/bm/connections/${bmId}`, payload);
 }
 
 export function deleteBmConnection(bmId: number): Promise<void> {
@@ -223,6 +243,31 @@ export function bulkSetBmPagesExcluded(
   );
 }
 
+export function fetchBmApps(bmId: number): Promise<BmAppItem[]> {
+  return apiGet<BmAppItem[]>(`/facebook/bm/connections/${bmId}/apps`);
+}
+
+export function saveBmAppSecret(
+  bmId: number,
+  fbAppId: string,
+  payload: { app_secret: string; app_name?: string | null },
+): Promise<BmAppItem> {
+  return apiPut<BmAppItem>(
+    `/facebook/bm/connections/${bmId}/apps/${encodeURIComponent(fbAppId)}/secret`,
+    payload,
+  );
+}
+
+export function autoProvisionBmToken(
+  bmId: number,
+  payload: BmAutoProvisionTokenPayload,
+): Promise<BmAutoProvisionTokenResponse> {
+  return apiPost<BmAutoProvisionTokenResponse>(
+    `/facebook/bm/connections/${bmId}/auto-provision-token`,
+    payload,
+  );
+}
+
 // --- Safe Bulk Page Assign to Token ---
 
 export function fetchAssignableCatalog(params?: {
@@ -239,6 +284,8 @@ export function fetchAssignableCatalog(params?: {
 export function previewAssignPages(payload: {
   fb_page_ids: string[];
   token_ids: number[];
+  distribution_mode?: PageAssignDistributionMode;
+  max_pages_per_token?: number;
 }): Promise<PageAssignPreviewResponse> {
   return apiPost<PageAssignPreviewResponse>("/facebook/pages/assign/preview", payload);
 }

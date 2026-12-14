@@ -438,6 +438,20 @@ export function FacebookPagesModule() {
             assignPagesMutation.reset();
             setAssignModalCfg({ initialFbPageIds: fbPageIds, bmId });
           }}
+          onAutoProvisionCompleted={(res) => {
+            if (res.assign_job) {
+              setDismissedAssignJobId(null);
+            }
+            const warnSuffix = res.warnings.length > 0 ? ` Lưu ý: ${res.warnings[0]}` : "";
+            setBanner({
+              tone: res.warnings.length > 0 ? "warn" : "ok",
+              text: `${res.message}${warnSuffix}`,
+            });
+            void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
+            void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
+            void queryClient.invalidateQueries({ queryKey: ["fb-assign-job-latest"] });
+            void queryClient.invalidateQueries({ queryKey: ["fb-assign-catalog"] });
+          }}
         />
       ) : (
         <div className="space-y-4">

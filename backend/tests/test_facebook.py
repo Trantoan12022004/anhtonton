@@ -723,3 +723,466 @@ def test_assign_pages_to_token_catalog_preview_execute_sync_and_circuit_breaker(
     finally:
         _clear_overrides()
         reset_guard_state()
+
+
+def test_batch_fast_assign_chunks_partial_failure_and_circuit_breaker() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import MetaBatchAssignItemResult, get_bm_client
+    from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
+
+    reset_guard_state()
+    fake = FakeMetaGraphClient()
+    tok = "EAA_BATCH_FAST_TOKEN_0001"
+    fake.users[tok] = MetaSystemUser(id="su_batch_1", name="SU Batch 1")
+    fake.pages_by_token[tok] = []
+
+    class FakeBatchBmClient:
+        def __init__(self) -> None:
+            self.batch_calls: list[list[str]] = []
+            self.fail_non_abort_pids: set[str] = {"pg_10"}
+            self.cooldown_on_call_idx: int | None = None
+
+        async def assign_page_users_batch(
+            self,
+            admin_token: str,
+            items: list[dict],
+            *,
+            tasks: list[str] | None = None,
+        ):
+            call_num = len(self.batch_calls) + 1
+            pids = [str(it["fb_page_id"]) for it in items]
+            self.batch_calls.append(pids)
+            out: list[MetaBatchAssignItemResult] = []
+            for it in items:
+                pid = str(it["fb_page_id"])
+                su_id = str(it["system_user_id"])
+                if pid in self.fail_non_abort_pids:
+                    out.append(
+                        MetaBatchAssignItemResult(
+                            fb_page_id=pid,
+                            system_user_id=su_id,
+                            success=False,
+                            error_code=100,
+                            error_message="Meta Error #100: Page not eligible",
+                            is_abort_error=False,
+                        )
+                    )
+                else:
+                    out.append(
+                        MetaBatchAssignItemResult(
+                            fb_page_id=pid,
+                            system_user_id=su_id,
+                            success=True,
+                        )
+                    )
+                    num = int(pid.split("_")[-1])
+                    if not any(p.fb_page_id == pid for p in fake.pages_by_token[tok]):
+                        fake.pages_by_token[tok].append(_make_pages("bf", [num])[0])
+            cd_reason = None
+            if self.cooldown_on_call_idx is not None and call_num == self.cooldown_on_call_idx:
+                cd_reason = "Meta X-Business-Use-Case-Usage đạt 55% (vượt ngưỡng an toàn 50%)."
+            return out, UsageSnapshot(max_pct=20.0, call_count=20.0), cd_reason
+
+    fake_bm = FakeBatchBmClient()
+    client, SessionLocal = _make_test_client(fake)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+    try:
+        with client:
+            t_res = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Batch Fast", "access_token": tok},
+            )
+            assert t_res.status_code == 201
+            token_id = t_res.json()["token"]["id"]
+
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Batch Test",
+                    business_id="999000111",
+                    business_name="BM Batch Test",
+                    admin_fb_user_id="human_admin_batch",
+                    admin_fb_user_name="Human Admin Batch",
+                    admin_role="HUMAN_ADMIN",
+                    token_hash=hash_secret("EAA_HUMAN_ADMIN_BATCH_SECRET"),
+                    encrypted_token=encrypt_secret("EAA_HUMAN_ADMIN_BATCH_SECRET"),
+                    masked_token="EAA_...CRET",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id="su_batch_1",
+                        name="SU Batch 1",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json="[]",
+                    )
+                )
+                for n in range(1, 56):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"pg_{n}",
+                            name=f"Batch Page {n}",
+                            ownership_type="owned",
+                            followers_count=100 + n,
+                            assigned_users_json="[]",
+                        )
+                    )
+                db.commit()
+
+            pids_45 = [f"pg_{n}" for n in range(1, 46)]
+            prev = client.post(
+                "/api/v1/facebook/pages/assign/preview",
+                json={"fb_page_ids": pids_45, "token_ids": [token_id]},
+            ).json()
+            assert prev["max_pairs_per_job"] == 500
+            assert prev["exceeds_batch_limit"] is False
+            assert prev["estimated_seconds_batch_fast"] > 0
+            assert prev["estimated_seconds_batch_fast"] < prev["estimated_seconds_safe"]
+
+            res = client.post(
+                "/api/v1/facebook/pages/assign?inline=true",
+                json={
+                    "fb_page_ids": pids_45,
+                    "token_ids": [token_id],
+                    "pace_preset": "batch_fast",
+                    "auto_sync_tokens": True,
+                },
+            )
+            assert res.status_code == 202, res.text
+            job = res.json()
+            assert job["status"] == "completed"
+            assert job["succeeded_items"] == 44
+            assert job["failed_items"] == 1
+            assert job["skipped_items"] == 0
+            assert [len(c) for c in fake_bm.batch_calls] == [20, 20, 5]
+
+            ov = client.get("/api/v1/facebook/pages").json()
+            assert ov["total_pages"] == 44
+
+            # Circuit Breaker on cooldown stops remaining chunks
+            fake_bm.batch_calls.clear()
+            fake_bm.fail_non_abort_pids.clear()
+            fake_bm.cooldown_on_call_idx = 1
+            res2 = client.post(
+                "/api/v1/facebook/pages/assign?inline=true",
+                json={
+                    "fb_page_ids": [f"pg_{n}" for n in range(46, 56)]
+                    + [f"pg_{n}" for n in range(100, 115)],
+                    "token_ids": [token_id],
+                    "pace_preset": "batch_fast",
+                    "auto_sync_tokens": False,
+                },
+            )
+            assert res2.status_code == 202, res2.text
+            job2 = res2.json()
+            assert [len(c) for c in fake_bm.batch_calls] == [20]
+            assert job2["succeeded_items"] == 20
+            assert job2["skipped_items"] == 5
+            assert "circuit breaker" in (job2["error_summary"] or "").lower()
+    finally:
+        _clear_overrides()
+        reset_guard_state()
+
+
+def test_distribute_balanced_flexible_max_pages_per_token() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
+
+    reset_guard_state()
+    fake = FakeMetaGraphClient()
+    tok_a = "EAA_DIST_TOKEN_AAA_1111"
+    tok_b = "EAA_DIST_TOKEN_BBB_2222"
+    fake.users[tok_a] = MetaSystemUser(id="su_dist_a", name="SU Dist A")
+    fake.users[tok_b] = MetaSystemUser(id="su_dist_b", name="SU Dist B")
+    fake.pages_by_token[tok_a] = _make_pages("da", [1])
+    fake.pages_by_token[tok_b] = []
+
+    client, SessionLocal = _make_test_client(fake)
+    try:
+        with client:
+            t_a = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Dist A", "access_token": tok_a},
+            ).json()["token"]
+            t_b = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Dist B", "access_token": tok_b},
+            ).json()["token"]
+
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Dist Test",
+                    business_id="777000111",
+                    business_name="BM Dist Test",
+                    admin_fb_user_id="human_admin_dist",
+                    admin_fb_user_name="Human Admin Dist",
+                    admin_role="HUMAN_ADMIN",
+                    token_hash=hash_secret("EAA_ADMIN_DIST_SECRET"),
+                    encrypted_token=encrypt_secret("EAA_ADMIN_DIST_SECRET"),
+                    masked_token="EAA_...CRET",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                for sid, sname in (("su_dist_a", "SU Dist A"), ("su_dist_b", "SU Dist B")):
+                    db.add(
+                        FbBmSystemUser(
+                            bm_id=bm.id,
+                            fb_system_user_id=sid,
+                            name=sname,
+                            role="EMPLOYEE",
+                            assigned_page_ids_json="[]",
+                        )
+                    )
+                for n in range(1, 9):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"pg_{n}",
+                            name=f"Dist Page {n}",
+                            ownership_type="owned",
+                            followers_count=100 * n,
+                            assigned_users_json="[]",
+                        )
+                    )
+                db.commit()
+
+            prev = client.post(
+                "/api/v1/facebook/pages/assign/preview",
+                json={
+                    "fb_page_ids": [f"pg_{n}" for n in range(1, 9)],
+                    "token_ids": [t_a["id"], t_b["id"]],
+                    "distribution_mode": "distribute_balanced",
+                    "max_pages_per_token": 3,
+                },
+            )
+            assert prev.status_code == 200, prev.text
+            pdata = prev.json()
+            assert pdata["distribution_mode"] == "distribute_balanced"
+            assert pdata["max_pages_per_token"] == 3
+            assert pdata["already_assigned_count"] == 1
+            assert pdata["new_pairs_count"] == 5
+            assert pdata["skipped_by_cap_count"] == 2
+
+            new_pairs = [p for p in pdata["pairs"] if not p["already_assigned"]]
+            assert len({p["fb_page_id"] for p in new_pairs}) == 5
+            count_a = sum(1 for p in new_pairs if p["token_id"] == t_a["id"])
+            count_b = sum(1 for p in new_pairs if p["token_id"] == t_b["id"])
+            assert count_a == 2
+            assert count_b == 3
+    finally:
+        _clear_overrides()
+        reset_guard_state()
+
+
+def test_auto_provision_employee_system_user_by_human_admin_and_7day_guidance() -> None:
+    import hashlib
+    import hmac
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import (
+        MetaBatchAssignItemResult,
+        MetaBmAppItem,
+        MetaBmSystemUserItem,
+        compute_appsecret_proof,
+        get_bm_client,
+    )
+    from app.modules.facebook.models import FbBmConnection, FbBmPage
+
+    reset_guard_state()
+    expected_proof = hmac.new(b"my_secret_123", b"EAA_TOKEN_ABC", hashlib.sha256).hexdigest()
+    assert compute_appsecret_proof("EAA_TOKEN_ABC", "my_secret_123") == expected_proof
+
+    fake_graph = FakeMetaGraphClient()
+
+    class FakeAutoProvisionBmClient:
+        def __init__(self) -> None:
+            self.created_sus: list[tuple[str, str]] = []
+            self.app_assigns: list[tuple[str, str]] = []
+            self.token_gen_calls: list[dict] = []
+            self.batch_calls: list[list[str]] = []
+
+        async def fetch_business_apps(self, token: str, business_id: str) -> list[MetaBmAppItem]:
+            return [
+                MetaBmAppItem(
+                    fb_app_id="555666777888",
+                    name="AutoReels BM App",
+                    ownership_type="owned",
+                )
+            ]
+
+        async def create_system_user(
+            self, admin_token: str, business_id: str, name: str, role: str = "EMPLOYEE"
+        ) -> MetaBmSystemUserItem:
+            if role.upper() == "ADMIN":
+                raise MetaGraphError(
+                    "Admin system users must be active for at least 7 days before creating another admin system user",
+                    code=200,
+                    status_code=400,
+                )
+            sid = f"su_emp_{len(self.created_sus) + 1}"
+            self.created_sus.append((name, role.upper()))
+            return MetaBmSystemUserItem(fb_system_user_id=sid, name=name, role=role.upper())
+
+        async def assign_app_to_system_user(
+            self, admin_token: str, fb_app_id: str, system_user_id: str, *, business_id=None, tasks=None
+        ) -> bool:
+            self.app_assigns.append((fb_app_id, system_user_id))
+            return True
+
+        async def generate_system_user_token(
+            self, admin_token: str, system_user_id: str, fb_app_id: str, app_secret: str, scopes: list[str]
+        ) -> str:
+            self.token_gen_calls.append(
+                {
+                    "su_id": system_user_id,
+                    "app_id": fb_app_id,
+                    "app_secret": app_secret,
+                    "scopes": list(scopes),
+                }
+            )
+            gen_tok = f"EAA_PERM_EMP_{system_user_id}_{len(self.token_gen_calls)}"
+            fake_graph.users[gen_tok] = MetaSystemUser(id=system_user_id, name=f"Auto {system_user_id}")
+            fake_graph.pages_by_token[gen_tok] = []
+            return gen_tok
+
+        async def assign_page_users_batch(
+            self, admin_token: str, items: list[dict], *, tasks=None
+        ):
+            self.batch_calls.append([str(it["fb_page_id"]) for it in items])
+            latest_su = str(items[0]["system_user_id"])
+            latest_tok = next(
+                (t for t, u in fake_graph.users.items() if u.id == latest_su), None
+            )
+            res: list[MetaBatchAssignItemResult] = []
+            for it in items:
+                pid = str(it["fb_page_id"])
+                res.append(
+                    MetaBatchAssignItemResult(
+                        fb_page_id=pid,
+                        system_user_id=latest_su,
+                        success=True,
+                    )
+                )
+                if latest_tok:
+                    num = int(pid.split("_")[-1])
+                    fake_graph.pages_by_token[latest_tok].append(_make_pages("ap", [num])[0])
+            return res, UsageSnapshot(max_pct=15.0, call_count=15.0), None
+
+    fake_bm = FakeAutoProvisionBmClient()
+    client, SessionLocal = _make_test_client(fake_graph)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+    try:
+        with client:
+            grp = client.post("/api/v1/facebook/groups", json={"name": "Auto Group"}).json()
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM Human Auto Provision",
+                    business_id="123450000",
+                    business_name="BM Human Auto Provision",
+                    admin_fb_user_id="human_admin_0",
+                    admin_fb_user_name="BM Human Owner",
+                    admin_role="HUMAN_ADMIN",
+                    token_hash=hash_secret("EAA_BM_HUMAN_ADMIN_TOK"),
+                    encrypted_token=encrypt_secret("EAA_BM_HUMAN_ADMIN_TOK"),
+                    masked_token="EAA_..._TOK",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                bm_id = bm.id
+                for n in range(1, 31):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"pg_{n}",
+                            name=f"Auto Page {n}",
+                            ownership_type="owned",
+                            followers_count=5000 - n,
+                            assigned_users_json="[]",
+                        )
+                    )
+                db.commit()
+
+            # 1. Explicit ADMIN role hitting Meta 7-day rule returns clear Vietnamese guidance to use EMPLOYEE
+            r_admin_err = client.post(
+                f"/api/v1/facebook/bm/connections/{bm_id}/auto-provision-token?inline=true",
+                json={
+                    "fb_app_id": "555666777888",
+                    "app_secret": "super_secret_meta_app_key_999",
+                    "system_user_mode": "create",
+                    "new_system_user_name": "Blocked Admin SU",
+                    "new_system_user_role": "ADMIN",
+                },
+            )
+            assert r_admin_err.status_code == 400
+            assert "EMPLOYEE" in r_admin_err.json()["detail"]
+
+            # 2. Default role (omitted -> EMPLOYEE) succeeds cleanly via HUMAN_ADMIN, creates permanent token & batch-assigns 25 pages!
+            r1 = client.post(
+                f"/api/v1/facebook/bm/connections/{bm_id}/auto-provision-token?inline=true",
+                json={
+                    "fb_app_id": "555666777888",
+                    "app_secret": "super_secret_meta_app_key_999",
+                    "save_app_secret": True,
+                    "app_name": "AutoReels BM App",
+                    "system_user_mode": "create",
+                    "new_system_user_name": "Worker SU 01",
+                    "token_name": "Worker Token 01",
+                    "group_id": grp["id"],
+                    "assign_pages_mode": "unassigned_n",
+                    "assign_page_count": 25,
+                    "pace_preset": "batch_fast",
+                    "auto_sync_tokens": True,
+                },
+            )
+            assert r1.status_code == 201, r1.text
+            d1 = r1.json()
+            assert fake_bm.created_sus == [("Worker SU 01", "EMPLOYEE")]
+            assert d1["system_user_created"] is True
+            assert d1["system_user_id"] == "su_emp_1"
+            assert d1["token"]["name"] == "Worker Token 01"
+            assert d1["token"]["group_id"] == grp["id"]
+            assert d1["assigned_pages_queued"] == 25
+            assert d1["assign_job"]["status"] == "completed"
+            assert d1["assign_job"]["succeeded_items"] == 25
+            assert [len(c) for c in fake_bm.batch_calls] == [20, 5]
+            assert d1["token"]["page_count"] == 25
+
+            # 3. 2nd run reuses saved App Secret and assigns remaining 5 unassigned pages (assign_page_count=0 -> all)
+            fake_bm.batch_calls.clear()
+            r2 = client.post(
+                f"/api/v1/facebook/bm/connections/{bm_id}/auto-provision-token?inline=true",
+                json={
+                    "fb_app_id": "555666777888",
+                    "system_user_mode": "create",
+                    "new_system_user_name": "Worker SU 02",
+                    "assign_pages_mode": "unassigned_n",
+                    "assign_page_count": 0,
+                    "pace_preset": "batch_fast",
+                    "auto_sync_tokens": True,
+                },
+            )
+            assert r2.status_code == 201, r2.text
+            d2 = r2.json()
+            assert d2["assigned_pages_queued"] == 5
+            assert d2["assign_job"]["succeeded_items"] == 5
+            assert [len(c) for c in fake_bm.batch_calls] == [5]
+            assert fake_bm.token_gen_calls[-1]["app_secret"] == "super_secret_meta_app_key_999"
+    finally:
+        _clear_overrides()
+        reset_guard_state()
