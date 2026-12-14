@@ -1186,3 +1186,151 @@ def test_auto_provision_employee_system_user_by_human_admin_and_7day_guidance() 
     finally:
         _clear_overrides()
         reset_guard_state()
+
+
+def test_cross_app_scoped_system_user_id_auto_mapping_on_assign() -> None:
+    import json as _json
+    from app.core.meta_rate_guard import UsageSnapshot, reset_guard_state
+    from app.core.security import encrypt_secret, hash_secret
+    from app.modules.facebook.bm_client import MetaBatchAssignItemResult, get_bm_client
+    from app.modules.facebook.models import FbBmConnection, FbBmPage, FbBmSystemUser
+
+    reset_guard_state()
+    fake = FakeMetaGraphClient()
+    tok_name_match = "EAA_APP_B_WORKER_ONE_111"
+    tok_page_overlap = "EAA_APP_B_WORKER_TWO_222"
+    # App-B-scoped IDs returned by /me on the target System User Tokens
+    fake.users[tok_name_match] = MetaSystemUser(id="app_b_su_999", name="Worker Bot 01")
+    fake.pages_by_token[tok_name_match] = []
+    fake.users[tok_page_overlap] = MetaSystemUser(id="app_b_su_888", name="Renamed Local SU")
+    fake.pages_by_token[tok_page_overlap] = _make_pages("ov", [1])
+
+    class StrictAppAScopedBmClient:
+        """Simulates Meta Graph API strictly rejecting App-B-scoped IDs with #100!"""
+
+        def __init__(self) -> None:
+            self.valid_app_a_su_ids = {"app_a_su_111", "app_a_su_222"}
+            self.received_pairs: list[tuple[str, str]] = []
+
+        async def assign_page_users_batch(self, admin_token: str, items: list[dict], *, tasks=None):
+            out: list[MetaBatchAssignItemResult] = []
+            for it in items:
+                pid = str(it["fb_page_id"])
+                su_id = str(it["system_user_id"])
+                self.received_pairs.append((pid, su_id))
+                if su_id not in self.valid_app_a_su_ids:
+                    out.append(
+                        MetaBatchAssignItemResult(
+                            fb_page_id=pid,
+                            system_user_id=su_id,
+                            success=False,
+                            error_code=100,
+                            error_message="[Meta #100] (#100) Param user is not a valid app-scoped ID.",
+                        )
+                    )
+                else:
+                    out.append(
+                        MetaBatchAssignItemResult(
+                            fb_page_id=pid,
+                            system_user_id=su_id,
+                            success=True,
+                        )
+                    )
+            return out, UsageSnapshot(max_pct=10.0, call_count=10.0), None
+
+    fake_bm = StrictAppAScopedBmClient()
+    client, SessionLocal = _make_test_client(fake)
+    app.dependency_overrides[get_bm_client] = lambda: fake_bm
+    try:
+        with client:
+            t1 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Worker 01", "access_token": tok_name_match},
+            ).json()["token"]
+            t2 = client.post(
+                "/api/v1/facebook/tokens",
+                json={"name": "Token Worker 02", "access_token": tok_page_overlap},
+            ).json()["token"]
+
+            with SessionLocal() as db:
+                bm = FbBmConnection(
+                    name="BM App A Human Admin",
+                    business_id="666777888",
+                    business_name="BM App A Human Admin",
+                    admin_fb_user_id="human_admin_app_a",
+                    admin_fb_user_name="Human Admin",
+                    admin_role="HUMAN_ADMIN",
+                    token_hash=hash_secret("EAA_APP_A_HUMAN_ADMIN"),
+                    encrypted_token=encrypt_secret("EAA_APP_A_HUMAN_ADMIN"),
+                    masked_token="EAA_...DMIN",
+                    granted_scopes_json=_json.dumps(["business_management"]),
+                    status="active",
+                    is_locked=False,
+                )
+                db.add(bm)
+                db.flush()
+                # App-A-scoped System Users synced by BM Admin Token
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id="app_a_su_111",
+                        name="Worker Bot 01",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json="[]",
+                    )
+                )
+                db.add(
+                    FbBmSystemUser(
+                        bm_id=bm.id,
+                        fb_system_user_id="app_a_su_222",
+                        name="Different Meta Name",
+                        role="EMPLOYEE",
+                        assigned_page_ids_json=_json.dumps(["pg_1"]),
+                    )
+                )
+                for n in (1, 2, 3):
+                    db.add(
+                        FbBmPage(
+                            bm_id=bm.id,
+                            fb_page_id=f"pg_{n}",
+                            name=f"CrossApp Page {n}",
+                            ownership_type="owned",
+                            followers_count=100 * n,
+                            assigned_users_json=_json.dumps(
+                                [{"user_id": "app_a_su_222", "tasks": ["MANAGE"]}] if n == 1 else []
+                            ),
+                        )
+                    )
+                db.commit()
+
+            # 1. Preview resolves App-A-scoped IDs automatically (by name for t1, by page overlap for t2)
+            prev = client.post(
+                "/api/v1/facebook/pages/assign/preview",
+                json={"fb_page_ids": ["pg_2"], "token_ids": [t1["id"], t2["id"]]},
+            ).json()
+            su_by_tid = {p["token_id"]: p["fb_user_id"] for p in prev["pairs"]}
+            assert su_by_tid[t1["id"]] == "app_a_su_111"
+            assert su_by_tid[t2["id"]] == "app_a_su_222"
+
+            # 2. Execute batch_fast sends App-A-scoped IDs -> 0 Meta #100 errors, 2/2 succeeded!
+            res = client.post(
+                "/api/v1/facebook/pages/assign?inline=true",
+                json={
+                    "fb_page_ids": ["pg_2"],
+                    "token_ids": [t1["id"], t2["id"]],
+                    "pace_preset": "batch_fast",
+                    "auto_sync_tokens": False,
+                },
+            )
+            assert res.status_code == 202, res.text
+            job = res.json()
+            assert job["status"] == "completed"
+            assert job["succeeded_items"] == 2
+            assert job["failed_items"] == 0
+            assert set(fake_bm.received_pairs) == {
+                ("pg_2", "app_a_su_111"),
+                ("pg_2", "app_a_su_222"),
+            }
+    finally:
+        _clear_overrides()
+        reset_guard_state()
