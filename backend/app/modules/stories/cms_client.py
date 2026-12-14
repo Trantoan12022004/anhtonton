@@ -9,7 +9,11 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import get_settings
-from app.core.error_guidance import format_http_error
+from app.core.error_guidance import (
+    TRANSIENT_RETRY_STATUSES,
+    compute_rate_limit_wait_seconds,
+    format_http_error,
+)
 from app.modules.stories.parsers import format_cms_chapter_marker, slugify
 
 CMS_MAX_FIELD_LEN = 255
@@ -18,6 +22,8 @@ CMS_MAX_TITLE_LEN = 240
 CMS_MAX_SEO_TITLE_LEN = 160
 CMS_MAX_SLUG_LEN = 200
 CMS_MAX_COVER_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+CMS_MAX_429_RETRIES = 4
+CMS_TRANSIENT_BACKOFFS = (1.2, 3.0, 6.0)
 
 _SUPPORTED_WEB_IMAGE_EXTS: dict[str, tuple[str, str]] = {
     ".jpg": ("image/jpeg", ".jpg"),
@@ -361,6 +367,51 @@ class CmsApiClient:
             "Authorization": f"Bearer {clean_bearer_token(token)}",
         }
 
+    async def _request_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        is_write: bool = False,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Send an HTTP request with automatic Retry-After backoff on HTTP 429 (Too Many Attempts).
+
+        - HTTP 429 is always retried (up to CMS_MAX_429_RETRIES) even for POST writes, because
+          rate-limit middleware rejects before controller execution (zero duplicate writes).
+        - Transient 408/502/503/504 and network errors are retried automatically for read/idempotent calls.
+        """
+        rl_retries = 0
+        transient_retries = 0
+        while True:
+            try:
+                resp = await client.request(method, url, **kwargs)
+            except httpx.HTTPError:
+                if not is_write and transient_retries < len(CMS_TRANSIENT_BACKOFFS):
+                    await asyncio.sleep(CMS_TRANSIENT_BACKOFFS[transient_retries])
+                    transient_retries += 1
+                    continue
+                raise
+
+            if resp.status_code == 429 and rl_retries < CMS_MAX_429_RETRIES:
+                wait_sec = compute_rate_limit_wait_seconds(resp.headers, rl_retries)
+                await asyncio.sleep(wait_sec)
+                rl_retries += 1
+                continue
+
+            if (
+                not is_write
+                and resp.status_code in TRANSIENT_RETRY_STATUSES
+                and resp.status_code != 429
+                and transient_retries < len(CMS_TRANSIENT_BACKOFFS)
+            ):
+                await asyncio.sleep(CMS_TRANSIENT_BACKOFFS[transient_retries])
+                transient_retries += 1
+                continue
+
+            return resp
+
     def _parse_json(self, resp: httpx.Response, *, is_write: bool = False) -> Any:
         try:
             data = resp.json()
@@ -370,6 +421,12 @@ class CmsApiClient:
         if resp.status_code in (401, 403):
             msg = (data.get("message") if isinstance(data, dict) else None) or "API Token sai hoặc không đủ quyền."
             raise CmsApiError(f"HTTP {resp.status_code}: {msg}", status_code=resp.status_code)
+        if resp.status_code == 429:
+            msg = (data.get("message") if isinstance(data, dict) else None) or resp.text[:240] or "Too Many Attempts."
+            raise CmsApiError(
+                f"HTTP 429: {msg} (CMS đang giới hạn tần suất gửi yêu cầu; hệ thống đã tự chờ và thử lại nhưng máy chủ vẫn bận. Vui lòng đợi 1 phút rồi thử lại.)",
+                status_code=429,
+            )
         if resp.status_code == 422:
             msg = (data.get("message") if isinstance(data, dict) else None) or resp.text[:300]
             if isinstance(data, dict) and isinstance(data.get("errors"), dict):
@@ -414,7 +471,9 @@ class CmsApiClient:
                 q = dict(params or {})
                 q["page"] = page
                 try:
-                    resp = await client.get(f"{base}/{endpoint.lstrip('/')}", params=q)
+                    resp = await self._request_with_retry(
+                        client, "GET", f"{base}/{endpoint.lstrip('/')}", params=q, is_write=False
+                    )
                 except httpx.HTTPError as exc:
                     raise CmsApiError(f"Lỗi mạng khi gọi GET /{endpoint}: {format_http_error(exc)}") from exc
                 data = self._parse_json(resp)
@@ -437,11 +496,9 @@ class CmsApiClient:
         self, api_base_url: str, token: str, *, author: str | None = None
     ) -> dict[str, list[dict[str, Any]]]:
         series_params = {"author": author.strip()} if author and author.strip() else None
-        cats, tags, series = await asyncio.gather(
-            self._fetch_all_pages(api_base_url, token, "categories"),
-            self._fetch_all_pages(api_base_url, token, "tags"),
-            self._fetch_all_pages(api_base_url, token, "series", params=series_params),
-        )
+        cats = await self._fetch_all_pages(api_base_url, token, "categories")
+        tags = await self._fetch_all_pages(api_base_url, token, "tags")
+        series = await self._fetch_all_pages(api_base_url, token, "series", params=series_params)
         return {"categories": cats, "tags": tags, "series": series}
 
     async def search_series(
@@ -458,7 +515,9 @@ class CmsApiClient:
         safe_payload = _sanitize_cms_payload_lengths(payload)
         try:
             async with httpx.AsyncClient(timeout=30.0, headers=self._headers(token)) as client:
-                resp = await client.post(f"{base}/series", json=safe_payload)
+                resp = await self._request_with_retry(
+                    client, "POST", f"{base}/series", json=safe_payload, is_write=True
+                )
         except httpx.HTTPError as exc:
             raise CmsApiError(f"Lỗi mạng khi tạo Series (POST /series): {format_http_error(exc)}", uncertain=True) from exc
         data = self._parse_json(resp, is_write=True)
@@ -473,7 +532,9 @@ class CmsApiClient:
         safe_payload = _sanitize_cms_payload_lengths(payload)
         try:
             async with httpx.AsyncClient(timeout=60.0, headers=self._headers(token)) as client:
-                resp = await client.post(f"{base}/posts", json=safe_payload)
+                resp = await self._request_with_retry(
+                    client, "POST", f"{base}/posts", json=safe_payload, is_write=True
+                )
         except httpx.HTTPError as exc:
             raise CmsApiError(
                 f"Lỗi mạng / timeout khi gọi POST /posts (trạng thái ghi chưa rõ): {format_http_error(exc)}",
@@ -497,7 +558,9 @@ class CmsApiClient:
         base = normalize_api_base_url(api_base_url)
         try:
             async with httpx.AsyncClient(timeout=20.0, headers=self._headers(token)) as client:
-                resp = await client.get(f"{base}/posts/{slug}")
+                resp = await self._request_with_retry(
+                    client, "GET", f"{base}/posts/{slug}", is_write=False
+                )
         except httpx.HTTPError as exc:
             raise CmsApiError(f"Lỗi mạng khi xác minh bài '{slug}': {format_http_error(exc)}") from exc
         data = self._parse_json(resp)
@@ -509,7 +572,9 @@ class CmsApiClient:
         base = normalize_api_base_url(api_base_url)
         try:
             async with httpx.AsyncClient(timeout=20.0, headers=self._headers(token)) as client:
-                resp = await client.request("DELETE", f"{base}/posts", json={"id": post_id})
+                resp = await self._request_with_retry(
+                    client, "DELETE", f"{base}/posts", json={"id": post_id}, is_write=False
+                )
         except httpx.HTTPError as exc:
             raise CmsApiError(f"Lỗi mạng khi xóa bài #{post_id}: {format_http_error(exc)}") from exc
         self._parse_json(resp)
@@ -532,6 +597,7 @@ class CmsApiClient:
         elif suf == ".gif":
             mime = "image/gif"
 
+        raw_bytes = local_path.read_bytes()
         try:
             async with httpx.AsyncClient(
                 timeout=45.0,
@@ -540,12 +606,14 @@ class CmsApiClient:
                     "Authorization": f"Bearer {clean_bearer_token(upload_token)}",
                 },
             ) as client:
-                with local_path.open("rb") as fh:
-                    resp = await client.post(
-                        target_url,
-                        data={"provider": "blog", "website": website},
-                        files={"file": (local_path.name, fh, mime)},
-                    )
+                resp = await self._request_with_retry(
+                    client,
+                    "POST",
+                    target_url,
+                    is_write=False,
+                    data={"provider": "blog", "website": website},
+                    files={"file": (local_path.name, raw_bytes, mime)},
+                )
         except httpx.HTTPError as exc:
             raise CmsApiError(f"Lỗi mạng khi upload ảnh lên CDN: {format_http_error(exc)}") from exc
 

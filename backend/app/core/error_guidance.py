@@ -1,10 +1,59 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import re
+import time
 from urllib.parse import urlparse
 import httpx
 
 TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 TRANSIENT_RETRY_STATUSES = frozenset({408, 429, 502, 503, 504})
+RATE_LIMIT_RETRY_BACKOFFS: tuple[float, ...] = (5.0, 15.0, 30.0, 45.0)
+
+
+def compute_rate_limit_wait_seconds(
+    headers: Mapping[str, str] | None,
+    attempt: int,
+    *,
+    default_backoffs: tuple[float, ...] = RATE_LIMIT_RETRY_BACKOFFS,
+    min_wait: float = 1.0,
+    max_wait: float = 65.0,
+) -> float:
+    """Compute wait time (seconds) for an HTTP 429 response, honoring Retry-After and X-RateLimit-Reset.
+
+    Laravel's ThrottleRequests middleware sends `Retry-After` (seconds until window reset)
+    and/or `X-RateLimit-Reset` (Unix timestamp). Adds a small +0.5s buffer so the retry lands
+    cleanly after the throttle window clears.
+    """
+    if headers:
+        lowered = {str(k).lower(): str(v).strip() for k, v in headers.items() if v is not None}
+
+        retry_after = lowered.get("retry-after")
+        if retry_after:
+            try:
+                secs = float(retry_after)
+                if secs > 0:
+                    return max(min_wait, min(max_wait, secs + 0.5))
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(retry_after)
+                    delta = dt.timestamp() - time.time()
+                    if delta > 0:
+                        return max(min_wait, min(max_wait, delta + 0.5))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        reset_ts = lowered.get("x-ratelimit-reset")
+        if reset_ts:
+            try:
+                delta = float(reset_ts) - time.time()
+                if 0 < delta <= 300:
+                    return max(min_wait, min(max_wait, delta + 0.5))
+            except ValueError:
+                pass
+
+    idx = min(max(0, attempt), len(default_backoffs) - 1)
+    return max(min_wait, min(max_wait, float(default_backoffs[idx])))
 
 KNOWN_VIDEO_PLATFORM_SUFFIXES = (
     "facebook.com",
