@@ -2961,3 +2961,152 @@ def test_feji_admin_webp_and_scraper_download_image_magic_bytes(tmp_path: Path, 
 
     rejected_html = asyncio.run(fetcher.download_image("https://cdn.example/error-page.jpg", tmp_path, "bad"))
     assert rejected_html is None
+
+
+def test_cms_and_feji_admin_http_429_retry_after_recovery(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import time
+    import httpx
+    from app.core.error_guidance import compute_rate_limit_wait_seconds
+    from app.modules.stories import cms_client as cms_mod
+    from app.modules.stories import feji_admin_client as feji_mod
+
+    # 1. Verify Retry-After / X-RateLimit-Reset calculation
+    assert compute_rate_limit_wait_seconds({"Retry-After": "12"}, 0) == 12.5
+    assert compute_rate_limit_wait_seconds({"Retry-After": "120"}, 0) == 65.0  # clamped safely
+    reset_wait = compute_rate_limit_wait_seconds(
+        {"X-RateLimit-Reset": str(int(time.time()) + 20)}, 0
+    )
+    assert 18.0 <= reset_wait <= 23.0
+    assert compute_rate_limit_wait_seconds({}, 0) == 5.0
+    assert compute_rate_limit_wait_seconds({}, 1) == 15.0
+
+    # Record sleeps instead of waiting real seconds
+    recorded_sleeps: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        recorded_sleeps.append(sec)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    # 2. CmsApiClient recovers from HTTP 429 Too Many Attempts on GET /series, POST /series, POST /posts, and media upload
+    cms_counts: dict[str, int] = {}
+
+    def cms_429_handler(request: httpx.Request) -> httpx.Response:
+        key = f"{request.method} {request.url.path}"
+        cms_counts[key] = cms_counts.get(key, 0) + 1
+        # Fail first attempt of every call with Laravel's exact 429 Too Many Attempts + Retry-After
+        if cms_counts[key] == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "11"},
+                json={"message": "Too Many Attempts."},
+            )
+        if request.method == "GET" and request.url.path == "/api/series":
+            return httpx.Response(200, json={"data": [], "last_page": 1})
+        if request.method == "POST" and request.url.path == "/api/series":
+            return httpx.Response(201, json={"id": 77, "name": "Rate Limited Novel", "slug": "rate-limited-novel"})
+        if request.method == "POST" and request.url.path == "/api/posts":
+            return httpx.Response(
+                201,
+                json={"posts": [{"postId": 801, "slug": "chapter-1", "link": "https://vmteasyaz.feji.io/blog/chapter-1"}]},
+            )
+        if request.method == "POST" and request.url.path == "/upload":
+            return httpx.Response(200, json={"url": "https://cdn.example/uploaded-after-429.jpg"})
+        raise AssertionError(f"Unexpected CMS request: {key}")
+
+    real_async_client = httpx.AsyncClient
+
+    class MockCms429Client(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(cms_429_handler), **kwargs)
+
+    monkeypatch.setattr(cms_mod.httpx, "AsyncClient", MockCms429Client)
+
+    img_file = tmp_path / "cover.jpg"
+    img_file.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
+
+    async def _run_cms_429():
+        c = cms_mod.CmsApiClient()
+        found = await c.search_series("https://vmteasyaz.feji.io/api", "tok-123", "Rate Limited")
+        ser = await c.create_series("https://vmteasyaz.feji.io/api", "tok-123", {"title": "Rate Limited Novel"})
+        posts = await c.create_chapter_posts("https://vmteasyaz.feji.io/api", "tok-123", {"title": "Rate Limited Novel"})
+        up_url = await c.upload_media_file(
+            img_file, "up-tok", "vmteasyaz.feji.io", upload_url="https://cdn.example/upload"
+        )
+        return found, ser, posts, up_url
+
+    found, ser, posts, up_url = asyncio.run(_run_cms_429())
+    assert found == []
+    assert ser["id"] == 77
+    assert posts[0]["postId"] == 801
+    assert up_url == "https://cdn.example/uploaded-after-429.jpg"
+    assert recorded_sleeps == [11.5, 11.5, 11.5, 11.5]
+    recorded_sleeps.clear()
+
+    # 3. FejiAdminClient recovers from HTTP 429 on /login, POST /admin/api/v1/posts (WITHOUT wasted slug-lookup GET!), and PUT link update
+    feji_counts: dict[str, int] = {}
+    lookup_gets = 0
+
+    def feji_429_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookup_gets
+        key = f"{request.method} {request.url.path}"
+        feji_counts[key] = feji_counts.get(key, 0) + 1
+        if request.method == "GET" and request.url.path == "/admin/api/v1/posts":
+            lookup_gets += 1
+        if request.method == "POST" and request.url.path == "/admin/api/v1/posts" and feji_counts[key] == 1:
+            return httpx.Response(429, headers={"Retry-After": "9"}, json={"message": "Too Many Attempts."})
+        if request.method == "PUT" and request.url.path == "/admin/api/v1/posts/901" and feji_counts[key] == 1:
+            return httpx.Response(429, headers={"Retry-After": "7"}, json={"message": "Too Many Attempts."})
+        if request.method == "GET" and request.url.path == "/login":
+            return httpx.Response(200, text='<input name="_token" value="tok-login" />')
+        if request.method == "POST" and request.url.path == "/login":
+            return httpx.Response(
+                302,
+                headers={"Location": "/admin/dashboard"},
+            )
+        if request.method == "GET" and request.url.path == "/admin/dashboard":
+            return httpx.Response(200, text='<meta name="csrf-token" content="csrf-admin" />')
+        if request.method == "POST" and request.url.path == "/admin/api/v1/posts":
+            pid = 900 + (feji_counts[key] - 1)
+            slug = f"chapter-{pid - 900}-story"
+            return httpx.Response(
+                201,
+                json={"data": {"id": pid, "title": f"Ch {pid - 900}", "slug": slug, "permalink": f"https://vmteasyaz.feji.io/blog/{slug}", "version": "1"}},
+            )
+        if request.method == "GET" and request.url.path == "/admin/api/v1/posts/901":
+            return httpx.Response(
+                200,
+                json={"data": {"id": 901, "title": "Ch 1", "slug": "chapter-1-story", "description": "<p>Ch 1</p>", "version": "1"}},
+            )
+        if request.method == "PUT" and request.url.path == "/admin/api/v1/posts/901":
+            return httpx.Response(200, json={"data": {"id": 901}})
+        raise AssertionError(f"Unexpected Feji request: {key}")
+
+    class MockFeji429Client(real_async_client):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            super().__init__(*args, transport=httpx.MockTransport(feji_429_handler), **kwargs)
+
+    monkeypatch.setattr(feji_mod.httpx, "AsyncClient", MockFeji429Client)
+
+    async def _run_feji_429():
+        fc = feji_mod.FejiAdminClient()
+        return await fc.publish_story(
+            "https://vmteasyaz.feji.io",
+            "admin",
+            "pass",
+            story_title="Rate Limit Feji Story",
+            chapters=[
+                {"chapter_number": 1, "title": "Ch 1", "elements": [{"type": "text", "text": "Para 1"}]},
+                {"chapter_number": 2, "title": "Ch 2", "elements": [{"type": "text", "text": "Para 2"}]},
+            ],
+            upload_images_to_cdn=False,
+        )
+
+    feji_res = asyncio.run(_run_feji_429())
+    assert len(feji_res["posts"]) == 2
+    assert feji_res["linked_chapters"] is True
+    assert lookup_gets == 0  # Must NOT waste extra GET /posts lookup on HTTP 429!
+    assert recorded_sleeps == [9.5, 7.5]
