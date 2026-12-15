@@ -1,7 +1,7 @@
 import type { VideoFileItem } from "../../shared/components/media";
 
 export type ContentOriginMode = "option1_batch" | "option2_auto" | "type2_caption_only" | "manual";
-export type ContentStatus = "ready" | "used" | "archived";
+export type ContentStatus = "ready" | "queued" | "used" | "archived";
 export type ContentSourceStatus = "waiting_video" | "ready" | "used" | "archived";
 export type ContentProjectStatus = "active" | "archived";
 export type ContentSortBy = "order_asc" | "newest" | "oldest" | "title_asc" | "title_desc";
@@ -85,6 +85,8 @@ export interface ContentItem {
   batch_id: string | null;
   origin_mode: ContentOriginMode;
   status: ContentStatus;
+  active_campaign_id?: number | null;
+  active_campaign_name?: string | null;
   posted_count: number;
   last_posted_at: string | null;
   created_at: string;
@@ -138,6 +140,7 @@ export type UnifiedContentEntry =
 export interface ContentListSummary {
   total: number;
   ready_count: number;
+  queued_count?: number;
   used_count: number;
   archived_count: number;
   option1_count: number;
@@ -155,7 +158,7 @@ export interface ContentListResponse {
 }
 
 export interface ContentFilterParams {
-  status?: ContentStatus | "all";
+  status?: ContentStatus | "all" | string;
   origin_mode?: ContentOriginMode | "all";
   preset_name?: string;
   batch_id?: string;

@@ -14,6 +14,7 @@ URL_RE = re.compile(
 
 STATUS_LABELS: dict[str, str] = {
     "ready": "Sẵn sàng",
+    "queued": "Đang chờ đăng",
     "used": "Đã dùng",
     "archived": "Lưu trữ",
     "waiting_video": "Chưa có video",

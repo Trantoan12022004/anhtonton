@@ -17,9 +17,10 @@ import {
   Trash2,
   Trophy,
   Wifi,
+  Zap,
 } from "lucide-react";
 import { fetchAutoPostSettings, testAutoPostProxy, updateAutoPostSettings } from "../api";
-import type { AutoPostProxyTestResponse, AvatarCropMode } from "../types";
+import type { AutoPostProxyTestResponse, AvatarCropMode, CommentMode } from "../types";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -32,6 +33,7 @@ export function AutoPostSettingsPanel() {
   const [topViewsLimit, setTopViewsLimit] = useState<string>("3");
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [defaultCommentMode, setDefaultCommentMode] = useState<CommentMode>("after_all");
   const [defaultIsAiGenerated, setDefaultIsAiGenerated] = useState<boolean>(true);
   const [delayMin, setDelayMin] = useState<string>("60");
   const [delayMax, setDelayMax] = useState<string>("120");
@@ -54,6 +56,7 @@ export function AutoPostSettingsPanel() {
     setTopViewsLimit(String(s.default_top_views_limit));
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix);
+    setDefaultCommentMode(s.default_comment_mode ?? "after_all");
     setDefaultIsAiGenerated(s.default_is_ai_generated ?? true);
     setDelayMin(String(s.delay_min_seconds));
     setDelayMax(String(s.delay_max_seconds));
@@ -74,6 +77,7 @@ export function AutoPostSettingsPanel() {
         default_top_views_limit: Math.max(1, Math.min(50, Number(topViewsLimit) || 3)),
         default_comment_enabled: commentEnabled,
         default_comment_prefix: commentPrefix.trim() || "FULL STORY",
+        default_comment_mode: defaultCommentMode,
         default_is_ai_generated: defaultIsAiGenerated,
         delay_min_seconds: Math.max(0, Math.min(3600, Number(delayMin) || 0)),
         delay_max_seconds: Math.max(0, Math.min(3600, Number(delayMax) || 0)),
@@ -196,8 +200,46 @@ export function AutoPostSettingsPanel() {
               className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
             />
             <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
-            Tự động đăng bình luận đầu tiên (Pha 2 — chạy sau khi đăng xong hết Reels)
+            Tự động đăng bình luận đầu tiên kèm Link Chương 1
           </label>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Thời điểm bình luận mặc định
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                disabled={!commentEnabled}
+                onClick={() => setDefaultCommentMode("after_all")}
+                className={`rounded-lg border p-3 text-left transition disabled:opacity-45 ${
+                  defaultCommentMode === "after_all"
+                    ? "border-emerald-500 bg-emerald-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="text-xs font-semibold">Đăng hết rồi mới comment (2 pha)</div>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  Đăng xong toàn bộ Reels trước, sau đó mới quay lại bình luận giãn cách từng bài.
+                </p>
+              </button>
+              <button
+                type="button"
+                disabled={!commentEnabled}
+                onClick={() => setDefaultCommentMode("immediate")}
+                className={`rounded-lg border p-3 text-left transition disabled:opacity-45 ${
+                  defaultCommentMode === "immediate"
+                    ? "border-amber-500 bg-amber-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="text-xs font-semibold">Đăng xong comment luôn</div>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  Đăng thành công bài nào thì bình luận luôn cho bài đó, không đợi đăng hết chiến dịch.
+                </p>
+              </button>
+            </div>
+          </div>
           <div className="space-y-1.5">
             <label className="block text-xs text-zinc-400">
               Tiền tố bình luận (chữ trước dấu hai chấm, mặc định <code className="text-zinc-200">FULL STORY</code>)
@@ -220,7 +262,7 @@ export function AutoPostSettingsPanel() {
           <div className="grid gap-3 pt-1 sm:grid-cols-2">
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-zinc-300">
-                Giãn cách Pha 2 Comment tối thiểu (giây)
+                Giãn cách trước khi Comment tối thiểu (giây)
               </label>
               <input
                 type="number"
@@ -233,7 +275,7 @@ export function AutoPostSettingsPanel() {
             </div>
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-zinc-300">
-                Giãn cách Pha 2 Comment tối đa (giây)
+                Giãn cách trước khi Comment tối đa (giây)
               </label>
               <input
                 type="number"
@@ -246,7 +288,7 @@ export function AutoPostSettingsPanel() {
             </div>
           </div>
           <p className="text-[11px] text-zinc-500">
-            Mặc định 30–60 giây. Hệ thống đăng xong toàn bộ Reels trước, sau đó mới quay lại đi bình luận giãn cách từng bài để hành vi tự nhiên và giảm lỗi processing.
+            Mặc định 30–60 giây (đặt <code>0</code> để bình luận ngay tức thì). Áp dụng cho cả chế độ 2 pha lẫn chế độ Đăng xong comment luôn để giảm lỗi Meta đang xử lý video.
           </p>
         </div>
 

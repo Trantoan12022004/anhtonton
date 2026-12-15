@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 AutoPostMode = Literal["normal", "repost", "top_views"]
+CommentMode = Literal["after_all", "immediate"]
 CampaignStatus = Literal[
     "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
 ]
@@ -40,6 +41,7 @@ class AutoPostSettingsOut(BaseModel):
     default_top_views_limit: int = 3
     default_comment_enabled: bool = True
     default_comment_prefix: str = "FULL STORY"
+    default_comment_mode: CommentMode = "after_all"
     default_is_ai_generated: bool = True
     delay_min_seconds: int = 60
     delay_max_seconds: int = 120
@@ -64,6 +66,7 @@ class AutoPostSettingsUpdate(BaseModel):
     default_top_views_limit: int | None = Field(default=None, ge=1, le=50)
     default_comment_enabled: bool | None = None
     default_comment_prefix: str | None = Field(default=None, min_length=1, max_length=120)
+    default_comment_mode: CommentMode | None = None
     default_is_ai_generated: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -136,6 +139,10 @@ class AutoPostTargetPageOut(BaseModel):
     total_token_count: int = 0
     eligible_for_post: bool = False
     ineligible_reason: str | None = None
+    in_active_campaign: bool = False
+    active_campaign_id: int | None = None
+    active_campaign_name: str | None = None
+    active_campaign_status: str | None = None
     reels_count: int = 0
     total_reel_views: int = 0
     owned_content_count: int = 0
@@ -258,6 +265,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -273,6 +281,7 @@ class AutoPostSingleRepostRequest(BaseModel):
     first_chapter_url_override: str | None = None
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     scheduled_at: datetime | None = None
@@ -285,6 +294,7 @@ class BulkTopViewRepostRequest(BaseModel):
     page_group_id: int | None = None
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -371,6 +381,7 @@ class AutoPostCampaignOut(BaseModel):
     cooldown_hours: float
     comment_enabled: bool
     comment_prefix: str
+    comment_mode: CommentMode = "after_all"
     is_ai_generated: bool = False
     delay_min_seconds: int
     delay_max_seconds: int

@@ -20,6 +20,7 @@ import {
   Sparkles,
   StopCircle,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { openUrlInApp } from "../../analytics/components/StatusBadge";
 import {
@@ -129,6 +130,8 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
     void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
+    void queryClient.invalidateQueries({ queryKey: ["autopost-unassigned-content"] });
+    void queryClient.invalidateQueries({ queryKey: ["content-items"] });
   };
 
   const pauseMutation = useMutation({
@@ -353,6 +356,11 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                         {c.is_ai_generated && (
                           <span className="inline-flex items-center gap-1 rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-300">
                             <Sparkles className="h-2.5 w-2.5" /> AI info
+                          </span>
+                        )}
+                        {c.comment_enabled && c.comment_mode === "immediate" && (
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            <Zap className="h-2.5 w-2.5" /> Đăng xong cmt luôn
                           </span>
                         )}
                       </div>

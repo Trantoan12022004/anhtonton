@@ -101,6 +101,11 @@ const ITEM_STATUS_META: Record<
     badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     dotClass: "bg-emerald-400",
   },
+  queued: {
+    label: "Đang chờ đăng",
+    badgeClass: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+    dotClass: "bg-violet-400",
+  },
   used: {
     label: "Đã dùng",
     badgeClass: "border-sky-500/40 bg-sky-500/15 text-sky-300",
@@ -297,7 +302,7 @@ export function ContentWarehouseModule() {
       if (originFilter !== "all" && src.origin_mode !== originFilter) {
         return false;
       }
-      if (statusFilter === "ready") {
+      if (statusFilter === "ready" || statusFilter === "queued") {
         return false;
       }
       if (statusFilter !== "all" && src.status !== statusFilter) {
@@ -354,6 +359,7 @@ export function ContentWarehouseModule() {
     const base = itemsData?.summary ?? {
       total: 0,
       ready_count: 0,
+      queued_count: 0,
       used_count: 0,
       archived_count: 0,
       option1_count: 0,
@@ -368,6 +374,7 @@ export function ContentWarehouseModule() {
     return {
       total: base.total + zeroVideoSources.length,
       ready_count: base.ready_count,
+      queued_count: base.queued_count ?? 0,
       waiting_count: Math.max(base.waiting_sources_count, zeroWaiting),
       used_count: base.used_count + zeroUsed,
       archived_count: base.archived_count + zeroArchived,
@@ -932,7 +939,7 @@ export function ContentWarehouseModule() {
       )}
 
       {/* Unified KPI Summary Cards */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
         <SummaryCard
           label="Tổng Content"
           count={summary.total}
@@ -948,6 +955,14 @@ export function ContentWarehouseModule() {
           active={statusFilter === "ready"}
           accent="emerald"
           onClick={() => setStatusFilter(statusFilter === "ready" ? "all" : "ready")}
+        />
+        <SummaryCard
+          label="Đang chờ đăng"
+          count={summary.queued_count}
+          sub="Đã đưa vào chiến dịch"
+          active={statusFilter === "queued"}
+          accent="violet"
+          onClick={() => setStatusFilter(statusFilter === "queued" ? "all" : "queued")}
         />
         <SummaryCard
           label="Chưa có video"
@@ -1842,6 +1857,11 @@ export function ContentWarehouseModule() {
                             Page: {item.owner_page_name} ({item.posted_count}x)
                           </span>
                         )}
+                        {item.status === "queued" && item.active_campaign_name && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200">
+                            Chiến dịch: {item.active_campaign_name}
+                          </span>
+                        )}
                       </div>
 
                       <div className="mt-2 flex items-start justify-between gap-2">
@@ -2536,6 +2556,7 @@ export function ContentWarehouseModule() {
                           className="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] text-zinc-300 focus:border-indigo-500 focus:outline-none"
                         >
                           <option value="ready">Sẵn sàng</option>
+                          <option value="queued">Đang chờ đăng</option>
                           <option value="used">Đã dùng</option>
                           <option value="archived">Lưu trữ</option>
                         </select>
@@ -3185,7 +3206,7 @@ function SummaryCard({
   count: number;
   sub: string;
   active: boolean;
-  accent: "indigo" | "emerald" | "amber" | "sky" | "zinc";
+  accent: "indigo" | "emerald" | "violet" | "amber" | "sky" | "zinc";
   onClick: () => void;
 }) {
   const accentRing: Record<typeof accent, string> = {
@@ -3194,6 +3215,9 @@ function SummaryCard({
       : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700",
     emerald: active
       ? "border-emerald-500/70 bg-emerald-500/10"
+      : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700",
+    violet: active
+      ? "border-violet-500/70 bg-violet-500/10"
       : "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700",
     amber: active
       ? "border-amber-500/70 bg-amber-500/10"
