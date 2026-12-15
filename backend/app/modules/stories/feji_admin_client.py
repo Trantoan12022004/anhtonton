@@ -11,6 +11,7 @@ import httpx
 
 from app.core.error_guidance import (
     TRANSIENT_RETRY_STATUSES,
+    compute_rate_limit_wait_seconds,
     format_http_error,
     format_user_actionable_error,
 )
@@ -31,6 +32,48 @@ FEJI_ADMIN_MAX_TITLE_LEN = CMS_MAX_FIELD_LEN
 FEJI_ADMIN_MAX_SLUG_LEN = CMS_MAX_SLUG_LEN
 FEJI_HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=90.0, write=30.0, pool=15.0)
 FEJI_RETRY_BACKOFFS = (1.2, 3.0, 6.0)
+FEJI_MAX_429_RETRIES = 4
+FEJI_CHAPTER_PACE_SECONDS = 0.25
+
+
+async def _feji_request_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    allow_transient_retry: bool = True,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Execute a Feji HTTP call with Retry-After backoff on HTTP 429 and transient retries."""
+    rl_retries = 0
+    transient_retries = 0
+    while True:
+        try:
+            resp = await client.request(method, url, **kwargs)
+        except httpx.HTTPError:
+            if allow_transient_retry and transient_retries < len(FEJI_RETRY_BACKOFFS):
+                await asyncio.sleep(FEJI_RETRY_BACKOFFS[transient_retries])
+                transient_retries += 1
+                continue
+            raise
+
+        if resp.status_code == 429 and rl_retries < FEJI_MAX_429_RETRIES:
+            wait_sec = compute_rate_limit_wait_seconds(resp.headers, rl_retries)
+            await asyncio.sleep(wait_sec)
+            rl_retries += 1
+            continue
+
+        if (
+            allow_transient_retry
+            and resp.status_code in TRANSIENT_RETRY_STATUSES
+            and resp.status_code != 429
+            and transient_retries < len(FEJI_RETRY_BACKOFFS)
+        ):
+            await asyncio.sleep(FEJI_RETRY_BACKOFFS[transient_retries])
+            transient_retries += 1
+            continue
+
+        return resp
 
 
 def normalize_feji_origin(raw_url: str) -> str:
@@ -254,24 +297,13 @@ async def feji_admin_login_with_origin(
     Automatically adopts the final redirected origin (e.g. http:// -> https://) so Secure session cookies
     and POST bodies are never dropped during HTTP->HTTPS redirects.
     """
-    login_page: httpx.Response | None = None
-    for attempt in range(len(FEJI_RETRY_BACKOFFS)):
-        try:
-            r = await client.get(f"{origin}/login")
-            if r.status_code in TRANSIENT_RETRY_STATUSES and attempt < len(FEJI_RETRY_BACKOFFS) - 1:
-                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
-                continue
-            login_page = r
-            break
-        except httpx.HTTPError as exc:
-            if attempt < len(FEJI_RETRY_BACKOFFS) - 1:
-                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
-                continue
-            raise CmsApiError(
-                f"Không kết nối được tới {origin}/login: {format_http_error(exc)}"
-            ) from exc
+    try:
+        login_page = await _feji_request_with_retry(client, "GET", f"{origin}/login")
+    except httpx.HTTPError as exc:
+        raise CmsApiError(
+            f"Không kết nối được tới {origin}/login: {format_http_error(exc)}"
+        ) from exc
 
-    assert login_page is not None
     final_get_parsed = urlparse(str(login_page.url))
     effective_origin = (
         f"{final_get_parsed.scheme}://{final_get_parsed.netloc}"
@@ -304,32 +336,28 @@ async def feji_admin_login_with_origin(
         "password": password or "",
         "remember": "on",
     }
-    resp: httpx.Response | None = None
-    for attempt in range(len(FEJI_RETRY_BACKOFFS)):
-        try:
-            r_post = await client.post(
-                f"{effective_origin}/login",
-                data=payload,
-                headers={"Referer": f"{effective_origin}/login", "Origin": effective_origin},
-            )
-            if r_post.status_code in TRANSIENT_RETRY_STATUSES and attempt < len(FEJI_RETRY_BACKOFFS) - 1:
-                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
-                continue
-            resp = r_post
-            break
-        except httpx.HTTPError as exc:
-            if attempt < len(FEJI_RETRY_BACKOFFS) - 1:
-                await asyncio.sleep(FEJI_RETRY_BACKOFFS[attempt])
-                continue
-            raise CmsApiError(
-                f"Lỗi mạng khi đăng nhập {effective_origin}/login: {format_http_error(exc)}"
-            ) from exc
+    try:
+        resp = await _feji_request_with_retry(
+            client,
+            "POST",
+            f"{effective_origin}/login",
+            data=payload,
+            headers={"Referer": f"{effective_origin}/login", "Origin": effective_origin},
+        )
+    except httpx.HTTPError as exc:
+        raise CmsApiError(
+            f"Lỗi mạng khi đăng nhập {effective_origin}/login: {format_http_error(exc)}"
+        ) from exc
 
-    assert resp is not None
     final_post_parsed = urlparse(str(resp.url))
     if final_post_parsed.scheme in ("http", "https") and final_post_parsed.netloc:
         effective_origin = f"{final_post_parsed.scheme}://{final_post_parsed.netloc}"
     final_path = final_post_parsed.path.rstrip("/").lower()
+    if resp.status_code == 429:
+        raise CmsApiError(
+            f"HTTP 429: Too Many Attempts khi đăng nhập {effective_origin}. Vui lòng đợi 1 phút rồi thử lại.",
+            status_code=429,
+        )
     if resp.status_code >= 500:
         raise CmsApiError(
             f"Máy chủ {effective_origin} trả lỗi HTTP {resp.status_code} khi đăng nhập. Vui lòng thử lại sau ít phút.",
@@ -347,7 +375,9 @@ async def feji_admin_login_with_origin(
     csrf = _extract_meta_csrf(resp.text)
     if not csrf or "/admin" not in final_path:
         try:
-            dash_resp = await client.get(f"{effective_origin}/admin/dashboard")
+            dash_resp = await _feji_request_with_retry(
+                client, "GET", f"{effective_origin}/admin/dashboard"
+            )
         except httpx.HTTPError as exc:
             raise CmsApiError(
                 f"Lỗi mạng khi mở {effective_origin}/admin/dashboard: {format_http_error(exc)}"
@@ -382,6 +412,8 @@ async def feji_admin_login(
 class FejiAdminClient:
     """Async web-session client for Feji CMS (/login + /admin/api/v1/*) without needing an API token."""
 
+    chapter_pace_seconds: float = FEJI_CHAPTER_PACE_SECONDS
+
     def _api_headers(self, origin: str, csrf: str, *, json_body: bool = False) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
@@ -414,7 +446,9 @@ class FejiAdminClient:
         headers = self._api_headers(origin, csrf)
         while page <= max_pages:
             try:
-                resp = await client.get(
+                resp = await _feji_request_with_retry(
+                    client,
+                    "GET",
                     f"{origin}/admin/api/v1/taxonomies/{taxonomy}",
                     params={"per_page": 100, "page": page},
                     headers=headers,
@@ -523,7 +557,9 @@ class FejiAdminClient:
             },
         }
         try:
-            presign_resp = await client.post(
+            presign_resp = await _feji_request_with_retry(
+                client,
+                "POST",
                 f"{origin}/admin/api/v1/uploads/presigned-image-url",
                 json=presign_payload,
                 headers=self._api_headers(origin, csrf, json_body=True),
@@ -648,10 +684,11 @@ class FejiAdminClient:
         candidate_slug = base_slug[:FEJI_ADMIN_MAX_SLUG_LEN].strip("-") or "story"
         active_csrf = csrf
         last_err = ""
+        rl_retries = 0
         transient_retries = 0
         slug_retries = 0
 
-        for _attempt in range(8):
+        for _attempt in range(14):
             payload: dict[str, Any] = {
                 "title": truncate_cms_text(title, FEJI_ADMIN_MAX_TITLE_LEN) or "Untitled Chapter",
                 "slug": candidate_slug,
@@ -694,6 +731,18 @@ class FejiAdminClient:
             if resp.status_code == 419:
                 active_csrf = await self._refresh_csrf(client, origin)
                 continue
+
+            if resp.status_code == 429:
+                # Laravel ThrottleRequests rejects before controller execution -> safe to wait & retry directly
+                if rl_retries < FEJI_MAX_429_RETRIES:
+                    wait_sec = compute_rate_limit_wait_seconds(resp.headers, rl_retries)
+                    await asyncio.sleep(wait_sec)
+                    rl_retries += 1
+                    continue
+                raise CmsApiError(
+                    f"HTTP 429: {_extract_api_error_message(resp)} (Feji đang giới hạn tần suất gửi yêu cầu; hệ thống đã tự chờ và thử lại nhưng máy chủ vẫn bận. Vui lòng đợi 1 phút rồi thử lại.)",
+                    status_code=429,
+                )
 
             if resp.status_code in TRANSIENT_RETRY_STATUSES:
                 existing = await self._lookup_existing_post_by_slug(
@@ -808,7 +857,9 @@ class FejiAdminClient:
             )
 
             try:
-                get_resp = await client.get(
+                get_resp = await _feji_request_with_retry(
+                    client,
+                    "GET",
                     f"{origin}/admin/api/v1/posts/{cur['postId']}",
                     headers=self._api_headers(origin, active_csrf),
                 )
@@ -856,14 +907,18 @@ class FejiAdminClient:
                     "next_chapter": nxt_slug,
                     "version": str(cur_data.get("version") or cur.get("version") or "1"),
                 }
-                put_resp = await client.put(
+                put_resp = await _feji_request_with_retry(
+                    client,
+                    "PUT",
                     f"{origin}/admin/api/v1/posts/{cur['postId']}",
                     json=put_payload,
                     headers=self._api_headers(origin, active_csrf, json_body=True),
                 )
                 if put_resp.status_code == 419:
                     active_csrf = await self._refresh_csrf(client, origin)
-                    put_resp = await client.put(
+                    put_resp = await _feji_request_with_retry(
+                        client,
+                        "PUT",
                         f"{origin}/admin/api/v1/posts/{cur['postId']}",
                         json=put_payload,
                         headers=self._api_headers(origin, active_csrf, json_body=True),
@@ -957,6 +1012,8 @@ class FejiAdminClient:
             total_chapters = len(chapters)
 
             for idx, ch in enumerate(chapters, start=1):
+                if total_chapters >= 10 and idx > 1 and self.chapter_pace_seconds > 0:
+                    await asyncio.sleep(self.chapter_pace_seconds)
                 ch_num = int(ch.get("chapter_number") or idx)
                 ch_title, ch_slug = _build_chapter_title_and_slug(
                     clean_story_title, base_story_slug, ch_num, is_multi=is_multi
