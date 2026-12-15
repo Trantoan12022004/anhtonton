@@ -297,3 +297,28 @@ export interface PageDetachJob {
   finished_at: string | null;
   created_at: string;
 }
+
+export interface DeletePostItemResult {
+  target_id: number;
+  page_id: number | null;
+  page_name: string;
+  fb_object_id: string | null;
+  title: string;
+  status: "deleted" | "failed" | "skipped";
+  removed_on_fb: boolean;
+  removed_locally: boolean;
+  not_found_on_fb: boolean;
+  token_used: string | null;
+  error_code: number | null;
+  message: string;
+}
+
+export interface BulkDeletePostsResponse {
+  total_requested: number;
+  deleted_count: number;
+  failed_count: number;
+  skipped_count: number;
+  aborted_by_rate_limit: boolean;
+  results: DeletePostItemResult[];
+  message: string;
+}

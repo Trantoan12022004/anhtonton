@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.analytics import detach_service, service
+from app.modules.analytics import detach_service, post_delete_service, service
 from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
 from app.modules.analytics.scheduler import analytics_scheduler
 from app.modules.analytics.schemas import (
@@ -13,6 +13,8 @@ from app.modules.analytics.schemas import (
     AnalyticsSettingsUpdate,
     BulkActionResponse,
     BulkAssignPageGroupRequest,
+    BulkDeletePostsResponse,
+    BulkDeleteReelsRequest,
     BulkPageLockRequest,
     BulkPageUnlockRequest,
     PageDetachExecuteRequest,
@@ -234,6 +236,22 @@ def get_top_reels(
         sort_by=sort_by,
         viral_only=viral_only,
         limit=limit,
+    )
+
+
+@router.post("/reels/bulk-delete", response_model=BulkDeletePostsResponse)
+async def post_bulk_delete_reels(
+    payload: BulkDeleteReelsRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> BulkDeletePostsResponse:
+    return await post_delete_service.bulk_delete_analytics_reels(
+        db,
+        payload.reel_ids,
+        graph_client,
+        remove_local_if_missing_on_fb=payload.remove_local_if_missing_on_fb,
+        skip_delays=inline,
     )
 
 

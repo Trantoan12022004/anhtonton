@@ -352,3 +352,36 @@ class PageDetachJobOut(BaseModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     created_at: datetime
+
+
+# --- Bulk Delete Reels / Posts on Facebook ---
+
+
+class BulkDeleteReelsRequest(BaseModel):
+    reel_ids: list[int] = Field(..., min_length=1, max_length=100)
+    remove_local_if_missing_on_fb: bool = False
+
+
+class DeletePostItemResultOut(BaseModel):
+    target_id: int
+    page_id: int | None = None
+    page_name: str
+    fb_object_id: str | None = None
+    title: str
+    status: Literal["deleted", "failed", "skipped"]
+    removed_on_fb: bool = False
+    removed_locally: bool = False
+    not_found_on_fb: bool = False
+    token_used: str | None = None
+    error_code: int | None = None
+    message: str
+
+
+class BulkDeletePostsResponse(BaseModel):
+    total_requested: int
+    deleted_count: int
+    failed_count: int
+    skipped_count: int
+    aborted_by_rate_limit: bool = False
+    results: list[DeletePostItemResultOut] = Field(default_factory=list)
+    message: str

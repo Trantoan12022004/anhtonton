@@ -5,6 +5,7 @@ import type {
   AnalyticsSettings,
   AnalyticsSettingsUpdate,
   BulkActionResponse,
+  BulkDeletePostsResponse,
   GrowthMode,
   GrowthRange,
   PageDetachExecutePayload,
@@ -188,4 +189,14 @@ export function fetchLatestDetachJob(): Promise<PageDetachJob | null> {
 
 export function cancelDetachPagesJob(jobId: number): Promise<PageDetachJob> {
   return apiPost<PageDetachJob>(`/analytics/pages/detach/jobs/${jobId}/cancel`);
+}
+
+export function bulkDeleteAnalyticsReels(
+  reelIds: number[],
+  removeLocalIfMissingOnFb = false,
+): Promise<BulkDeletePostsResponse> {
+  return apiPost<BulkDeletePostsResponse>("/analytics/reels/bulk-delete", {
+    reel_ids: reelIds,
+    remove_local_if_missing_on_fb: removeLocalIfMissingOnFb,
+  });
 }

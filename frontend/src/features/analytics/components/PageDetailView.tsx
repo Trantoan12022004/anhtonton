@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   BarChart3,
@@ -15,6 +15,7 @@ import {
   Repeat2,
   Share2,
   ShieldCheck,
+  Trash2,
   TrendingUp,
   Trophy,
   Unlink2,
@@ -33,8 +34,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { fetchPageDetail, fetchPageGrowth } from "../api";
+import { bulkDeleteAnalyticsReels, fetchPageDetail, fetchPageGrowth } from "../api";
 import type { GrowthMode, GrowthRange, ReelItem } from "../types";
+import { DeletePostsModal, type DeletePostTarget } from "./DeletePostsModal";
 import {
   PageStatusBadge,
   formatCompactNumber,
@@ -73,9 +75,12 @@ export function PageDetailView({
   isSyncing,
   isVerifyingUnlock = false,
 }: PageDetailViewProps) {
+  const queryClient = useQueryClient();
   const [growthMode, setGrowthMode] = useState<GrowthMode>("cumulative");
   const [growthRange, setGrowthRange] = useState<GrowthRange>("7d");
   const [selectedReelIds, setSelectedReelIds] = useState<number[]>([]);
+  const [selectedDeleteIds, setSelectedDeleteIds] = useState<number[]>([]);
+  const [deleteTargets, setDeleteTargets] = useState<DeletePostTarget[]>([]);
   const [sortBy, setSortBy] = useState<ReelSortKey>("published_at");
   const [viralOnly, setViralOnly] = useState(false);
 
@@ -118,6 +123,40 @@ export function PageDetailView({
       if (prev.length >= 6) return [...prev.slice(1), reelId];
       return [...prev, reelId];
     });
+  };
+
+  const visibleReelIds = useMemo(() => sortedReels.map((r) => r.id), [sortedReels]);
+  const selectedDeleteVisibleCount = useMemo(
+    () => visibleReelIds.filter((id) => selectedDeleteIds.includes(id)).length,
+    [visibleReelIds, selectedDeleteIds],
+  );
+  const allVisibleSelected =
+    visibleReelIds.length > 0 && selectedDeleteVisibleCount === visibleReelIds.length;
+
+  const toggleDeleteReel = (reelId: number) => {
+    setSelectedDeleteIds((prev) =>
+      prev.includes(reelId) ? prev.filter((id) => id !== reelId) : [...prev, reelId],
+    );
+  };
+
+  const toggleSelectAllDelete = () => {
+    if (allVisibleSelected) {
+      setSelectedDeleteIds((prev) => prev.filter((id) => !visibleReelIds.includes(id)));
+    } else {
+      setSelectedDeleteIds((prev) => Array.from(new Set([...prev, ...visibleReelIds])));
+    }
+  };
+
+  const openDeleteModalForReels = (reelsToDelete: ReelItem[]) => {
+    if (!page || reelsToDelete.length === 0) return;
+    setDeleteTargets(
+      reelsToDelete.map((r) => ({
+        id: r.id,
+        title: r.description || `Reel #${r.fb_reel_id.slice(-6)}`,
+        subtitle: `${page.name} · ${formatCompactNumber(r.views)} views`,
+        fbObjectId: r.fb_reel_id,
+      })),
+    );
   };
 
   if (detailQuery.isLoading || !page) {
@@ -500,16 +539,26 @@ export function PageDetailView({
                       +{formatCompactNumber(r.views_delta_24h)} (24h)
                     </div>
                   </div>
-                  {r.permalink_url && (
+                  <div className="flex items-center gap-1">
+                    {r.permalink_url && (
+                      <button
+                        type="button"
+                        onClick={() => openUrlInApp(r.permalink_url!, `Reel — ${page.name}`)}
+                        className="rounded-lg border border-zinc-700 p-1.5 text-zinc-300 hover:bg-zinc-800"
+                        title="Mở Reel trong cửa sổ Chromium của app"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => openUrlInApp(r.permalink_url!, `Reel — ${page.name}`)}
-                      className="rounded-lg border border-zinc-700 p-1.5 text-zinc-300 hover:bg-zinc-800"
-                      title="Mở Reel trong cửa sổ Chromium của app"
+                      onClick={() => openDeleteModalForReels([r])}
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                      title="Xóa bài viết này trên Facebook"
                     >
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
-                  )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -525,11 +574,39 @@ export function PageDetailView({
               Danh sách bài Reels ({sortedReels.length})
             </h2>
             <p className="text-[11px] text-zinc-500">
-              Tick tối đa 6 bài để so sánh trực tiếp trên biểu đồ tăng trưởng phía trên.
+              Tick chọn 1 hoặc nhiều bài để xóa trên Facebook, hoặc bấm biểu tượng biểu đồ để so sánh tối đa 6 bài.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedDeleteIds.length > 0 && (
+              <div className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs">
+                <span className="font-medium text-rose-200">
+                  Đã chọn {selectedDeleteIds.length} bài
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDeleteIds([])}
+                  className="text-[11px] text-zinc-300 underline hover:text-white"
+                >
+                  Bỏ chọn
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selected = (detail.reels ?? []).filter((r) =>
+                      selectedDeleteIds.includes(r.id),
+                    );
+                    openDeleteModalForReels(selected);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Xóa {selectedDeleteIds.length} bài trên FB
+                </button>
+              </div>
+            )}
+
             <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-orange-300">
               <input
                 type="checkbox"
@@ -563,7 +640,15 @@ export function PageDetailView({
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400">
-                  <th className="px-3 py-2.5 font-medium">Biểu đồ</th>
+                  <th className="w-10 px-3 py-2.5">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSelected}
+                      onChange={toggleSelectAllDelete}
+                      title="Chọn tất cả bài đang hiển thị để xóa"
+                      className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-rose-500"
+                    />
+                  </th>
                   <th className="px-3 py-2.5 font-medium">Bài Reels</th>
                   <th className="px-3 py-2.5 font-medium">Views</th>
                   <th className="px-3 py-2.5 font-medium">+24h</th>
@@ -571,20 +656,25 @@ export function PageDetailView({
                   <th className="px-3 py-2.5 font-medium">Tương tác</th>
                   <th className="px-3 py-2.5 font-medium">Xem TB</th>
                   <th className="px-3 py-2.5 font-medium">Eng %</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Mở</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
                 {sortedReels.map((r: ReelItem) => {
-                  const checked = selectedReelIds.includes(r.id);
+                  const chartSelected = selectedReelIds.includes(r.id);
+                  const deleteChecked = selectedDeleteIds.includes(r.id);
                   return (
-                    <tr key={r.id} className="hover:bg-zinc-900/70">
+                    <tr
+                      key={r.id}
+                      className={deleteChecked ? "bg-rose-500/5 hover:bg-rose-500/10" : "hover:bg-zinc-900/70"}
+                    >
                       <td className="px-3 py-2.5">
                         <input
                           type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleChartReel(r.id)}
-                          className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-indigo-600"
+                          checked={deleteChecked}
+                          onChange={() => toggleDeleteReel(r.id)}
+                          aria-label={`Chọn xóa ${r.description || r.fb_reel_id}`}
+                          className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-rose-500"
                         />
                       </td>
                       <td className="max-w-xs px-3 py-2.5">
@@ -651,6 +741,22 @@ export function PageDetailView({
                       <td className="px-3 py-2.5 text-zinc-300">{r.engagement_rate.toFixed(1)}%</td>
                       <td className="px-3 py-2.5 text-right">
                         <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => toggleChartReel(r.id)}
+                            title={
+                              chartSelected
+                                ? "Bỏ khỏi biểu đồ so sánh"
+                                : "Thêm vào biểu đồ so sánh (tối đa 6 bài)"
+                            }
+                            className={`inline-flex items-center rounded-lg border p-1.5 ${
+                              chartSelected
+                                ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-300"
+                                : "border-zinc-700 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                            }`}
+                          >
+                            <LineChartIcon className="h-3.5 w-3.5" />
+                          </button>
                           {onRepostReel && (
                             <button
                               type="button"
@@ -672,6 +778,14 @@ export function PageDetailView({
                               Xem
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => openDeleteModalForReels([r])}
+                            title="Xóa bài viết này trên Facebook"
+                            className="inline-flex items-center rounded-lg border border-rose-500/40 bg-rose-500/10 p-1.5 text-rose-300 hover:bg-rose-500/20"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -682,6 +796,32 @@ export function PageDetailView({
           </div>
         )}
       </div>
+
+      <DeletePostsModal
+        open={deleteTargets.length > 0}
+        targets={deleteTargets}
+        onClose={() => setDeleteTargets([])}
+        onExecute={(removeLocalIfMissing) =>
+          bulkDeleteAnalyticsReels(
+            deleteTargets.map((t) => t.id),
+            removeLocalIfMissing,
+          )
+        }
+        onCompleted={(res) => {
+          const deletedIds = new Set(
+            res.results.filter((r) => r.status === "deleted").map((r) => r.target_id),
+          );
+          if (deletedIds.size > 0) {
+            setSelectedDeleteIds((prev) => prev.filter((id) => !deletedIds.has(id)));
+            setSelectedReelIds((prev) => prev.filter((id) => !deletedIds.has(id)));
+          }
+          void queryClient.invalidateQueries({ queryKey: ["analytics-page-detail", pageId] });
+          void queryClient.invalidateQueries({ queryKey: ["analytics-page-growth", pageId] });
+          void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+          void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
+          void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
+        }}
+      />
     </div>
   );
 }

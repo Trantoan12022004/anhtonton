@@ -19,11 +19,17 @@ import {
   ShieldAlert,
   Sparkles,
   StopCircle,
+  Trash2,
   XCircle,
   Zap,
 } from "lucide-react";
+import {
+  DeletePostsModal,
+  type DeletePostTarget,
+} from "../../analytics/components/DeletePostsModal";
 import { openUrlInApp } from "../../analytics/components/StatusBadge";
 import {
+  bulkDeleteAutoPostItems,
   cancelAutoPostCampaign,
   fetchAutoPostCampaigns,
   pauseAutoPostCampaign,
@@ -32,7 +38,12 @@ import {
   retryFailedCampaignItems,
   startQueuedCampaignNow,
 } from "../api";
-import type { AutoPostCampaign, AutoPostItemStatus, CampaignStatus } from "../types";
+import type {
+  AutoPostCampaign,
+  AutoPostItem,
+  AutoPostItemStatus,
+  CampaignStatus,
+} from "../types";
 
 const CAMPAIGN_STATUS_STYLES: Record<CampaignStatus, { label: string; cls: string }> = {
   scheduled: { label: "Đã lên lịch", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
@@ -57,6 +68,7 @@ const ITEM_STATUS_STYLES: Record<AutoPostItemStatus, { label: string; cls: strin
   published: { label: "Đã đăng", cls: "bg-emerald-500/15 text-emerald-300" },
   failed: { label: "Lỗi", cls: "bg-rose-500/15 text-rose-300" },
   skipped: { label: "Bỏ qua", cls: "bg-amber-500/15 text-amber-300" },
+  deleted: { label: "Đã xóa trên FB", cls: "bg-zinc-700/50 text-zinc-400" },
 };
 
 const MODE_LABELS: Record<AutoPostCampaign["mode"], string> = {
@@ -102,6 +114,34 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
   );
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [selectedDeleteIds, setSelectedDeleteIds] = useState<number[]>([]);
+  const [deleteTargets, setDeleteTargets] = useState<DeletePostTarget[]>([]);
+
+  const isItemDeletable = (it: AutoPostItem) =>
+    it.status === "published" && Boolean(it.fb_reel_id);
+
+  const toggleDeleteItem = (itemId: number) => {
+    setSelectedDeleteIds((prev) =>
+      prev.includes(itemId) ? prev.filter((x) => x !== itemId) : [...prev, itemId],
+    );
+  };
+
+  const openDeleteForAutoPostItems = (rows: AutoPostItem[]) => {
+    const valid = rows.filter(isItemDeletable);
+    if (valid.length === 0) return;
+    setDeleteTargets(
+      valid.map((it) => ({
+        id: it.id,
+        title:
+          it.content_title ||
+          it.caption_used?.slice(0, 80) ||
+          it.video_filename ||
+          `Bài đăng #${it.id}`,
+        subtitle: it.page_name,
+        fbObjectId: it.fb_reel_id,
+      })),
+    );
+  };
 
   const campaignsQuery = useQuery({
     queryKey: ["autopost-campaigns"],
@@ -545,11 +585,73 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                   </div>
                 )}
 
-                {expanded && (
+                {expanded && (() => {
+                  const deletableItems = c.items.filter(isItemDeletable);
+                  const deletableIds = deletableItems.map((it) => it.id);
+                  const selectedInCampaign = deletableItems.filter((it) =>
+                    selectedDeleteIds.includes(it.id),
+                  );
+                  const allDeletableSelected =
+                    deletableIds.length > 0 && selectedInCampaign.length === deletableIds.length;
+                  const toggleSelectAllCampaign = () => {
+                    if (allDeletableSelected) {
+                      setSelectedDeleteIds((prev) =>
+                        prev.filter((id) => !deletableIds.includes(id)),
+                      );
+                    } else {
+                      setSelectedDeleteIds((prev) =>
+                        Array.from(new Set([...prev, ...deletableIds])),
+                      );
+                    }
+                  };
+
+                  return (
                   <div className="overflow-x-auto border-t border-zinc-800/80 bg-zinc-950/70">
+                    {selectedInCampaign.length > 0 && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs">
+                        <span className="font-medium text-rose-200">
+                          Đã chọn {selectedInCampaign.length} bài đã đăng trong chiến dịch này
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedDeleteIds((prev) =>
+                                prev.filter((id) => !deletableIds.includes(id)),
+                              )
+                            }
+                            className="text-[11px] text-zinc-300 underline hover:text-white"
+                          >
+                            Bỏ chọn
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeleteForAutoPostItems(selectedInCampaign)}
+                            className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Xóa {selectedInCampaign.length} bài trên Facebook
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-zinc-800/80 text-[11px] text-zinc-500">
                         <tr>
+                          <th className="w-10 px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={allDeletableSelected}
+                              disabled={deletableIds.length === 0}
+                              onChange={toggleSelectAllCampaign}
+                              title={
+                                deletableIds.length > 0
+                                  ? "Chọn tất cả bài đã đăng để xóa trên Facebook"
+                                  : "Không có bài đã đăng nào có thể xóa"
+                              }
+                              className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-rose-500 disabled:opacity-30"
+                            />
+                          </th>
                           <th className="px-4 py-2">Fanpage</th>
                           <th className="px-4 py-2">Token</th>
                           <th className="px-4 py-2">Video Content</th>
@@ -561,6 +663,8 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                       <tbody className="divide-y divide-zinc-800/60">
                         {c.items.map((it) => {
                           const ist = ITEM_STATUS_STYLES[it.status];
+                          const canDelete = isItemDeletable(it);
+                          const isDeleteChecked = selectedDeleteIds.includes(it.id);
                           const isItemPubActive =
                             c.status === "running" &&
                             (it.active_phase === "setting_avatar" ||
@@ -601,13 +705,25 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                             <tr
                               key={it.id}
                               className={
-                                isItemPubActive || isItemCmtActive
-                                  ? "bg-indigo-500/10"
-                                  : isItemWaitPost || isItemWaitCmt
-                                    ? "bg-amber-500/5"
-                                    : "hover:bg-zinc-900/40"
+                                isDeleteChecked
+                                  ? "bg-rose-500/5 hover:bg-rose-500/10"
+                                  : isItemPubActive || isItemCmtActive
+                                    ? "bg-indigo-500/10"
+                                    : isItemWaitPost || isItemWaitCmt
+                                      ? "bg-amber-500/5"
+                                      : "hover:bg-zinc-900/40"
                               }
                             >
+                              <td className="px-3 py-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={isDeleteChecked}
+                                  disabled={!canDelete}
+                                  onChange={() => toggleDeleteItem(it.id)}
+                                  aria-label={`Chọn xóa bài trên ${it.page_name}`}
+                                  className="h-4 w-4 rounded border-zinc-600 bg-zinc-950 text-rose-500 disabled:opacity-25"
+                                />
+                              </td>
                               <td className="px-4 py-2.5 font-medium text-zinc-100">
                                 {it.page_name}
                               </td>
@@ -760,18 +876,43 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                                 )}
                               </td>
                               <td className="max-w-xs px-4 py-2.5">
-                                {it.permalink_url ? (
+                                {it.status === "deleted" ? (
+                                  <span className="text-[11px] text-zinc-500">
+                                    Đã xóa khỏi Facebook
+                                  </span>
+                                ) : it.permalink_url ? (
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void openUrlInApp(
+                                          it.permalink_url!,
+                                          `Reel · ${it.page_name}`,
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                                    >
+                                      Mở Reels <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                    {canDelete && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openDeleteForAutoPostItems([it])}
+                                        title="Xóa bài viết này trên Facebook"
+                                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20"
+                                      >
+                                        <Trash2 className="h-2.5 w-2.5" /> Xóa
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : canDelete ? (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      void openUrlInApp(
-                                        it.permalink_url!,
-                                        `Reel · ${it.page_name}`,
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                                    onClick={() => openDeleteForAutoPostItems([it])}
+                                    title="Xóa bài viết này trên Facebook"
+                                    className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
                                   >
-                                    Mở Reels <ExternalLink className="h-3 w-3" />
+                                    <Trash2 className="h-3 w-3" /> Xóa bài
                                   </button>
                                 ) : it.error_message ? (
                                   <span className="text-[11px] text-rose-300">
@@ -787,12 +928,41 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                       </tbody>
                     </table>
                   </div>
-                )}
+                  );
+                })()}
               </div>
             );
           })}
         </div>
       )}
+
+      <DeletePostsModal
+        open={deleteTargets.length > 0}
+        targets={deleteTargets}
+        onClose={() => setDeleteTargets([])}
+        onExecute={(removeLocalIfMissing) =>
+          bulkDeleteAutoPostItems(
+            deleteTargets.map((t) => t.id),
+            removeLocalIfMissing,
+          )
+        }
+        onCompleted={(res) => {
+          const deletedIds = new Set(
+            res.results.filter((r) => r.status === "deleted").map((r) => r.target_id),
+          );
+          if (deletedIds.size > 0) {
+            setSelectedDeleteIds((prev) => prev.filter((id) => !deletedIds.has(id)));
+          }
+          setNotice({
+            tone: res.failed_count === 0 ? "ok" : "error",
+            text: res.message,
+          });
+          invalidate();
+          void queryClient.invalidateQueries({ queryKey: ["analytics-pages"] });
+          void queryClient.invalidateQueries({ queryKey: ["analytics-page-detail"] });
+          void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
+        }}
+      />
     </div>
   );
 }
