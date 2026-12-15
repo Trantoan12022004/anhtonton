@@ -11,12 +11,14 @@ import {
   Film,
   Layers,
   Loader2,
+  Lock,
   MessageSquareText,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
   Unlock,
+  Zap,
 } from "lucide-react";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
 import { fetchContentItems } from "../../content/api";
@@ -26,7 +28,7 @@ import {
   fetchAutoPostTargets,
   previewAutoPostCampaign,
 } from "../api";
-import type { AutoPostPreviewResponse } from "../types";
+import type { AutoPostPreviewResponse, CommentMode } from "../types";
 
 interface AutoPostComposerPanelProps {
   onCampaignCreated: (campaignId: number) => void;
@@ -49,6 +51,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [campaignName, setCampaignName] = useState("");
   const [commentEnabled, setCommentEnabled] = useState(true);
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
+  const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
   const [cooldownHours, setCooldownHours] = useState("5");
   const [scheduledLocal, setScheduledLocal] = useState("");
@@ -61,6 +64,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     if (!s) return;
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
+    setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
     setCooldownHours(String(s.default_cooldown_hours));
   }, [settingsQuery.data]);
@@ -74,7 +78,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     queryKey: ["autopost-unassigned-content", contentSearch],
     queryFn: () =>
       fetchContentItems({
-        status: "ready",
+        status: "ready,queued",
         unassigned_only: true,
         search: contentSearch || undefined,
         limit: 200,
@@ -84,6 +88,34 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const pages = targetsQuery.data?.pages ?? [];
   const pageGroups = targetsQuery.data?.page_groups ?? [];
   const unassignedItems = contentQuery.data?.items ?? [];
+  const readyContentItems = useMemo(
+    () => unassignedItems.filter((ci) => ci.status === "ready"),
+    [unassignedItems],
+  );
+  const queuedContentCount = useMemo(
+    () => unassignedItems.filter((ci) => ci.status === "queued").length,
+    [unassignedItems],
+  );
+
+  // Automatically remove any page or content that became locked in another campaign
+  useEffect(() => {
+    if (pages.length === 0) return;
+    const lockedPageSet = new Set(pages.filter((p) => p.in_active_campaign).map((p) => p.id));
+    if (lockedPageSet.size === 0) return;
+    setSelectedPageIds((prev) => {
+      const next = prev.filter((id) => !lockedPageSet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [pages]);
+
+  useEffect(() => {
+    if (unassignedItems.length === 0) return;
+    const readySet = new Set(readyContentItems.map((ci) => ci.id));
+    setSelectedContentIds((prev) => {
+      const next = prev.filter((id) => readySet.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [unassignedItems, readyContentItems]);
 
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
@@ -159,6 +191,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         cooldown_hours: Math.max(0, Number(cooldownHours) || 0),
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
@@ -181,6 +214,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   });
 
   const togglePage = (pid: number) => {
+    const target = pages.find((p) => p.id === pid);
+    if (target?.in_active_campaign) return;
     setPreviewData(null);
     setSelectedPageIds((prev) =>
       prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid],
@@ -190,17 +225,21 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const selectEligibleInPageGroup = (groupId: number) => {
     setPreviewData(null);
     const groupPageIds = pages
-      .filter((p) => p.page_group_id === groupId && p.eligible_for_post)
+      .filter((p) => p.page_group_id === groupId && p.eligible_for_post && !p.in_active_campaign)
       .map((p) => p.id);
     setSelectedPageIds((prev) => Array.from(new Set([...prev, ...groupPageIds])));
   };
 
   const selectAllEligiblePages = () => {
     setPreviewData(null);
-    setSelectedPageIds(filteredPages.filter((p) => p.eligible_for_post).map((p) => p.id));
+    setSelectedPageIds(
+      filteredPages.filter((p) => p.eligible_for_post && !p.in_active_campaign).map((p) => p.id),
+    );
   };
 
   const toggleContent = (cid: number) => {
+    const target = unassignedItems.find((c) => c.id === cid);
+    if (!target || target.status !== "ready") return;
     setPreviewData(null);
     setSelectedContentIds((prev) =>
       prev.includes(cid) ? prev.filter((id) => id !== cid) : [...prev, cid],
@@ -210,7 +249,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const autoPickMatchingContent = () => {
     setPreviewData(null);
     const needed = Math.max(selectedPageIds.length, 1);
-    setSelectedContentIds(unassignedItems.slice(0, needed).map((c) => c.id));
+    setSelectedContentIds(readyContentItems.slice(0, needed).map((c) => c.id));
   };
 
   const readyPreviewCount = previewData?.ready_count ?? 0;
@@ -329,29 +368,45 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
               <div className="py-8 text-center text-xs text-zinc-500">Không có Fanpage phù hợp.</div>
             ) : (
               filteredPages.map((p) => {
-                const checked = selectedPageIds.includes(p.id);
+                const isInCampaign = Boolean(p.in_active_campaign);
+                const checked = !isInCampaign && selectedPageIds.includes(p.id);
                 const isCooldown = p.effective_status === "locked_post_cooldown";
                 const isPostError = p.effective_status === "locked_post_error";
                 return (
                   <div
                     key={p.id}
-                    onClick={() => togglePage(p.id)}
-                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
-                      checked
-                        ? "border-indigo-500/70 bg-indigo-500/10"
-                        : "border-zinc-800/80 bg-zinc-950/60 hover:border-zinc-700"
+                    onClick={() => {
+                      if (!isInCampaign) togglePage(p.id);
+                    }}
+                    title={
+                      isInCampaign
+                        ? `Fanpage đang chờ đăng trong chiến dịch "${p.active_campaign_name || ""}" (tự mở khóa lại nếu đăng lỗi hoặc hủy)`
+                        : undefined
+                    }
+                    className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                      isInCampaign
+                        ? "cursor-not-allowed border-violet-500/30 bg-violet-950/15 opacity-65"
+                        : checked
+                          ? "cursor-pointer border-indigo-500/70 bg-indigo-500/10"
+                          : "cursor-pointer border-zinc-800/80 bg-zinc-950/60 hover:border-zinc-700"
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={isInCampaign}
                         onChange={() => {}}
-                        className="h-3.5 w-3.5 shrink-0 accent-indigo-500"
+                        className="h-3.5 w-3.5 shrink-0 accent-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
                       />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 truncate font-medium text-zinc-100">
                           <span className="truncate">{p.name}</span>
+                          {isInCampaign && (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                              <Lock className="h-2.5 w-2.5" /> Đang chờ đăng
+                            </span>
+                          )}
                           {p.page_group_name && (
                             <span
                               className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-normal text-zinc-200"
@@ -362,7 +417,11 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                           )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-zinc-500">
-                          {p.eligible_for_post ? (
+                          {isInCampaign ? (
+                            <span className="text-violet-300">
+                              Chiến dịch: {p.active_campaign_name || `#${p.active_campaign_id}`} (mở khóa lại nếu lỗi/hủy)
+                            </span>
+                          ) : p.eligible_for_post ? (
                             <span className="text-emerald-400">
                               Chính: {p.primary_token_name || p.token_name_for_group}
                               {p.backup_token_names.length > 0 && (
@@ -382,7 +441,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {isCooldown && (
+                      {!isInCampaign && isCooldown && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -421,7 +480,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
               <Clapperboard className="h-4 w-4 text-emerald-400" />
-              Bước 2. Chọn Content chưa gán Page ({selectedContentIds.length}/{unassignedItems.length})
+              Bước 2. Chọn Content chưa gán Page ({selectedContentIds.length}/{readyContentItems.length} sẵn sàng
+              {queuedContentCount > 0 ? ` · ${queuedContentCount} đang chờ` : ""})
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -447,9 +507,9 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
           </div>
 
           <p className="mt-1.5 text-[11px] text-zinc-500">
-            Chỉ hiển thị video trạng thái <strong className="text-zinc-300">Sẵn sàng</strong> và{" "}
+            Chỉ chọn được video trạng thái <strong className="text-zinc-300">Sẵn sàng</strong> và{" "}
             <strong className="text-zinc-300">chưa thuộc Page nào</strong> (đảm bảo tuyệt đối 1 Video = 1 Page).
-            Nếu bỏ trống, hệ thống sẽ tự ghép lần lượt theo thứ tự kho.
+            Content đã đưa vào chiến dịch khác sẽ ở trạng thái <strong className="text-violet-300">Đang chờ đăng</strong> và bị khóa chọn.
           </p>
 
           <div className="relative mt-2.5">
@@ -474,34 +534,54 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
               </div>
             ) : (
               unassignedItems.map((ci) => {
-                const checked = selectedContentIds.includes(ci.id);
+                const isQueued = ci.status === "queued";
+                const checked = !isQueued && selectedContentIds.includes(ci.id);
                 return (
                   <div
                     key={ci.id}
-                    onClick={() => toggleContent(ci.id)}
-                    className={`flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2 text-xs transition ${
-                      checked
-                        ? "border-emerald-500/70 bg-emerald-500/10"
-                        : "border-zinc-800/80 bg-zinc-950/60 hover:border-zinc-700"
+                    onClick={() => {
+                      if (!isQueued) toggleContent(ci.id);
+                    }}
+                    title={
+                      isQueued
+                        ? `Content đang chờ đăng${ci.active_campaign_name ? ` trong chiến dịch "${ci.active_campaign_name}"` : " trong chiến dịch khác"} (tự mở lại nếu đăng lỗi/hủy)`
+                        : undefined
+                    }
+                    className={`flex items-start gap-2.5 rounded-xl border px-3 py-2 text-xs transition ${
+                      isQueued
+                        ? "cursor-not-allowed border-violet-500/30 bg-violet-950/15 opacity-65"
+                        : checked
+                          ? "cursor-pointer border-emerald-500/70 bg-emerald-500/10"
+                          : "cursor-pointer border-zinc-800/80 bg-zinc-950/60 hover:border-zinc-700"
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={isQueued}
                       onChange={() => {}}
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-emerald-500"
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-medium text-zinc-100">{ci.title}</span>
-                        {ci.preset_name && (
-                          <span className="shrink-0 rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                            {ci.preset_name}
-                          </span>
-                        )}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isQueued && (
+                            <span className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                              <Lock className="h-2.5 w-2.5" /> Đang chờ đăng
+                            </span>
+                          )}
+                          {ci.preset_name && (
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                              {ci.preset_name}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
-                        {ci.caption || "(Chưa có caption)"}
+                        {isQueued && ci.active_campaign_name
+                          ? `Đang nằm trong chiến dịch: ${ci.active_campaign_name}`
+                          : ci.caption || "(Chưa có caption)"}
                       </div>
                       <div className="mt-0.5 flex items-center gap-2 text-[10px] text-zinc-500">
                         <span className="inline-flex items-center gap-1 truncate">
@@ -619,6 +699,20 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
               <Sparkles className="h-3 w-3 text-fuchsia-400" />
               Gắn nhãn AI (AI info)
             </label>
+            {commentEnabled && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={commentMode === "immediate"}
+                  onChange={(e) =>
+                    setCommentMode(e.target.checked ? "immediate" : "after_all")
+                  }
+                  className="accent-amber-500"
+                />
+                <Zap className="h-3 w-3 text-amber-400" />
+                Đăng xong bài nào comment luôn bài đó
+              </label>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button

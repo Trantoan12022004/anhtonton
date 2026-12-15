@@ -252,6 +252,7 @@ export function ContentEditModal({ item, onClose, onSaved }: ContentEditModalPro
                 className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
               >
                 <option value="ready">Sẵn sàng</option>
+                <option value="queued">Đang chờ đăng</option>
                 <option value="used">Đã dùng</option>
                 <option value="archived">Lưu trữ</option>
               </select>

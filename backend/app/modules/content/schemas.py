@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 ContentOriginMode = Literal["option1_batch", "option2_auto", "type2_caption_only", "manual"]
-ContentStatus = Literal["ready", "used", "archived"]
+ContentStatus = Literal["ready", "queued", "used", "archived"]
 ContentSourceStatus = Literal["waiting_video", "ready", "used", "archived"]
 ContentProjectStatus = Literal["active", "archived"]
 ContentSortBy = Literal["order_asc", "newest", "oldest", "title_asc", "title_desc"]
@@ -160,6 +160,8 @@ class ContentItemOut(BaseModel):
     batch_id: str | None = None
     origin_mode: ContentOriginMode
     status: ContentStatus
+    active_campaign_id: int | None = None
+    active_campaign_name: str | None = None
     posted_count: int = 0
     last_posted_at: datetime | None = None
     created_at: datetime
@@ -195,6 +197,7 @@ class ContentItemOut(BaseModel):
 class ContentListSummary(BaseModel):
     total: int
     ready_count: int
+    queued_count: int = 0
     used_count: int
     archived_count: int
     option1_count: int

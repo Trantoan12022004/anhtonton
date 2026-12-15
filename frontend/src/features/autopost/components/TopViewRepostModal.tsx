@@ -29,7 +29,7 @@ import {
   fetchPageTopViews,
   importTopViewToLocal,
 } from "../api";
-import type { PageTopViewItem } from "../types";
+import type { CommentMode, PageTopViewItem } from "../types";
 
 export interface TopViewRepostModalProps {
   pageId: number;
@@ -68,6 +68,7 @@ export function TopViewRepostModal({
   const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
+  const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState<boolean>(true);
   const [captionOverride, setCaptionOverride] = useState<string>("");
   const [chapterUrlOverride, setChapterUrlOverride] = useState<string>("");
@@ -81,6 +82,7 @@ export function TopViewRepostModal({
       }
       setCommentEnabled(settingsQuery.data.default_comment_enabled);
       setCommentPrefix(settingsQuery.data.default_comment_prefix || "FULL STORY");
+      setCommentMode(settingsQuery.data.default_comment_mode ?? "after_all");
       setIsAiGenerated(settingsQuery.data.default_is_ai_generated ?? true);
     }
   }, [settingsQuery.data, initialReelId]);
@@ -181,6 +183,7 @@ export function TopViewRepostModal({
         first_chapter_url_override: chapterUrlOverride,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
@@ -219,7 +222,8 @@ export function TopViewRepostModal({
 
   const pageBlocked =
     pageTarget &&
-    (pageTarget.effective_status === "locked_manual" ||
+    (pageTarget.in_active_campaign ||
+      pageTarget.effective_status === "locked_manual" ||
       pageTarget.effective_status === "locked_post_cooldown" ||
       pageTarget.effective_status === "locked_post_error");
 

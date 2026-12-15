@@ -40,6 +40,7 @@ from app.modules.content.schemas import (
     ContentSourceOut,
     ContentSourceUpdate,
 )
+from app.modules.autopost.models import AutoPostCampaign, AutoPostItem
 from app.modules.facebook.models import FbPage
 from app.modules.media.video_utils import probe_video_metadata
 
@@ -117,6 +118,30 @@ def _load_project_map(db: Session, project_ids: set[int]) -> dict[int, tuple[str
         )
     ).all()
     return {int(r.id): (str(r.name), str(r.color or "#6366F1")) for r in rows}
+
+
+def _load_active_campaign_map(db: Session, item_ids: set[int]) -> dict[int, tuple[int, str]]:
+    if not item_ids:
+        return {}
+    rows = db.execute(
+        select(
+            AutoPostItem.content_item_id,
+            AutoPostCampaign.id,
+            AutoPostCampaign.name,
+        )
+        .join(AutoPostCampaign, AutoPostItem.campaign_id == AutoPostCampaign.id)
+        .where(
+            AutoPostItem.content_item_id.in_(item_ids),
+            AutoPostItem.status.in_(("pending", "uploading")),
+            AutoPostCampaign.status.in_(("scheduled", "queued", "running", "paused")),
+        )
+        .order_by(AutoPostCampaign.id.asc())
+    ).all()
+    result: dict[int, tuple[int, str]] = {}
+    for cid, camp_id, camp_name in rows:
+        if cid is not None and int(cid) not in result:
+            result[int(cid)] = (int(camp_id), str(camp_name))
+    return result
 
 
 def _next_sort_order(db: Session) -> int:
@@ -532,7 +557,7 @@ def _collect_export_rows(db: Session, payload: ContentExportRequest) -> list[Exp
 
         if payload.include_waiting_sources and (
             not payload.preset_name or payload.preset_name == "all"
-        ) and (not payload.batch_id or payload.batch_id == "all") and payload.status != "ready":
+        ) and (not payload.batch_id or payload.batch_id == "all") and payload.status not in ("ready", "queued"):
             sources_with_items = set(
                 db.execute(
                     select(ContentItem.source_id).where(ContentItem.source_id.is_not(None))
@@ -696,6 +721,7 @@ def _serialize_item(
     page_name_map: dict[int, str] | None = None,
     source_sample_map: dict[int, str | None] | None = None,
     project_map: dict[int, tuple[str, str]] | None = None,
+    active_campaign_map: dict[int, tuple[int, str]] | None = None,
 ) -> ContentItemOut:
     info = _probe_video_file(row.video_path)
     resolved_original_path = row.original_video_path or (
@@ -727,6 +753,7 @@ def _serialize_item(
         if (project_map is not None and row.project_id is not None)
         else None
     )
+    active_camp = active_campaign_map.get(row.id) if active_campaign_map is not None else None
     return ContentItemOut(
         id=row.id,
         project_id=row.project_id,
@@ -750,6 +777,8 @@ def _serialize_item(
         batch_id=row.batch_id,
         origin_mode=row.origin_mode,  # type: ignore[arg-type]
         status=row.status,  # type: ignore[arg-type]
+        active_campaign_id=active_camp[0] if active_camp else None,
+        active_campaign_name=active_camp[1] if active_camp else None,
         posted_count=int(row.posted_count or 0),
         last_posted_at=row.last_posted_at,
         created_at=row.created_at,
@@ -815,7 +844,7 @@ def sync_source_status(db: Session, source_id: int | None) -> None:
     if not child_statuses:
         if src.status != "used":
             src.status = "waiting_video"
-    elif any(st == "ready" for st in child_statuses):
+    elif any(st in ("ready", "queued") for st in child_statuses):
         src.status = "ready"
     elif all(st == "used" for st in child_statuses):
         src.status = "used"
@@ -1285,6 +1314,7 @@ def list_content_items(
 
     total = len(all_meta_rows)
     ready_count = sum(1 for r in all_meta_rows if r.status == "ready")
+    queued_count = sum(1 for r in all_meta_rows if r.status == "queued")
     used_count = sum(1 for r in all_meta_rows if r.status == "used")
     archived_count = sum(1 for r in all_meta_rows if r.status == "archived")
     option1_count = sum(1 for r in all_meta_rows if r.origin_mode == "option1_batch")
@@ -1301,7 +1331,11 @@ def list_content_items(
 
     stmt = select(ContentItem)
     if status_filter and status_filter != "all":
-        stmt = stmt.where(ContentItem.status == status_filter)
+        parts = [p.strip() for p in status_filter.split(",") if p.strip()]
+        if len(parts) > 1:
+            stmt = stmt.where(ContentItem.status.in_(parts))
+        elif len(parts) == 1:
+            stmt = stmt.where(ContentItem.status == parts[0])
     if origin_mode and origin_mode != "all":
         stmt = stmt.where(ContentItem.origin_mode == origin_mode)
     if preset_name and preset_name != "all":
@@ -1340,11 +1374,13 @@ def list_content_items(
     source_sample_map = _load_source_sample_map(db, source_ids)
     proj_ids = {r.project_id for r in rows if r.project_id is not None}
     project_map = _load_project_map(db, proj_ids)
+    active_campaign_map = _load_active_campaign_map(db, {r.id for r in rows})
 
     return ContentListResponse(
         summary=ContentListSummary(
             total=total,
             ready_count=ready_count,
+            queued_count=queued_count,
             used_count=used_count,
             archived_count=archived_count,
             option1_count=option1_count,
@@ -1361,6 +1397,7 @@ def list_content_items(
                 page_name_map=page_name_map,
                 source_sample_map=source_sample_map,
                 project_map=project_map,
+                active_campaign_map=active_campaign_map,
             )
             for r in rows
         ],
@@ -1377,11 +1414,13 @@ def get_content_item(db: Session, item_id: int) -> ContentItemOut:
     page_name_map = _load_page_name_map(db, {row.owner_page_id} if row.owner_page_id else set())
     source_sample_map = _load_source_sample_map(db, {row.source_id} if row.source_id else set())
     project_map = _load_project_map(db, {row.project_id} if row.project_id else set())
+    active_campaign_map = _load_active_campaign_map(db, {row.id})
     return _serialize_item(
         row,
         page_name_map=page_name_map,
         source_sample_map=source_sample_map,
         project_map=project_map,
+        active_campaign_map=active_campaign_map,
     )
 
 
@@ -1749,7 +1788,7 @@ def _collect_export_rows(db: Session, payload: ContentExportRequest) -> list[Exp
 
         if payload.include_waiting_sources and (
             not payload.preset_name or payload.preset_name == "all"
-        ) and (not payload.batch_id or payload.batch_id == "all") and payload.status != "ready":
+        ) and (not payload.batch_id or payload.batch_id == "all") and payload.status not in ("ready", "queued"):
             sources_with_items = set(
                 db.execute(
                     select(ContentItem.source_id).where(ContentItem.source_id.is_not(None))

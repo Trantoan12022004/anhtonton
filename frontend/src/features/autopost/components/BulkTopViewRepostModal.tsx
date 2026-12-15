@@ -14,6 +14,7 @@ import {
   Sparkles,
   Trophy,
   X,
+  Zap,
 } from "lucide-react";
 import { formatCompactNumber } from "../../analytics/components/StatusBadge";
 import {
@@ -21,6 +22,7 @@ import {
   fetchAutoPostSettings,
   previewBulkTopViewsRepost,
 } from "../api";
+import type { CommentMode } from "../types";
 
 export interface BulkTopViewRepostModalProps {
   initialPageIds?: number[];
@@ -48,6 +50,7 @@ export function BulkTopViewRepostModal({
   );
   const [commentEnabled, setCommentEnabled] = useState(true);
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
+  const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
   const [scheduledLocal, setScheduledLocal] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -57,6 +60,7 @@ export function BulkTopViewRepostModal({
     if (!s) return;
     setCommentEnabled(s.default_comment_enabled);
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
+    setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
   }, [settingsQuery.data]);
 
@@ -88,6 +92,7 @@ export function BulkTopViewRepostModal({
         page_group_id: effectiveGroupId,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
         scheduled_at: scheduledIso,
       });
@@ -238,13 +243,27 @@ export function BulkTopViewRepostModal({
                   Comment Link Chương 1
                 </label>
                 {commentEnabled && (
-                  <input
-                    type="text"
-                    value={commentPrefix}
-                    onChange={(e) => setCommentPrefix(e.target.value)}
-                    placeholder="FULL STORY"
-                    className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-                  />
+                  <>
+                    <input
+                      type="text"
+                      value={commentPrefix}
+                      onChange={(e) => setCommentPrefix(e.target.value)}
+                      placeholder="FULL STORY"
+                      className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+                    />
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200">
+                      <input
+                        type="checkbox"
+                        checked={commentMode === "immediate"}
+                        onChange={(e) =>
+                          setCommentMode(e.target.checked ? "immediate" : "after_all")
+                        }
+                        className="accent-amber-500"
+                      />
+                      <Zap className="h-3 w-3 text-amber-400" />
+                      Đăng xong cmt luôn
+                    </label>
+                  </>
                 )}
               </div>
             </div>

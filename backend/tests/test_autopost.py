@@ -502,7 +502,8 @@ def test_error_classification_locks_token_or_page_and_retry_comment(tmp_path: Pa
             tok.lock_reason = None
             db.commit()
 
-        # Case B: Page-specific Error (Meta #1363030) -> auto-locks Page with lock_type='post_error'
+        # Case B: Page-specific Error (Meta #1363030) -> records error_type='page_error',
+        # unlocks Page and releases Content back to 'ready' so user can re-select them!
         fake_pub.next_publish_error = MetaGraphError(
             "This page is restricted from publishing video due to a page policy violation",
             code=1363030,
@@ -520,12 +521,12 @@ def test_error_classification_locks_token_or_page_and_retry_comment(tmp_path: Pa
         assert r_page.json()["status"] == "failed"
         assert r_page.json()["items"][0]["error_type"] == "page_error"
 
-        with TestingSession() as db:
-            st2 = db.execute(
-                select(FbPageState).where(FbPageState.page_id == p2_id)
-            ).scalar_one_or_none()
-            assert st2 is not None
-            assert st2.lock_type == "post_error"
+        targets_after_err = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+        p2_target = next(p for p in targets_after_err["pages"] if p["id"] == p2_id)
+        assert p2_target["in_active_campaign"] is False
+        assert p2_target["eligible_for_post"] is True
+        c2_after_err = client.get(f"/api/v1/content/{c2_id}").json()
+        assert c2_after_err["status"] == "ready"
 
         # Case C: Comment fails once on p1 -> Reel still published, retry-comment succeeds!
         fake_pub.fail_comment_once = True
@@ -1091,12 +1092,31 @@ def test_sequential_campaign_queue_and_pause_resume_and_live_progress(tmp_path: 
         for f in (v1, v2, v3):
             f.write_bytes(b"mp4-queue-test-data")
 
-        client.post(
+        tok_res = client.post(
             "/api/v1/facebook/tokens",
             json={"name": "Tok Queue", "access_token": "EAA_QUEUE_TOKEN_9999"},
         )
+        tok_id = tok_res.json()["token"]["id"]
         pages = client.get("/api/v1/autopost/targets").json()["pages"]
         p1_id, p2_id = pages[0]["id"], pages[1]["id"]
+        with TestingSession() as db:
+            from app.core.security import encrypt_secret
+            from app.modules.facebook.models import FbPage, FbTokenPage
+
+            p3 = FbPage(fb_page_id="2003", name="Page Queue 3")
+            db.add(p3)
+            db.flush()
+            db.add(
+                FbTokenPage(
+                    token_id=tok_id,
+                    page_id=p3.id,
+                    encrypted_page_access_token=encrypt_secret("EAA_PAGE_3"),
+                    is_enabled=True,
+                    priority=1,
+                )
+            )
+            db.commit()
+            p3_id = p3.id
 
         c1_id = client.post(
             "/api/v1/content",
@@ -1172,13 +1192,13 @@ def test_sequential_campaign_queue_and_pause_resume_and_live_progress(tmp_path: 
             db.commit()
             camp_pr_id = camp_pr.id
 
-        # 2. While camp_pr is 'running', creating a NEW campaign must put it in 'queued' (#1), NOT run it!
+        # 2. While camp_pr is 'running', creating a NEW campaign on another Page must put it in 'queued' (#1), NOT run it!
         queued_res = client.post(
             "/api/v1/autopost/campaigns?inline=true",
             json={
                 "name": "Campaign #2 Queued",
                 "cooldown_hours": 0,
-                "pairs": [{"page_id": p1_id, "content_item_id": c3_id}],
+                "pairs": [{"page_id": p3_id, "content_item_id": c3_id}],
             },
         )
         assert queued_res.status_code == 201
@@ -1806,5 +1826,229 @@ def test_autopost_is_ai_generated_default_and_override(tmp_path: Path) -> None:
         assert r_camp3.status_code == 201, r_camp3.text
         assert r_camp3.json()["is_ai_generated"] is False
         assert ai_pub.published_calls[-1]["is_ai_generated"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_autopost_locks_pages_and_queues_content_until_error_or_cancel(tmp_path: Path):
+    client, _TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        tg_id, _tok_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(client, tmp_path)
+        future_iso = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+
+        # 1. Create a scheduled campaign holding (p1, c1)
+        r_sched = client.post(
+            "/api/v1/autopost/campaigns",
+            json={
+                "name": "Chiến dịch giữ chỗ #1",
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "scheduled_at": future_iso,
+            },
+        )
+        assert r_sched.status_code == 201, r_sched.text
+        camp1 = r_sched.json()
+        assert camp1["status"] == "scheduled"
+
+        # 2. Target Page p1 must be locked (in_active_campaign=True, eligible_for_post=False)
+        targets = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+        p1_info = next(p for p in targets["pages"] if p["id"] == p1_id)
+        p2_info = next(p for p in targets["pages"] if p["id"] == p2_id)
+        assert p1_info["in_active_campaign"] is True
+        assert p1_info["eligible_for_post"] is False
+        assert p1_info["active_campaign_id"] == camp1["id"]
+        assert p1_info["active_campaign_name"] == "Chiến dịch giữ chỗ #1"
+        assert p2_info["in_active_campaign"] is False
+        assert p2_info["eligible_for_post"] is True
+
+        # 3. Content c1 must be in 'queued' status with active_campaign metadata
+        c_list = client.get("/api/v1/content?status=ready,queued&unassigned_only=true").json()
+        assert c_list["summary"]["queued_count"] == 1
+        assert c_list["summary"]["ready_count"] == 1
+        c1_info = next(c for c in c_list["items"] if c["id"] == c1_id)
+        assert c1_info["status"] == "queued"
+        assert c1_info["active_campaign_id"] == camp1["id"]
+        assert c1_info["active_campaign_name"] == "Chiến dịch giữ chỗ #1"
+
+        # 4. Preview blocks p1 and only pairs p2 with ready content c2
+        prev = client.post(
+            "/api/v1/autopost/campaigns/preview",
+            json={"token_group_id": tg_id, "page_ids": [p1_id, p2_id]},
+        )
+        assert prev.status_code == 200
+        prev_data = prev.json()
+        assert prev_data["ready_count"] == 1
+        assert prev_data["blocked_count"] == 1
+        p2_row = next(r for r in prev_data["rows"] if r["page_id"] == p2_id)
+        assert p2_row["ready"] is True
+        assert p2_row["content_item_id"] == c2_id
+        p1_row = next(r for r in prev_data["rows"] if r["page_id"] == p1_id)
+        assert p1_row["ready"] is False
+        assert "Chiến dịch giữ chỗ #1" in (p1_row["warning"] or "")
+
+        # 5. Creating another campaign with locked Page p1 or queued Content c1 is rejected (409)
+        r_dup_page = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c2_id}],
+            },
+        )
+        assert r_dup_page.status_code == 409
+
+        r_dup_content = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p2_id, "content_item_id": c1_id}],
+            },
+        )
+        assert r_dup_content.status_code == 409
+
+        # 6. Cancelling camp1 unlocks both p1 and c1 immediately
+        r_cancel = client.post(f"/api/v1/autopost/campaigns/{camp1['id']}/cancel")
+        assert r_cancel.status_code == 200
+        assert r_cancel.json()["status"] == "cancelled"
+
+        targets_after_cancel = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+        p1_unlocked = next(p for p in targets_after_cancel["pages"] if p["id"] == p1_id)
+        assert p1_unlocked["in_active_campaign"] is False
+        assert p1_unlocked["eligible_for_post"] is True
+        assert client.get(f"/api/v1/content/{c1_id}").json()["status"] == "ready"
+
+        # 7. Publish failure unlocks p1 and releases c1 back to 'ready'
+        fake_pub.next_publish_error = MetaGraphError(
+            "Temporary Meta upload error",
+            code=1,
+            error_type="OAuthException",
+            status_code=500,
+        )
+        r_fail = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+            },
+        )
+        assert r_fail.status_code == 201
+        camp_fail = r_fail.json()
+        assert camp_fail["status"] == "failed"
+
+        targets_after_fail = client.get(f"/api/v1/autopost/targets?token_group_id={tg_id}").json()
+        p1_after_fail = next(p for p in targets_after_fail["pages"] if p["id"] == p1_id)
+        assert p1_after_fail["in_active_campaign"] is False
+        assert p1_after_fail["eligible_for_post"] is True
+        assert client.get(f"/api/v1/content/{c1_id}").json()["status"] == "ready"
+
+        # 8. If another campaign claims (p1, c1), retrying camp_fail is blocked with 409
+        r_claim = client.post(
+            "/api/v1/autopost/campaigns",
+            json={
+                "name": "Chiến dịch giữ lại",
+                "token_group_id": tg_id,
+                "pairs": [{"page_id": p1_id, "content_item_id": c1_id}],
+                "scheduled_at": future_iso,
+            },
+        )
+        assert r_claim.status_code == 201
+        r_retry_conflict = client.post(f"/api/v1/autopost/campaigns/{camp_fail['id']}/retry-failed")
+        assert r_retry_conflict.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_autopost_immediate_comment_mode_and_settings_default(tmp_path: Path):
+    client, _TestingSession, fake_pub = _build_client(tmp_path)
+    try:
+        tg_id, _tok_id, p1_id, p2_id, c1_id, c2_id = _seed_token_pages_and_content(client, tmp_path)
+
+        # 1. Default settings should have default_comment_mode='after_all'
+        s_get = client.get("/api/v1/autopost/settings")
+        assert s_get.status_code == 200
+        assert s_get.json()["default_comment_mode"] == "after_all"
+
+        # 2. Campaign with explicit comment_mode='immediate' comments right after each publish
+        fake_pub.event_log.clear()
+        r_imm = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c1_id},
+                    {"page_id": p2_id, "content_item_id": c2_id},
+                ],
+                "cooldown_hours": 0.0,
+                "comment_enabled": True,
+                "comment_prefix": "FULL STORY",
+                "comment_mode": "immediate",
+            },
+        )
+        assert r_imm.status_code == 201, r_imm.text
+        camp_imm = r_imm.json()
+        assert camp_imm["status"] == "completed"
+        assert camp_imm["comment_mode"] == "immediate"
+        assert all(it["comment_id"] is not None for it in camp_imm["items"])
+        # Interleaved order: publish #1 -> comment #1 -> publish #2 -> comment #2!
+        assert fake_pub.event_log == [
+            "publish:2001",
+            "comment:fb_reel_2001_1",
+            "publish:2002",
+            "comment:fb_reel_2002_2",
+        ]
+
+        # 3. Updating settings default_comment_mode='immediate' propagates to new campaigns
+        s_put = client.put(
+            "/api/v1/autopost/settings",
+            json={"default_comment_mode": "immediate"},
+        )
+        assert s_put.status_code == 200
+        assert s_put.json()["default_comment_mode"] == "immediate"
+
+        v3 = tmp_path / "video_imm_3.mp4"
+        v4 = tmp_path / "video_imm_4.mp4"
+        v3.write_bytes(b"\x00\x00\x00\x18ftypmp42v3")
+        v4.write_bytes(b"\x00\x00\x00\x18ftypmp42v4")
+        c3 = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Truyện Imm 3",
+                "video_path": str(v3),
+                "caption": "Cap 3",
+                "first_chapter_url": "https://example.com/imm3",
+                "status": "ready",
+            },
+        ).json()["id"]
+        c4 = client.post(
+            "/api/v1/content",
+            json={
+                "title": "Truyện Imm 4",
+                "video_path": str(v4),
+                "caption": "Cap 4",
+                "first_chapter_url": "https://example.com/imm4",
+                "status": "ready",
+            },
+        ).json()["id"]
+
+        fake_pub.event_log.clear()
+        r_inherit = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "token_group_id": tg_id,
+                "pairs": [
+                    {"page_id": p1_id, "content_item_id": c3},
+                    {"page_id": p2_id, "content_item_id": c4},
+                ],
+                "cooldown_hours": 0.0,
+                "comment_enabled": True,
+            },
+        )
+        assert r_inherit.status_code == 201, r_inherit.text
+        assert r_inherit.json()["comment_mode"] == "immediate"
+        assert fake_pub.event_log == [
+            "publish:2001",
+            "comment:fb_reel_2001_3",
+            "publish:2002",
+            "comment:fb_reel_2002_4",
+        ]
     finally:
         app.dependency_overrides.clear()
