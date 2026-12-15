@@ -1482,7 +1482,7 @@ def _refresh_campaign_counters(
         .scalars()
         .all()
     )
-    ok_c = sum(1 for i in items if i.status == "published")
+    ok_c = sum(1 for i in items if i.status in ("published", "deleted"))
     fail_c = sum(1 for i in items if i.status == "failed")
     skip_c = sum(1 for i in items if i.status == "skipped")
     active_c = sum(1 for i in items if i.status in ("pending", "uploading"))
@@ -1527,7 +1527,7 @@ def compute_token_hourly_wait_seconds(
             select(AutoPostItem.published_at)
             .where(
                 AutoPostItem.token_id == token_id,
-                AutoPostItem.status == "published",
+                AutoPostItem.status.in_(("published", "deleted")),
                 AutoPostItem.published_at.is_not(None),
                 AutoPostItem.published_at >= window_start,
             )
@@ -2035,7 +2035,7 @@ async def run_campaign_by_id(
                         select(AutoPostItem.id)
                         .where(
                             AutoPostItem.page_id == page.id,
-                            AutoPostItem.status == "published",
+                            AutoPostItem.status.in_(("published", "deleted")),
                         )
                         .limit(1)
                     ).scalar_one_or_none()

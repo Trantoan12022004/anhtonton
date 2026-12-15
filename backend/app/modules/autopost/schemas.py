@@ -7,7 +7,7 @@ CommentMode = Literal["after_all", "immediate"]
 CampaignStatus = Literal[
     "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
 ]
-AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped"]
+AutoPostItemStatus = Literal["pending", "uploading", "published", "failed", "skipped", "deleted"]
 AutoPostErrorType = Literal["none", "token_error", "page_error", "transient"]
 AvatarCropMode = Literal["square_center", "original_frame"]
 RuntimeActivityType = Literal[
@@ -405,3 +405,8 @@ class AutoPostCampaignOut(BaseModel):
     delay_total_seconds: float | None = None
     server_time: datetime | None = None
     items: list[AutoPostItemOut] = Field(default_factory=list)
+
+
+class BulkDeleteAutoPostItemsRequest(BaseModel):
+    item_ids: list[int] = Field(..., min_length=1, max_length=100)
+    remove_local_if_missing_on_fb: bool = False

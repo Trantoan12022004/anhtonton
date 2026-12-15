@@ -2,6 +2,8 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.modules.analytics import post_delete_service
+from app.modules.analytics.schemas import BulkDeletePostsResponse
 from app.modules.autopost import service
 from app.modules.autopost.publisher import MetaReelsPublisher, get_reels_publisher
 from app.modules.autopost.schemas import (
@@ -16,12 +18,14 @@ from app.modules.autopost.schemas import (
     AutoPostSettingsUpdate,
     AutoPostSingleRepostRequest,
     AutoPostTargetsResponse,
+    BulkDeleteAutoPostItemsRequest,
     BulkTopViewPreviewResponse,
     BulkTopViewRepostRequest,
     ImportTopViewLocalRequest,
     ImportTopViewLocalResponse,
     PageTopViewsResponse,
 )
+from app.modules.facebook.graph_client import MetaGraphClient, get_graph_client
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
 
 router = APIRouter(prefix="/autopost", tags=["Auto Post"])
@@ -215,3 +219,19 @@ async def post_retry_item_comment(
     publisher: MetaReelsPublisher = Depends(get_reels_publisher),
 ) -> AutoPostItemOut:
     return await service.retry_item_comment(db, item_id, publisher=publisher)
+
+
+@router.post("/items/bulk-delete", response_model=BulkDeletePostsResponse)
+async def post_bulk_delete_autopost_items(
+    payload: BulkDeleteAutoPostItemsRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> BulkDeletePostsResponse:
+    return await post_delete_service.bulk_delete_autopost_items(
+        db,
+        payload.item_ids,
+        graph_client,
+        remove_local_if_missing_on_fb=payload.remove_local_if_missing_on_fb,
+        skip_delays=inline,
+    )

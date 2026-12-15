@@ -1,4 +1,5 @@
 import { apiGet, apiPost, apiPut } from "../../shared/api/client";
+import type { BulkDeletePostsResponse } from "../analytics/types";
 import type {
   AutoPostCampaign,
   AutoPostCampaignCreatePayload,
@@ -131,4 +132,14 @@ export function retryFailedCampaignItems(
 
 export function retryAutoPostItemComment(itemId: number): Promise<AutoPostItem> {
   return apiPost<AutoPostItem>(`/autopost/items/${itemId}/retry-comment`);
+}
+
+export function bulkDeleteAutoPostItems(
+  itemIds: number[],
+  removeLocalIfMissingOnFb = false,
+): Promise<BulkDeletePostsResponse> {
+  return apiPost<BulkDeletePostsResponse>("/autopost/items/bulk-delete", {
+    item_ids: itemIds,
+    remove_local_if_missing_on_fb: removeLocalIfMissingOnFb,
+  });
 }

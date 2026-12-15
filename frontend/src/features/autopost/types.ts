@@ -10,7 +10,13 @@ export type CampaignStatus =
   | "partial"
   | "failed"
   | "cancelled";
-export type AutoPostItemStatus = "pending" | "uploading" | "published" | "failed" | "skipped";
+export type AutoPostItemStatus =
+  | "pending"
+  | "uploading"
+  | "published"
+  | "failed"
+  | "skipped"
+  | "deleted";
 export type AutoPostErrorType = "none" | "token_error" | "page_error" | "transient";
 export type RuntimeActivityType =
   | "idle"
