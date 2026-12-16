@@ -246,7 +246,9 @@ def build_meta_httpx_kwargs() -> tuple[dict[str, Any], int, str | None]:
 
 def format_meta_proxy_network_error(exc: Exception, proxy_label: str | None, action_label: str) -> str:
     """Format network/proxy errors in clear Vietnamese while scrubbing any proxy password."""
-    clean_err = sanitize_proxy_secrets(str(exc))
+    clean_err = sanitize_proxy_secrets(str(exc)).strip()
+    exc_type = type(exc).__name__
+    detail_text = f"{exc_type}: {clean_err}" if clean_err else f"{exc_type} (kết nối bị ngắt đột ngột)"
     low = clean_err.lower()
     if proxy_label:
         if "407" in low or "proxy authentication" in low:
@@ -256,16 +258,16 @@ def format_meta_proxy_network_error(exc: Exception, proxy_label: str | None, act
             )
         if isinstance(exc, httpx.TimeoutException) or "timed out" in low or "timeout" in low:
             return (
-                f"Timeout khi kết nối qua Proxy ({proxy_label}) lúc {action_label} — "
+                f"Timeout ({exc_type}) khi kết nối qua Proxy ({proxy_label}) lúc {action_label} — "
                 "đã chặn gửi trực tiếp để bảo vệ IP thật."
             )
         return (
             f"Lỗi kết nối qua Proxy ({proxy_label}) khi {action_label} "
-            f"(đã chặn gửi trực tiếp): {clean_err}"
+            f"(đã chặn gửi trực tiếp): {detail_text}"
         )
     if isinstance(exc, httpx.TimeoutException):
-        return f"Hết thời gian kết nối khi {action_label} (timeout)."
-    return f"Lỗi mạng khi {action_label}: {clean_err}"
+        return f"Hết thời gian kết nối khi {action_label} ({exc_type})."
+    return f"Lỗi mạng khi {action_label} ({detail_text})."
 
 
 async def test_outbound_proxy(raw_proxy: str, *, timeout: float = 15.0) -> ProxyTestResult:
