@@ -107,6 +107,15 @@ export interface AutoPostTokenGroup {
   unique_page_count: number;
 }
 
+export interface AutoPostTokenOption {
+  id: number;
+  name: string;
+  group_id: number | null;
+  group_name: string | null;
+  is_locked: boolean;
+  page_count: number;
+}
+
 export interface AutoPostPageGroup {
   id: number;
   name: string;
@@ -133,6 +142,7 @@ export interface AutoPostTargetPage {
   primary_token_id: number | null;
   primary_token_name: string | null;
   backup_token_names: string[];
+  linked_token_ids?: number[];
   active_token_count: number;
   total_token_count: number;
   eligible_for_post: boolean;
@@ -143,11 +153,15 @@ export interface AutoPostTargetPage {
   active_campaign_status?: string | null;
   reels_count: number;
   total_reel_views: number;
+  views_delta_24h?: number;
+  viral_reels_count?: number;
+  followers_count?: number;
   owned_content_count: number;
 }
 
 export interface AutoPostTargetsResponse {
   token_groups: AutoPostTokenGroup[];
+  tokens?: AutoPostTokenOption[];
   page_groups: AutoPostPageGroup[];
   selected_token_group_id: number | null;
   pages: AutoPostTargetPage[];
@@ -214,6 +228,7 @@ export interface AutoPostPairInput {
 
 export interface AutoPostPreviewPayload {
   token_group_id?: number | null;
+  preferred_token_id?: number | null;
   page_ids?: number[];
   page_group_ids?: number[];
   content_item_ids?: number[];
@@ -251,6 +266,7 @@ export interface AutoPostPreviewResponse {
 export interface AutoPostCampaignCreatePayload {
   name?: string | null;
   token_group_id?: number | null;
+  preferred_token_id?: number | null;
   pairs: AutoPostPairInput[];
   cooldown_hours?: number | null;
   comment_enabled?: boolean;

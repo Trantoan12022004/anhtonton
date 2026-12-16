@@ -21,6 +21,11 @@ import {
   Zap,
 } from "lucide-react";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
+import {
+  CopyPageNameButton,
+  ManualPostButton,
+} from "../../analytics/components/ManualPostButton";
+import { formatCompactNumber } from "../../analytics/components/StatusBadge";
 import { fetchContentItems } from "../../content/api";
 import {
   createAutoPostCampaign,
@@ -47,6 +52,12 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [pageSearch, setPageSearch] = useState("");
   const [contentSearch, setContentSearch] = useState("");
   const [onlyEligiblePages, setOnlyEligiblePages] = useState(false);
+  const [selectedTokenId, setSelectedTokenId] = useState<number | null>(null);
+  const [minViewsFilter, setMinViewsFilter] = useState<number>(0);
+  const [pageSortBy, setPageSortBy] = useState<
+    "views_desc" | "delta_24h_desc" | "followers_desc" | "name_asc"
+  >("views_desc");
+  const [topPickCount, setTopPickCount] = useState("10");
 
   const [campaignName, setCampaignName] = useState("");
   const [commentEnabled, setCommentEnabled] = useState(true);
@@ -87,6 +98,11 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
 
   const pages = targetsQuery.data?.pages ?? [];
   const pageGroups = targetsQuery.data?.page_groups ?? [];
+  const tokenOptions = targetsQuery.data?.tokens ?? [];
+  const activeTokenOption = useMemo(
+    () => (selectedTokenId !== null ? tokenOptions.find((t) => t.id === selectedTokenId) ?? null : null),
+    [tokenOptions, selectedTokenId],
+  );
   const unassignedItems = contentQuery.data?.items ?? [];
   const readyContentItems = useMemo(
     () => unassignedItems.filter((ci) => ci.status === "ready"),
@@ -119,8 +135,13 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
 
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
-    return pages.filter((p) => {
+    const list = pages.filter((p) => {
       if (onlyEligiblePages && !p.eligible_for_post) return false;
+      if (selectedTokenId !== null) {
+        const linked = p.linked_token_ids ?? (p.primary_token_id ? [p.primary_token_id] : []);
+        if (!linked.includes(selectedTokenId)) return false;
+      }
+      if (minViewsFilter > 0 && p.total_reel_views < minViewsFilter) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -129,7 +150,26 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         (p.primary_token_name || "").toLowerCase().includes(q)
       );
     });
-  }, [pages, pageSearch, onlyEligiblePages]);
+    return [...list].sort((a, b) => {
+      switch (pageSortBy) {
+        case "views_desc":
+          return b.total_reel_views - a.total_reel_views || a.name.localeCompare(b.name, "vi");
+        case "delta_24h_desc":
+          return (
+            (b.views_delta_24h ?? 0) - (a.views_delta_24h ?? 0) ||
+            b.total_reel_views - a.total_reel_views
+          );
+        case "followers_desc":
+          return (
+            (b.followers_count ?? 0) - (a.followers_count ?? 0) ||
+            b.total_reel_views - a.total_reel_views
+          );
+        case "name_asc":
+        default:
+          return a.name.localeCompare(b.name, "vi");
+      }
+    });
+  }, [pages, pageSearch, onlyEligiblePages, selectedTokenId, minViewsFilter, pageSortBy]);
 
   const invalidateTargets = () => {
     void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
@@ -158,6 +198,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     mutationFn: () => {
       if (selectedPageIds.length === 0) throw new Error("Hãy chọn ít nhất 1 Fanpage đích.");
       return previewAutoPostCampaign({
+        preferred_token_id: selectedTokenId,
         page_ids: selectedPageIds,
         content_item_ids: selectedContentIds.length > 0 ? selectedContentIds : undefined,
         comment_enabled: commentEnabled,
@@ -184,6 +225,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
       return createAutoPostCampaign({
         name: campaignName.trim() || null,
+        preferred_token_id: selectedTokenId,
         pairs: readyRows.map((r) => ({
           page_id: r.page_id,
           content_item_id: r.content_item_id!,
@@ -235,6 +277,13 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     setSelectedPageIds(
       filteredPages.filter((p) => p.eligible_for_post && !p.in_active_campaign).map((p) => p.id),
     );
+  };
+
+  const selectTopEligiblePages = (count: number) => {
+    const n = Math.max(1, Math.floor(count || 1));
+    setPreviewData(null);
+    const eligible = filteredPages.filter((p) => p.eligible_for_post && !p.in_active_campaign);
+    setSelectedPageIds(eligible.slice(0, n).map((p) => p.id));
   };
 
   const toggleContent = (cid: number) => {
@@ -338,26 +387,124 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
           )}
 
           {/* Filter bar */}
-          <div className="mt-3 flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
-              <input
-                type="text"
-                value={pageSearch}
-                onChange={(e) => setPageSearch(e.target.value)}
-                placeholder="Tìm tên Page, ID, Token..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-              />
+          <div className="mt-3 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[160px] flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
+                <input
+                  type="text"
+                  value={pageSearch}
+                  onChange={(e) => setPageSearch(e.target.value)}
+                  placeholder="Tìm tên Page, ID, Token..."
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+                />
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={onlyEligiblePages}
+                  onChange={(e) => setOnlyEligiblePages(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                Chỉ Page sẵn sàng
+              </label>
             </div>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
-              <input
-                type="checkbox"
-                checked={onlyEligiblePages}
-                onChange={(e) => setOnlyEligiblePages(e.target.checked)}
-                className="accent-indigo-500"
-              />
-              Chỉ Page sẵn sàng
-            </label>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <select
+                value={selectedTokenId !== null ? String(selectedTokenId) : ""}
+                onChange={(e) => {
+                  const next = e.target.value ? Number(e.target.value) : null;
+                  setSelectedTokenId(next);
+                  setPreviewData(null);
+                }}
+                className="max-w-[195px] rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-indigo-500"
+                title="Lọc Page gắn Token này và ưu tiên đăng bằng đúng Token đó"
+              >
+                <option value="">Tất cả Token (tự động)</option>
+                {tokenOptions.map((tok) => (
+                  <option key={tok.id} value={String(tok.id)}>
+                    {tok.is_locked ? "[Khóa] " : ""}
+                    {tok.name} ({tok.page_count})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={String(minViewsFilter)}
+                onChange={(e) => setMinViewsFilter(Number(e.target.value) || 0)}
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-indigo-500"
+                title="Lọc các Page có Tổng View từ mức tối thiểu trở lên"
+              >
+                <option value="0">Tất cả View</option>
+                <option value="1000">≥ 1K view</option>
+                <option value="5000">≥ 5K view</option>
+                <option value="10000">≥ 10K view</option>
+                <option value="50000">≥ 50K view</option>
+                <option value="100000">≥ 100K view</option>
+                <option value="500000">≥ 500K view</option>
+              </select>
+
+              <select
+                value={pageSortBy}
+                onChange={(e) =>
+                  setPageSortBy(
+                    e.target.value as
+                      | "views_desc"
+                      | "delta_24h_desc"
+                      | "followers_desc"
+                      | "name_asc",
+                  )
+                }
+                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 outline-none focus:border-indigo-500"
+                title="Sắp xếp danh sách Page"
+              >
+                <option value="views_desc">View cao → thấp</option>
+                <option value="delta_24h_desc">Tăng trưởng 24h</option>
+                <option value="followers_desc">Followers cao</option>
+                <option value="name_asc">Tên A → Z</option>
+              </select>
+
+              <div className="ml-auto inline-flex items-center gap-1">
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={topPickCount}
+                  onChange={(e) => setTopPickCount(e.target.value)}
+                  className="w-12 rounded-lg border border-zinc-800 bg-zinc-950 px-1.5 py-1 text-center text-[11px] text-zinc-100 outline-none focus:border-indigo-500"
+                  title="Số lượng Page Top đầu cần chọn nhanh"
+                />
+                <button
+                  type="button"
+                  onClick={() => selectTopEligiblePages(Number(topPickCount) || 10)}
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                  title="Chọn nhanh N Page sẵn sàng đứng đầu danh sách đang lọc/sắp xếp"
+                >
+                  Chọn Top
+                </button>
+              </div>
+            </div>
+
+            {activeTokenOption && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                <span>
+                  Đang lọc &amp; <strong>ưu tiên đăng</strong> bằng Token:{" "}
+                  <strong className="text-white">{activeTokenOption.name}</strong>
+                  {activeTokenOption.is_locked ? " (đang bị khóa — sẽ tự dự phòng)" : " (tự dự phòng nếu lỗi)"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTokenId(null);
+                    setPreviewData(null);
+                  }}
+                  className="shrink-0 text-[10px] underline hover:text-white"
+                >
+                  Bỏ lọc
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Page list */}
@@ -402,6 +549,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 truncate font-medium text-zinc-100">
                           <span className="truncate">{p.name}</span>
+                          <CopyPageNameButton pageName={p.name} size="xs" />
                           {isInCampaign && (
                             <span className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
                               <Lock className="h-2.5 w-2.5" /> Đang chờ đăng
@@ -416,14 +564,26 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                             </span>
                           )}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-zinc-500">
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-500">
+                          <span className="inline-flex items-center gap-1 font-medium text-sky-400">
+                            <Eye className="h-3 w-3" />
+                            {formatCompactNumber(p.total_reel_views)}
+                            {(p.views_delta_24h ?? 0) > 0 && (
+                              <span className="text-[10px] text-emerald-400">
+                                +{formatCompactNumber(p.views_delta_24h ?? 0)}
+                              </span>
+                            )}
+                          </span>
+                          <span>·</span>
                           {isInCampaign ? (
                             <span className="text-violet-300">
                               Chiến dịch: {p.active_campaign_name || `#${p.active_campaign_id}`} (mở khóa lại nếu lỗi/hủy)
                             </span>
                           ) : p.eligible_for_post ? (
                             <span className="text-emerald-400">
-                              Chính: {p.primary_token_name || p.token_name_for_group}
+                              {activeTokenOption
+                                ? `Ưu tiên: ${activeTokenOption.name}`
+                                : `Chính: ${p.primary_token_name || p.token_name_for_group}`}
                               {p.backup_token_names.length > 0 && (
                                 <span className="ml-1.5 text-sky-400">
                                   (+{p.backup_token_names.length} dự phòng)
@@ -440,7 +600,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1">
+                      <ManualPostButton fbPageId={p.fb_page_id} pageName={p.name} size="xs" />
                       {!isInCampaign && isCooldown && (
                         <button
                           type="button"

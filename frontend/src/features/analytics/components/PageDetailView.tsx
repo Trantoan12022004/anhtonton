@@ -37,6 +37,7 @@ import {
 import { bulkDeleteAnalyticsReels, fetchPageDetail, fetchPageGrowth } from "../api";
 import type { GrowthMode, GrowthRange, ReelItem } from "../types";
 import { DeletePostsModal, type DeletePostTarget } from "./DeletePostsModal";
+import { CopyPageNameButton, ManualPostButton } from "./ManualPostButton";
 import {
   PageStatusBadge,
   formatCompactNumber,
@@ -208,6 +209,7 @@ export function PageDetailView({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-xl font-semibold text-white">{page.name}</h1>
+                <CopyPageNameButton pageName={page.name} size="sm" />
                 <PageStatusBadge status={eff} />
                 {page.page_group_name && (
                   <span
@@ -231,6 +233,8 @@ export function PageDetailView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <ManualPostButton fbPageId={page.fb_page_id} pageName={page.name} showLabel />
+
           <button
             type="button"
             onClick={() => openUrlInApp(page.page_url, `Fanpage — ${page.name}`)}
