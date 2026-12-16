@@ -1,5 +1,6 @@
 export type AutoPostMode = "normal" | "repost" | "top_views";
 export type CommentMode = "after_all" | "immediate";
+export type TokenDistributionMode = "round_robin" | "priority_failover";
 export type AvatarCropMode = "square_center" | "original_frame";
 export type CampaignStatus =
   | "scheduled"
@@ -53,6 +54,8 @@ export interface AutoPostSettings {
   comment_delay_min_seconds: number;
   comment_delay_max_seconds: number;
   max_posts_per_token_per_hour: number;
+  token_distribution_mode: TokenDistributionMode;
+  error_368_token_lock_threshold: number;
   auto_set_avatar_on_first_post: boolean;
   avatar_crop_mode: AvatarCropMode;
   avatar_delay_min_seconds: number;
@@ -78,6 +81,8 @@ export interface AutoPostSettingsUpdatePayload {
   comment_delay_min_seconds?: number;
   comment_delay_max_seconds?: number;
   max_posts_per_token_per_hour?: number;
+  token_distribution_mode?: TokenDistributionMode;
+  error_368_token_lock_threshold?: number;
   auto_set_avatar_on_first_post?: boolean;
   avatar_crop_mode?: AvatarCropMode;
   avatar_delay_min_seconds?: number;

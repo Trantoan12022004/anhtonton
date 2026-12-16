@@ -29,6 +29,7 @@ from app.modules.autopost.publisher import (
     MetaReelsPublisher,
     classify_publish_error,
     get_reels_publisher,
+    is_meta_368_error,
     should_halt_campaign,
 )
 from app.modules.autopost.schemas import (
@@ -211,6 +212,17 @@ def _normalize_comment_mode(value: str | None) -> str:
     return "immediate" if (value or "").strip().lower() == "immediate" else "after_all"
 
 
+def _normalize_token_distribution_mode(value: str | None) -> str:
+    return "priority_failover" if (value or "").strip().lower() == "priority_failover" else "round_robin"
+
+
+def _clamp_368_threshold(value: int | None) -> int:
+    try:
+        return max(1, min(5, int(value if value is not None else 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
 def _get_active_campaign_pages_map(
     db: Session, *, exclude_campaign_id: int | None = None
 ) -> dict[int, tuple[int, str, str]]:
@@ -349,6 +361,8 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
             comment_delay_min_seconds=30,
             comment_delay_max_seconds=60,
             max_posts_per_token_per_hour=8,
+            token_distribution_mode="round_robin",
+            error_368_token_lock_threshold=2,
             auto_set_avatar_on_first_post=True,
             avatar_crop_mode="square_center",
             avatar_delay_min_seconds=30,
@@ -393,6 +407,12 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         comment_delay_min_seconds=s.comment_delay_min_seconds,
         comment_delay_max_seconds=s.comment_delay_max_seconds,
         max_posts_per_token_per_hour=s.max_posts_per_token_per_hour,
+        token_distribution_mode=_normalize_token_distribution_mode(
+            getattr(s, "token_distribution_mode", None)
+        ),  # type: ignore[arg-type]
+        error_368_token_lock_threshold=_clamp_368_threshold(
+            getattr(s, "error_368_token_lock_threshold", 2)
+        ),
         auto_set_avatar_on_first_post=bool(s.auto_set_avatar_on_first_post),
         avatar_crop_mode=crop_mode,  # type: ignore[arg-type]
         avatar_delay_min_seconds=int(s.avatar_delay_min_seconds),
@@ -435,6 +455,10 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.comment_delay_max_seconds = s.comment_delay_min_seconds
     if payload.max_posts_per_token_per_hour is not None:
         s.max_posts_per_token_per_hour = payload.max_posts_per_token_per_hour
+    if payload.token_distribution_mode is not None:
+        s.token_distribution_mode = _normalize_token_distribution_mode(payload.token_distribution_mode)
+    if payload.error_368_token_lock_threshold is not None:
+        s.error_368_token_lock_threshold = _clamp_368_threshold(payload.error_368_token_lock_threshold)
     if payload.auto_set_avatar_on_first_post is not None:
         s.auto_set_avatar_on_first_post = bool(payload.auto_set_avatar_on_first_post)
     if payload.avatar_crop_mode is not None:
@@ -552,11 +576,89 @@ def _get_ordered_token_links_for_page(
     return active, matching, None
 
 
+def _compute_token_recent_load_map(
+    db: Session,
+    token_ids: set[int] | list[int],
+    *,
+    now: datetime | None = None,
+) -> dict[int, int]:
+    """Count published/deleted posts per token in the rolling last 60 minutes."""
+    unique_ids = [int(tid) for tid in set(token_ids) if tid is not None]
+    if not unique_ids:
+        return {}
+    ref_now = _ensure_utc(now) or _utcnow()
+    window_start = ref_now - timedelta(hours=1)
+    rows = (
+        db.execute(
+            select(AutoPostItem.token_id)
+            .where(
+                AutoPostItem.token_id.in_(unique_ids),
+                AutoPostItem.status.in_(("published", "deleted")),
+                AutoPostItem.published_at.is_not(None),
+                AutoPostItem.published_at >= window_start,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    counts: dict[int, int] = {tid: 0 for tid in unique_ids}
+    for tid in rows:
+        if tid is not None:
+            counts[int(tid)] = counts.get(int(tid), 0) + 1
+    return counts
+
+
+def _order_active_links_for_distribution(
+    active_links: list[FbTokenPage],
+    *,
+    distribution_mode: str,
+    recent_load: dict[int, int] | None = None,
+    session_load: dict[int, int] | None = None,
+    last_used_seq: dict[int, int] | None = None,
+    preferred_token_id: int | None = None,
+) -> list[FbTokenPage]:
+    """Order active token links according to `round_robin` (least-loaded) or `priority_failover`.
+
+    If `preferred_token_id` is explicitly provided, that token is always placed first while remaining
+    tokens follow the configured distribution order.
+    """
+    if len(active_links) <= 1:
+        return list(active_links)
+    mode = _normalize_token_distribution_mode(distribution_mode)
+    if mode != "round_robin":
+        return sorted(
+            active_links,
+            key=lambda lnk: (
+                0 if (preferred_token_id is not None and lnk.token_id == preferred_token_id) else 1,
+                int(lnk.priority or 1),
+                lnk.id,
+            ),
+        )
+    rec = recent_load or {}
+    ses = session_load or {}
+    seq = last_used_seq or {}
+    return sorted(
+        active_links,
+        key=lambda lnk: (
+            0 if (preferred_token_id is not None and lnk.token_id == preferred_token_id) else 1,
+            rec.get(lnk.token_id, 0) + ses.get(lnk.token_id, 0),
+            seq.get(lnk.token_id, 0),
+            int(lnk.priority or 1),
+            lnk.id,
+        ),
+    )
+
+
 def _pick_token_link_for_page(
     page: FbPage,
     token_group_id: int | None = None,
     excluded_token_ids: set[int] | None = None,
     preferred_token_id: int | None = None,
+    *,
+    distribution_mode: str = "priority_failover",
+    recent_load: dict[int, int] | None = None,
+    session_load: dict[int, int] | None = None,
+    last_used_seq: dict[int, int] | None = None,
 ) -> tuple[FbTokenPage | None, list[FbTokenPage], str | None]:
     active, matching, err = _get_ordered_token_links_for_page(
         page,
@@ -565,7 +667,15 @@ def _pick_token_link_for_page(
         preferred_token_id=preferred_token_id,
     )
     if active:
-        return active[0], active[1:], None
+        ordered = _order_active_links_for_distribution(
+            active,
+            distribution_mode=distribution_mode,
+            recent_load=recent_load,
+            session_load=session_load,
+            last_used_seq=last_used_seq,
+            preferred_token_id=preferred_token_id,
+        )
+        return ordered[0], ordered[1:], None
     return (matching[0] if matching else None), [], err
 
 
@@ -1102,6 +1212,18 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
     state_by_page = {s.page_id: s for s in states}
 
     # Build pairs: either explicit_pairs OR Smart 1-to-1 pairing of eligible Pages x unassigned ContentItems
+    settings_prev = get_or_create_settings(db)
+    prev_dist_mode = _normalize_token_distribution_mode(
+        getattr(settings_prev, "token_distribution_mode", None)
+    )
+    all_prev_tok_ids = {
+        lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
+    }
+    prev_recent_load = _compute_token_recent_load_map(db, all_prev_tok_ids)
+    prev_session_load: dict[int, int] = {}
+    prev_last_seq: dict[int, int] = {}
+    prev_seq = 0
+
     active_pages_map = _get_active_campaign_pages_map(db)
     active_content_map = _get_active_campaign_content_map(db)
     rows: list[AutoPostPreviewRowOut] = []
@@ -1112,17 +1234,25 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
     unmatched_c = 0
 
     def _build_row(page: FbPage, ci: ContentItem | None, cap_ov: str | None = None, ch1_ov: str | None = None) -> AutoPostPreviewRowOut:
-        nonlocal ready_c, blocked_c, unmatched_c
+        nonlocal ready_c, blocked_c, unmatched_c, prev_seq
         st = state_by_page.get(page.id)
         eff = analytics_service.compute_page_effective_status(db, page, st)
         lnk, backup_links, grp_err = _pick_token_link_for_page(
             page,
             token_group_id=tg_id,
             preferred_token_id=payload.preferred_token_id,
+            distribution_mode=prev_dist_mode,
+            recent_load=prev_recent_load,
+            session_load=prev_session_load,
+            last_used_seq=prev_last_seq,
         )
         tok_id = lnk.token.id if (lnk and lnk.token) else None
         tok_name = lnk.token.name if (lnk and lnk.token) else None
         backup_names = [b.token.name for b in backup_links if b.token is not None]
+        if tok_id is not None and grp_err is None and ci is not None:
+            prev_seq += 1
+            prev_session_load[tok_id] = prev_session_load.get(tok_id, 0) + 1
+            prev_last_seq[tok_id] = prev_seq
 
         warnings: list[str] = []
         active_page_camp = active_pages_map.get(page.id)
@@ -1749,7 +1879,9 @@ async def run_campaign_by_id(
     dl = downloader or get_video_downloader()
     supports_pub_progress = _supports_kwarg(pub.publish_reel, "on_progress")
     supports_pub_ai_flag = _supports_kwarg(pub.publish_reel, "is_ai_generated")
+    supports_pub_defer_368 = _supports_kwarg(pub.publish_reel, "defer_368_breaker")
     supports_cmt_progress = _supports_kwarg(pub.post_first_comment, "on_progress")
+    supports_cmt_defer_368 = _supports_kwarg(pub.post_first_comment, "defer_368_breaker")
     rt = _get_runtime_state(campaign_id)
     _campaign_wake_events.setdefault(campaign_id, asyncio.Event())
 
@@ -1774,6 +1906,12 @@ async def run_campaign_by_id(
             comment_delay_min = max(0, int(settings.comment_delay_min_seconds))
             comment_delay_max = max(comment_delay_min, int(settings.comment_delay_max_seconds))
             max_posts_per_hour = max(0, int(settings.max_posts_per_token_per_hour))
+            token_distribution_mode = _normalize_token_distribution_mode(
+                getattr(settings, "token_distribution_mode", None)
+            )
+            error_368_threshold = _clamp_368_threshold(
+                getattr(settings, "error_368_token_lock_threshold", 2)
+            )
             auto_avatar_enabled = bool(settings.auto_set_avatar_on_first_post)
             avatar_crop_mode = (
                 settings.avatar_crop_mode
@@ -1798,6 +1936,10 @@ async def run_campaign_by_id(
             db.commit()
 
         locked_token_ids_this_run: set[int] = set()
+        token_368_pages: dict[int, set[int]] = {}
+        session_token_load: dict[int, int] = {}
+        session_token_last_seq: dict[int, int] = {}
+        session_publish_seq = 0
         halted_campaign = False
         published_or_attempted_any = False
 
@@ -2055,6 +2197,24 @@ async def run_campaign_by_id(
                     _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
+                if token_distribution_mode == "round_robin" and len(active_links) > 1:
+                    live_recent_load = _compute_token_recent_load_map(
+                        db, {lnk.token_id for lnk in active_links if lnk.token is not None}
+                    )
+                    pref_tid = (
+                        it.token_id
+                        if (it.token_id is not None and it.token_id not in locked_token_ids_this_run)
+                        else None
+                    )
+                    active_links = _order_active_links_for_distribution(
+                        active_links,
+                        distribution_mode="round_robin",
+                        recent_load=live_recent_load,
+                        session_load=session_token_load,
+                        last_used_seq=session_token_last_seq,
+                        preferred_token_id=pref_tid,
+                    )
+
                 for rank, lnk in enumerate(active_links, start=1):
                     if lnk.token is None:
                         continue
@@ -2084,7 +2244,7 @@ async def run_campaign_by_id(
                         select(AutoPostItem.id)
                         .where(
                             AutoPostItem.page_id == page.id,
-                            AutoPostItem.status.in_(("published", "deleted")),
+                            AutoPostItem.status == "published",
                         )
                         .limit(1)
                     ).scalar_one_or_none()
@@ -2320,12 +2480,14 @@ async def run_campaign_by_id(
                                     db.commit()
                             return
 
-            # ---- Try publishing across priority-ordered candidate tokens (#1 Primary -> #2 -> #3 Backup) ----
+            # ---- Try publishing across ordered candidate tokens (Round-Robin or Priority Failover) ----
             pub_res = None
             used_token_id: int | None = None
             used_token_name: str | None = None
             paused_during_quota = False
             failover_history: list[str] = []
+            first_368_candidate: dict[str, Any] | None = None
+            first_368_exc: MetaGraphError | None = None
 
             for cand_idx, cand in enumerate(candidates):
                 cand_token_id = int(cand["token_id"])
@@ -2372,13 +2534,34 @@ async def run_campaign_by_id(
                         _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     break
 
-                # Check per-token rolling 60-minute Auto-Wait quota (default 8 posts/hour)
+                # Check per-token rolling 60-minute quota: switch immediately to another free token if available!
                 hourly_wait_seconds = 0
-                if not skip_delays and max_posts_per_hour > 0:
+                if max_posts_per_hour > 0:
                     with session_factory() as db:
                         hourly_wait_seconds = compute_token_hourly_wait_seconds(
                             db, cand_token_id, max_posts_per_hour
                         )
+                        if hourly_wait_seconds > 0:
+                            # Prefer failing over to any remaining candidate token that is NOT at hourly cap
+                            free_backup_name: str | None = None
+                            for alt_cand in candidates[cand_idx + 1 :]:
+                                alt_tid = int(alt_cand["token_id"])
+                                if alt_tid in locked_token_ids_this_run:
+                                    continue
+                                if meta_rate_guard.get_cooldown(str(alt_cand["page_token"])) is not None:
+                                    continue
+                                if compute_token_hourly_wait_seconds(db, alt_tid, max_posts_per_hour) == 0:
+                                    free_backup_name = str(alt_cand["token_name"])
+                                    break
+                            if free_backup_name is not None:
+                                note = (
+                                    f"Token '{cand_token_name}' đã chạm giới hạn {max_posts_per_hour} bài/giờ → "
+                                    f"chuyển ngay sang Token rảnh '{free_backup_name}'"
+                                )
+                                failover_history.append(note)
+                                rt.item_failover_notes[item_id] = note
+                                rt.stage_label = note
+                                continue
                 if hourly_wait_seconds > 0 and not skip_delays:
                     total_q_wait = hourly_wait_seconds + random.uniform(10.0, 30.0)
                     now_q = _utcnow()
@@ -2443,6 +2626,8 @@ async def run_campaign_by_id(
                         pub_kwargs["on_progress"] = _on_pub_progress
                     if supports_pub_ai_flag:
                         pub_kwargs["is_ai_generated"] = camp_is_ai_generated
+                    if supports_pub_defer_368 and error_368_threshold > 1:
+                        pub_kwargs["defer_368_breaker"] = True
                     pub_res = await pub.publish_reel(
                         cand_page_token,
                         fb_page_id,
@@ -2453,6 +2638,30 @@ async def run_campaign_by_id(
                     _update_publish_speed_estimate(file_size_bytes, time.monotonic() - pub_t0)
                     used_token_id = cand_token_id
                     used_token_name = cand_token_name
+                    # This token succeeded -> clear any prior #368 suspicion streak on it
+                    token_368_pages.pop(cand_token_id, None)
+                    # If a previous token hit #368 on THIS EXACT PAGE while this token succeeded,
+                    # that proves the previous token itself is genuinely #368-blocked -> lock it now!
+                    if first_368_candidate is not None and first_368_exc is not None:
+                        prev_tid = int(first_368_candidate["token_id"])
+                        prev_tname = str(first_368_candidate["token_name"])
+                        prev_ptok = str(first_368_candidate["page_token"])
+                        prev_err = first_368_exc.format_short()
+                        with session_factory() as db:
+                            tok = db.get(FbToken, prev_tid)
+                            if tok is not None:
+                                tok.is_locked = True
+                                tok.status = "locked"
+                                tok.locked_at = _utcnow()
+                                tok.lock_source = "autopost"
+                                tok.lock_reason = f"Lỗi đăng Reels: {prev_err}"
+                                tok.last_error = prev_err
+                            db.commit()
+                        locked_token_ids_this_run.add(prev_tid)
+                        meta_rate_guard.trip_circuit_breaker(prev_ptok, prev_err)
+                        failover_history.append(
+                            f"Đã xác nhận Token '{prev_tname}' bị #368 (vì '{cand_token_name}' đăng thành công trên '{page_name}') → khóa Token '{prev_tname}'"
+                        )
                     rt.reported_percent = 100
                     rt.reported_remaining_seconds = 0.0
                     break
@@ -2460,6 +2669,95 @@ async def run_campaign_by_id(
                     err_kind = classify_publish_error(exc)
                     err_short = exc.format_short()
                     halt_now = should_halt_campaign(exc)
+                    is_368 = is_meta_368_error(exc)
+
+                    # ---- Smart #368 Page-vs-Token Discrimination (when threshold >= 2) ----
+                    if is_368 and error_368_threshold > 1:
+                        if first_368_candidate is None:
+                            first_368_candidate = cand
+                            first_368_exc = exc
+                            next_backup = next(
+                                (
+                                    c
+                                    for c in candidates[cand_idx + 1 :]
+                                    if int(c["token_id"]) not in locked_token_ids_this_run
+                                ),
+                                None,
+                            )
+                            if next_backup is not None:
+                                # Verify on this exact page using backup token before locking first token
+                                note = (
+                                    f"Token '{cand_token_name}' gặp #368 trên '{page_name}' → "
+                                    f"thử xác minh bằng Token '{next_backup['token_name']}' để phân biệt lỗi Page hay Token..."
+                                )
+                                failover_history.append(note)
+                                rt.item_failover_notes[item_id] = note
+                                rt.stage_label = note
+                                if not skip_delays:
+                                    v_sleep = await _interruptible_sleep(
+                                        campaign_id, random.uniform(5.0, 8.0), session_factory
+                                    )
+                                    if v_sleep != "completed":
+                                        with session_factory() as db:
+                                            it = db.get(AutoPostItem, item_id)
+                                            if it is not None and it.status == "uploading":
+                                                it.status = "pending" if v_sleep == "paused" else "skipped"
+                                                if v_sleep == "cancelled":
+                                                    it.error_message = "Chiến dịch đã bị hủy bởi người dùng."
+                                                    _release_content_items_if_unclaimed(
+                                                        db, [it.content_item_id]
+                                                    )
+                                                db.commit()
+                                        return
+                                continue
+
+                            # Single-token page (e.g. Elizabeth Brown): track distinct #368 pages on this token
+                            streak_set = token_368_pages.setdefault(cand_token_id, set())
+                            streak_set.add(page_id)
+                            if len(streak_set) < error_368_threshold:
+                                page_lock_reason = (
+                                    f"Cô lập nghi ngờ #368 cấp Page/nội dung "
+                                    f"(Token '{cand_token_name}' lần {len(streak_set)}/{error_368_threshold}): {err_short}"
+                                )
+                                with session_factory() as db:
+                                    it = db.get(AutoPostItem, item_id)
+                                    if it is not None:
+                                        it.token_id = cand_token_id
+                                        it.status = "failed"
+                                        it.error_type = "page_error"
+                                        it.error_message = (
+                                            f"[Cô lập Page #368 — giữ Token '{cand_token_name}' sống kiểm chứng] {err_short}"
+                                        )
+                                        it.updated_at = _utcnow()
+                                        _release_content_items_if_unclaimed(db, [it.content_item_id])
+                                    db.commit()
+                                    analytics_service.apply_post_error_lock(db, page_id, page_lock_reason)
+                                    _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                break
+                            # Reached threshold (e.g. 2nd distinct page hit #368 on same token) -> lock token below!
+                            meta_rate_guard.trip_circuit_breaker(cand_page_token, err_short)
+                        else:
+                            # BOTH Token A and Token B got #368 on this EXACT SAME page -> Page/content-level #368!
+                            prev_tname = str(first_368_candidate["token_name"])
+                            page_lock_reason = (
+                                f"Xác nhận lỗi #368 cấp Page/nội dung (cả Token '{prev_tname}' và '{cand_token_name}' "
+                                f"đều bị #368 trên Page này): {err_short}"
+                            )
+                            with session_factory() as db:
+                                it = db.get(AutoPostItem, item_id)
+                                if it is not None:
+                                    it.token_id = cand_token_id
+                                    it.status = "failed"
+                                    it.error_type = "page_error"
+                                    it.error_message = (
+                                        f"[Lỗi #368 cấp Page/nội dung — giữ cả 2 Token sống] {err_short}"
+                                    )
+                                    it.updated_at = _utcnow()
+                                    _release_content_items_if_unclaimed(db, [it.content_item_id])
+                                db.commit()
+                                analytics_service.apply_post_error_lock(db, page_id, page_lock_reason)
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                            break
 
                     if err_kind == "token_error" or halt_now:
                         with session_factory() as db:
@@ -2572,6 +2870,10 @@ async def run_campaign_by_id(
             if pub_res is not None:
                 # ---- Persist Publish Success + 1-Video-1-Page Ownership + Page Cooldown ----
                 now = _utcnow()
+                if used_token_id is not None:
+                    session_publish_seq += 1
+                    session_token_load[used_token_id] = session_token_load.get(used_token_id, 0) + 1
+                    session_token_last_seq[used_token_id] = session_publish_seq
                 if failover_history:
                     rt.item_failover_notes[item_id] = f"Đã dùng dự phòng '{used_token_name}' ({failover_history[-1]})"
                 with session_factory() as db:
@@ -2896,12 +3198,32 @@ async def create_campaign(
     db.add(camp)
     db.flush()
 
+    dist_mode = _normalize_token_distribution_mode(getattr(settings, "token_distribution_mode", None))
+    all_create_tok_ids = {
+        lnk.token_id
+        for page, _, _, _, _ in resolved_items
+        for lnk in (page.token_links or [])
+        if lnk.is_enabled and lnk.token is not None
+    }
+    create_recent_load = _compute_token_recent_load_map(db, all_create_tok_ids)
+    create_session_load: dict[int, int] = {}
+    create_last_seq: dict[int, int] = {}
+    create_seq = 0
+
     for page, ci, cap, ch1, is_rep in resolved_items:
         lnk, _, _ = _pick_token_link_for_page(
             page,
             token_group_id=tg_id,
             preferred_token_id=payload.preferred_token_id,
+            distribution_mode=dist_mode,
+            recent_load=create_recent_load,
+            session_load=create_session_load,
+            last_used_seq=create_last_seq,
         )
+        if lnk and lnk.token:
+            create_seq += 1
+            create_session_load[lnk.token.id] = create_session_load.get(lnk.token.id, 0) + 1
+            create_last_seq[lnk.token.id] = create_seq
         comment_text = _build_first_comment(
             camp.comment_enabled, camp.comment_prefix, ch1
         )
@@ -3189,6 +3511,18 @@ def _collect_bulk_top_views_plan(
     state_by_page = {s.page_id: s for s in states}
 
     now = _utcnow()
+    tv_settings = get_or_create_settings(db)
+    tv_dist_mode = _normalize_token_distribution_mode(
+        getattr(tv_settings, "token_distribution_mode", None)
+    )
+    tv_tok_ids = {
+        lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
+    }
+    tv_recent_load = _compute_token_recent_load_map(db, tv_tok_ids, now=now)
+    tv_session_load: dict[int, int] = {}
+    tv_last_seq: dict[int, int] = {}
+    tv_seq = 0
+
     active_pages_map = _get_active_campaign_pages_map(db)
     rows: list[BulkTopViewPreviewRowOut] = []
     executable_items: list[tuple[FbPage, FbReel, ContentItem | None, Any, str, str]] = []
@@ -3201,7 +3535,14 @@ def _collect_bulk_top_views_plan(
         st = state_by_page.get(p.id)
         pg_name = st.page_group.name if (st and st.page_group) else None
         eff = analytics_service.compute_page_effective_status(db, p, st)
-        lnk, _, grp_err = _pick_token_link_for_page(p, token_group_id=tg_id)
+        lnk, _, grp_err = _pick_token_link_for_page(
+            p,
+            token_group_id=tg_id,
+            distribution_mode=tv_dist_mode,
+            recent_load=tv_recent_load,
+            session_load=tv_session_load,
+            last_used_seq=tv_last_seq,
+        )
 
         if p.id in active_pages_map:
             skipped_locked_count += 1
@@ -3302,6 +3643,10 @@ def _collect_bulk_top_views_plan(
             )
         )
         executable_items.append((p, top_reel, ci if vexists else None, lnk, cap, ch1))
+        if lnk and lnk.token:
+            tv_seq += 1
+            tv_session_load[lnk.token.id] = tv_session_load.get(lnk.token.id, 0) + 1
+            tv_last_seq[lnk.token.id] = tv_seq
 
     db.commit()
     preview = BulkTopViewPreviewResponse(
@@ -3663,10 +4008,44 @@ async def retry_failed_items(
                     detail=f"Content '{ci_obj.title}' đã được đăng cho Fanpage khác, không thể thử lại.",
                 )
 
+    retry_settings = get_or_create_settings(db)
+    retry_dist_mode = _normalize_token_distribution_mode(
+        getattr(retry_settings, "token_distribution_mode", None)
+    )
+    retry_pages_by_id = {
+        p.id: p for p in _load_pages_with_links(db, list({it.page_id for it in failed_items}))
+    }
+    retry_tok_ids = {
+        lnk.token_id
+        for p in retry_pages_by_id.values()
+        for lnk in (p.token_links or [])
+        if lnk.is_enabled and lnk.token is not None
+    }
+    retry_recent_load = _compute_token_recent_load_map(db, retry_tok_ids)
+    retry_session_load: dict[int, int] = {}
+    retry_last_seq: dict[int, int] = {}
+    retry_seq = 0
+
     for it in failed_items:
         it.status = "pending"
         it.error_type = "none"
         it.error_message = None
+        if retry_dist_mode == "round_robin":
+            p_obj = retry_pages_by_id.get(it.page_id)
+            if p_obj is not None:
+                lnk, _, _ = _pick_token_link_for_page(
+                    p_obj,
+                    token_group_id=camp.token_group_id,
+                    distribution_mode="round_robin",
+                    recent_load=retry_recent_load,
+                    session_load=retry_session_load,
+                    last_used_seq=retry_last_seq,
+                )
+                if lnk and lnk.token:
+                    it.token_id = lnk.token.id
+                    retry_seq += 1
+                    retry_session_load[lnk.token.id] = retry_session_load.get(lnk.token.id, 0) + 1
+                    retry_last_seq[lnk.token.id] = retry_seq
     _reserve_content_items_for_campaign(db, [it.content_item_id for it in failed_items])
     camp.finished_at = None
     db.commit()

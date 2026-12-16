@@ -18,6 +18,12 @@ from app.core.proxy import (
 from app.modules.facebook.graph_client import MetaGraphError
 
 # Valid Reels video_insights metrics (post_impressions_unique was deprecated by Meta and caused 400 fallback loops)
+FAST_REEL_INSIGHTS_METRICS = [
+    "fb_reels_total_plays",
+    "blue_reels_play_count",
+    "post_video_social_actions",
+]
+
 REEL_INSIGHTS_METRICS = [
     "fb_reels_total_plays",
     "blue_reels_play_count",
@@ -140,9 +146,53 @@ def _parse_insights_list(data_items: Any) -> dict[str, int]:
     }
 
 
-def _active_insights_metrics() -> list[str]:
-    valid = [m for m in REEL_INSIGHTS_METRICS if m not in _UNSUPPORTED_METRICS]
-    return valid or list(REEL_INSIGHTS_METRICS)
+def _active_insights_metrics(sync_mode: str = "full") -> list[str]:
+    base = FAST_REEL_INSIGHTS_METRICS if sync_mode == "fast" else REEL_INSIGHTS_METRICS
+    valid = [m for m in base if m not in _UNSUPPORTED_METRICS]
+    return valid or list(base)
+
+
+def _parse_reels_list(raw_items: Any, *, nested_ok: bool) -> list[RemoteReelItem]:
+    reels: list[RemoteReelItem] = []
+    if not isinstance(raw_items, list):
+        return reels
+    for item in raw_items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        rid = str(item["id"])
+        likes_total = int(((item.get("likes") or {}).get("summary") or {}).get("total_count") or 0)
+        comments_total = int(
+            ((item.get("comments") or {}).get("summary") or {}).get("total_count") or 0
+        )
+        raw_desc = item.get("description") or item.get("title")
+        length_val = item.get("length")
+
+        reel_item = RemoteReelItem(
+            fb_reel_id=rid,
+            description=str(raw_desc).strip() if raw_desc else None,
+            permalink_url=_normalize_permalink(item.get("permalink_url"), rid),
+            thumbnail_url=_extract_thumbnail(item),
+            length_seconds=float(length_val) if length_val is not None else None,
+            published_at=_parse_meta_datetime(item.get("created_time")),
+            likes=likes_total,
+            comments=comments_total,
+        )
+
+        nested_ins = item.get("video_insights")
+        if nested_ok and isinstance(nested_ins, dict) and isinstance(nested_ins.get("data"), list):
+            ins = _parse_insights_list(nested_ins.get("data"))
+            reel_item.views = max(reel_item.views, ins["views"])
+            reel_item.plays = max(reel_item.plays, ins["plays"])
+            reel_item.replays = max(reel_item.replays, ins["replays"])
+            reel_item.reach = max(reel_item.reach, ins["reach"])
+            reel_item.avg_watch_time_ms = max(reel_item.avg_watch_time_ms, ins["avg_watch_time_ms"])
+            reel_item.shares = max(reel_item.shares, ins["shares"])
+            reel_item.likes = max(reel_item.likes, ins["likes"])
+            reel_item.comments = max(reel_item.comments, ins["comments"])
+            reel_item.insights_loaded = True
+
+        reels.append(reel_item)
+    return reels
 
 
 class MetaAnalyticsClient:
@@ -171,8 +221,8 @@ class MetaAnalyticsClient:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.timeout, connect=8.0),
                 limits=httpx.Limits(
-                    max_connections=6,
-                    max_keepalive_connections=4,
+                    max_connections=24,
+                    max_keepalive_connections=16,
                     keepalive_expiry=30.0,
                 ),
                 **proxy_kwargs,
@@ -263,14 +313,88 @@ class MetaAnalyticsClient:
             fan_count=int(payload.get("fan_count") or 0),
         )
 
+    async def fetch_page_bundle_combined(
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        *,
+        limit: int = 30,
+        sync_mode: str = "fast",
+        include_avatar: bool = False,
+    ) -> tuple[RemotePageStats, list[RemoteReelItem]]:
+        """Fetch Page stats + Reels + nested video_insights in ONE combined Graph API call.
+
+        In `fast` mode, requests only essential metrics (views/plays, followers/fans, likes, comments, shares)
+        and skips heavy fields (`thumbnails`, `length`, `category`, `replays`, `avg_watch_time`).
+        Falls back gracefully to the 2-step flow if a Page does not support nested `video_reels`.
+        """
+        metrics_csv = ",".join(_active_insights_metrics(sync_mode))
+        if sync_mode == "fast":
+            page_fields = "id,name,followers_count,fan_count"
+            if include_avatar:
+                page_fields += ",picture.width(128).height(128){url}"
+            reel_fields = (
+                "id,description,created_time,permalink_url,"
+                "likes.summary(true).limit(0),comments.summary(true).limit(0),"
+                f"video_insights.metric({metrics_csv})"
+            )
+        else:
+            page_fields = "id,name,category,followers_count,fan_count,picture.width(128).height(128){url}"
+            reel_fields = (
+                "id,description,created_time,length,permalink_url,thumbnails,"
+                "likes.summary(true).limit(0),comments.summary(true).limit(0),"
+                f"video_insights.metric({metrics_csv})"
+            )
+
+        combined_fields = f"{page_fields},video_reels.limit({limit}){{{reel_fields}}}"
+        try:
+            payload = await self._get(
+                f"{self.base_url}/{fb_page_id}",
+                page_access_token,
+                params={"fields": combined_fields},
+            )
+            pic = (payload.get("picture") or {}).get("data") or {}
+            stats = RemotePageStats(
+                fb_page_id=str(payload.get("id") or fb_page_id),
+                name=str(payload.get("name") or f"Page {fb_page_id}"),
+                category=payload.get("category"),
+                avatar_url=pic.get("url"),
+                followers_count=int(payload.get("followers_count") or 0),
+                fan_count=int(payload.get("fan_count") or 0),
+            )
+            vr_node = payload.get("video_reels")
+            raw_reels = vr_node.get("data", []) if isinstance(vr_node, dict) else []
+            reels = _parse_reels_list(raw_reels, nested_ok=True)
+            return stats, reels
+        except MetaGraphError as exc:
+            if exc.is_auth_error or is_sync_abort_error(exc):
+                raise
+            # Fallback to 2-step fetch when nested video_reels on the Page node fails
+            stats = await self.fetch_page_basic_stats(page_access_token, fb_page_id)
+            reels = await self.fetch_page_reels(
+                page_access_token, fb_page_id, limit=limit, sync_mode=sync_mode
+            )
+            return stats, reels
+
     async def fetch_page_reels(
-        self, page_access_token: str, fb_page_id: str, limit: int = 30
+        self,
+        page_access_token: str,
+        fb_page_id: str,
+        limit: int = 30,
+        *,
+        sync_mode: str = "full",
     ) -> list[RemoteReelItem]:
-        metrics_csv = ",".join(_active_insights_metrics())
-        base_fields = (
-            "id,description,created_time,length,permalink_url,thumbnails,"
-            "likes.summary(true).limit(0),comments.summary(true).limit(0)"
-        )
+        metrics_csv = ",".join(_active_insights_metrics(sync_mode))
+        if sync_mode == "fast":
+            base_fields = (
+                "id,description,created_time,permalink_url,"
+                "likes.summary(true).limit(0),comments.summary(true).limit(0)"
+            )
+        else:
+            base_fields = (
+                "id,description,created_time,length,permalink_url,thumbnails,"
+                "likes.summary(true).limit(0),comments.summary(true).limit(0)"
+            )
         nested_fields = f"{base_fields},video_insights.metric({metrics_csv})"
 
         nested_ok = False
@@ -303,49 +427,16 @@ class MetaAnalyticsClient:
                     },
                 )
 
-        reels: list[RemoteReelItem] = []
-        for item in payload.get("data", []):
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            rid = str(item["id"])
-            likes_total = int(((item.get("likes") or {}).get("summary") or {}).get("total_count") or 0)
-            comments_total = int(
-                ((item.get("comments") or {}).get("summary") or {}).get("total_count") or 0
-            )
-            raw_desc = item.get("description") or item.get("title")
-            length_val = item.get("length")
-
-            reel_item = RemoteReelItem(
-                fb_reel_id=rid,
-                description=str(raw_desc).strip() if raw_desc else None,
-                permalink_url=_normalize_permalink(item.get("permalink_url"), rid),
-                thumbnail_url=_extract_thumbnail(item),
-                length_seconds=float(length_val) if length_val is not None else None,
-                published_at=_parse_meta_datetime(item.get("created_time")),
-                likes=likes_total,
-                comments=comments_total,
-            )
-
-            nested_ins = item.get("video_insights")
-            if nested_ok and isinstance(nested_ins, dict) and isinstance(nested_ins.get("data"), list):
-                ins = _parse_insights_list(nested_ins.get("data"))
-                reel_item.views = max(reel_item.views, ins["views"])
-                reel_item.plays = max(reel_item.plays, ins["plays"])
-                reel_item.replays = max(reel_item.replays, ins["replays"])
-                reel_item.reach = max(reel_item.reach, ins["reach"])
-                reel_item.avg_watch_time_ms = max(reel_item.avg_watch_time_ms, ins["avg_watch_time_ms"])
-                reel_item.shares = max(reel_item.shares, ins["shares"])
-                reel_item.likes = max(reel_item.likes, ins["likes"])
-                reel_item.comments = max(reel_item.comments, ins["comments"])
-                reel_item.insights_loaded = True
-
-            reels.append(reel_item)
-        return reels
+        return _parse_reels_list(payload.get("data", []), nested_ok=nested_ok)
 
     async def fetch_reel_insights(
-        self, page_access_token: str, fb_reel_id: str
+        self,
+        page_access_token: str,
+        fb_reel_id: str,
+        *,
+        sync_mode: str = "full",
     ) -> dict[str, int]:
-        metrics = _active_insights_metrics()
+        metrics = _active_insights_metrics(sync_mode)
         try:
             payload = await self._get(
                 f"{self.base_url}/{fb_reel_id}/video_insights",

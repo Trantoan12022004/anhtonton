@@ -15,8 +15,12 @@ import type {
   PageGroup,
   PageGroupPayload,
   PageGrowthResponse,
+  PageRefreshExecutePayload,
+  PageRefreshJob,
+  PageRefreshPreviewResponse,
   PageVerifyUnlockResponse,
   SyncJob,
+  SyncModeType,
   TopReelItem,
 } from "./types";
 
@@ -158,10 +162,12 @@ export function updateAnalyticsSettings(
 export function triggerAnalyticsSync(payload?: {
   pageIds?: number[] | null;
   pageGroupId?: number | null;
+  syncMode?: SyncModeType | null;
 }): Promise<SyncJob> {
   return apiPost<SyncJob>("/analytics/sync", {
     page_ids: payload?.pageIds ?? null,
     page_group_id: payload?.pageGroupId ?? null,
+    sync_mode: payload?.syncMode ?? null,
   });
 }
 
@@ -199,4 +205,22 @@ export function bulkDeleteAnalyticsReels(
     reel_ids: reelIds,
     remove_local_if_missing_on_fb: removeLocalIfMissingOnFb,
   });
+}
+
+export function previewRefreshPages(pageIds: number[]): Promise<PageRefreshPreviewResponse> {
+  return apiPost<PageRefreshPreviewResponse>("/analytics/pages/refresh/preview", {
+    page_ids: pageIds,
+  });
+}
+
+export function startRefreshPagesJob(payload: PageRefreshExecutePayload): Promise<PageRefreshJob> {
+  return apiPost<PageRefreshJob>("/analytics/pages/refresh", payload);
+}
+
+export function fetchLatestRefreshJob(): Promise<PageRefreshJob | null> {
+  return apiGet<PageRefreshJob | null>("/analytics/pages/refresh/jobs/latest");
+}
+
+export function cancelRefreshPagesJob(jobId: number): Promise<PageRefreshJob> {
+  return apiPost<PageRefreshJob>(`/analytics/pages/refresh/jobs/${jobId}/cancel`);
 }

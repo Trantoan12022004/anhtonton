@@ -170,10 +170,14 @@ export interface TopReelItem extends ReelItem {
   page_group_color: string | null;
 }
 
+export type SyncModeType = "fast" | "full";
+
 export interface AnalyticsSettings {
   auto_sync_enabled: boolean;
   sync_interval_minutes: number;
   reels_limit_per_page: number;
+  default_sync_mode: SyncModeType;
+  sync_per_token_concurrency: number;
   last_auto_sync_at: string | null;
   next_auto_sync_at: string | null;
 }
@@ -182,12 +186,15 @@ export interface AnalyticsSettingsUpdate {
   auto_sync_enabled?: boolean;
   sync_interval_minutes?: number;
   reels_limit_per_page?: number;
+  default_sync_mode?: SyncModeType;
+  sync_per_token_concurrency?: number;
 }
 
 export interface SyncJob {
   id: number;
   trigger_type: string;
   scope_label: string;
+  sync_mode?: SyncModeType | string;
   status: "pending" | "running" | "completed" | "failed" | string;
   total_pages: number;
   processed_pages: number;
@@ -321,4 +328,81 @@ export interface BulkDeletePostsResponse {
   aborted_by_rate_limit: boolean;
   results: DeletePostItemResult[];
   message: string;
+}
+
+export type PageRefreshPace = "safe" | "ultra_safe";
+
+export interface PageRefreshPreviewPage {
+  page_id: number;
+  fb_page_id: string;
+  page_name: string;
+  avatar_url: string | null;
+  reels_count: number;
+  total_reel_views: number;
+  active_token_count: number;
+  token_names: string[];
+  has_active_autopost: boolean;
+  eligible: boolean;
+  skip_reason: string | null;
+}
+
+export interface PageRefreshPreviewResponse {
+  pages: PageRefreshPreviewPage[];
+  total_pages: number;
+  eligible_pages: number;
+  skipped_pages: number;
+  total_reels_to_delete: number;
+  estimated_seconds_safe: number;
+  estimated_seconds_ultra_safe: number;
+  warnings: string[];
+}
+
+export interface PageRefreshExecutePayload {
+  page_ids: number[];
+  pace_preset: PageRefreshPace;
+  clear_cooldown_lock?: boolean;
+  remove_local_if_missing_on_fb?: boolean;
+  reset_avatar_flag?: boolean;
+  release_content_ownership?: boolean;
+}
+
+export interface PageRefreshItemResult {
+  page_id: number;
+  fb_page_id: string;
+  page_name: string;
+  status: "succeeded" | "partial" | "failed" | "skipped";
+  reels_total: number;
+  reels_deleted: number;
+  reels_failed: number;
+  cooldown_cleared: boolean;
+  avatar_reset: boolean;
+  content_released_count: number;
+  tokens_used: string[];
+  message: string;
+}
+
+export interface PageRefreshJob {
+  id: number;
+  status: "pending" | "running" | "completed" | "partial" | "failed" | "cancelled" | string;
+  pace_preset: PageRefreshPace | string;
+  reset_avatar_flag: boolean;
+  release_content_ownership: boolean;
+  clear_cooldown_lock: boolean;
+  remove_local_if_missing_on_fb: boolean;
+  total_pages: number;
+  processed_pages: number;
+  succeeded_pages: number;
+  failed_pages: number;
+  skipped_pages: number;
+  total_reels: number;
+  deleted_reels: number;
+  failed_reels: number;
+  skipped_reels: number;
+  current_page_name: string | null;
+  current_token_name: string | null;
+  results: PageRefreshItemResult[];
+  error_summary: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
 }

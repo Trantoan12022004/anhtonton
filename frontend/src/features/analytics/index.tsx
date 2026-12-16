@@ -12,6 +12,7 @@ import {
   Lock,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
@@ -20,6 +21,7 @@ import {
   Unlink2,
   Unlock,
   XCircle,
+  Zap,
 } from "lucide-react";
 import {
   assignPagesGroup,
@@ -27,15 +29,18 @@ import {
   bulkUnlockPages,
   cancelAnalyticsSyncJob,
   cancelDetachPagesJob,
+  cancelRefreshPagesJob,
   createPageGroup,
   deletePageGroup,
   fetchAnalyticsPages,
   fetchAnalyticsSettings,
   fetchLatestDetachJob,
+  fetchLatestRefreshJob,
   fetchLatestSyncJob,
   fetchPageGroups,
   lockPageManual,
   startDetachPagesJob,
+  startRefreshPagesJob,
   triggerAnalyticsSync,
   unlockPage,
   updateAnalyticsSettings,
@@ -54,6 +59,8 @@ import { PageDetachModal } from "./components/PageDetachModal";
 import { PageDetailView } from "./components/PageDetailView";
 import { PageGroupModal } from "./components/PageGroupModal";
 import { PageLockModal } from "./components/PageLockModal";
+import { PageRefreshModal } from "./components/PageRefreshModal";
+import { RefreshJobBanner } from "./components/RefreshJobBanner";
 import { PageStatusBadge, formatCompactNumber, openUrlInApp } from "./components/StatusBadge";
 import { TopReelsView } from "./components/TopReelsView";
 import type { PageGroup } from "./types";
@@ -82,6 +89,14 @@ type PageSortKey =
   | "reels_desc"
   | "name_asc";
 
+type PerformancePresetFilter =
+  | "all"
+  | "zero_view_has_reels"
+  | "low_2_reels_zero"
+  | "low_2_reels_50"
+  | "no_reels"
+  | "custom";
+
 export function FanpageAnalyticsModule({
   onNavigateToTokens,
   onOpenTopViewRepost,
@@ -95,6 +110,9 @@ export function FanpageAnalyticsModule({
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [tokenFilter, setTokenFilter] = useState<string>("all");
   const [minViewsFilter, setMinViewsFilter] = useState<number>(0);
+  const [perfFilter, setPerfFilter] = useState<PerformancePresetFilter>("all");
+  const [customMaxReels, setCustomMaxReels] = useState<string>("2");
+  const [customMaxViews, setCustomMaxViews] = useState<string>("0");
   const [pageSortBy, setPageSortBy] = useState<PageSortKey>("views_desc");
   const [search, setSearch] = useState("");
   const [checkedPageIds, setCheckedPageIds] = useState<number[]>([]);
@@ -115,6 +133,8 @@ export function FanpageAnalyticsModule({
   >(null);
   const [detachModalPageIds, setDetachModalPageIds] = useState<number[] | null>(null);
   const [dismissedDetachJobId, setDismissedDetachJobId] = useState<number | null>(null);
+  const [refreshModalPageIds, setRefreshModalPageIds] = useState<number[] | null>(null);
+  const [dismissedRefreshJobId, setDismissedRefreshJobId] = useState<number | null>(null);
 
   const pageGroupsQuery = useQuery({
     queryKey: ["analytics-page-groups"],
@@ -144,6 +164,15 @@ export function FanpageAnalyticsModule({
     },
   });
 
+  const latestRefreshJobQuery = useQuery({
+    queryKey: ["analytics-latest-refresh-job"],
+    queryFn: fetchLatestRefreshJob,
+    refetchInterval: (query) => {
+      const job = query.state.data;
+      return job && (job.status === "pending" || job.status === "running") ? 1500 : 15000;
+    },
+  });
+
   const pagesQuery = useQuery({
     queryKey: ["analytics-pages", groupFilter, statusFilter, search],
     queryFn: () =>
@@ -163,6 +192,7 @@ export function FanpageAnalyticsModule({
     void queryClient.invalidateQueries({ queryKey: ["analytics-top-reels"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-latest-detach-job"] });
+    void queryClient.invalidateQueries({ queryKey: ["analytics-latest-refresh-job"] });
     void queryClient.invalidateQueries({ queryKey: ["analytics-settings"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-tokens"] });
     void queryClient.invalidateQueries({ queryKey: ["fb-pages-overview"] });
@@ -237,6 +267,47 @@ export function FanpageAnalyticsModule({
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
   });
 
+  // Refresh data automatically when a background Page Refresh job finishes
+  const prevRefreshStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const job = latestRefreshJobQuery.data;
+    const cur = job?.status ?? null;
+    if (
+      prevRefreshStatusRef.current &&
+      (prevRefreshStatusRef.current === "running" || prevRefreshStatusRef.current === "pending") &&
+      (cur === "completed" || cur === "partial" || cur === "failed" || cur === "cancelled")
+    ) {
+      setCheckedPageIds([]);
+      invalidateAnalytics();
+      void queryClient.invalidateQueries({ queryKey: ["autopost-targets"] });
+      void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+    }
+    prevRefreshStatusRef.current = cur;
+  }, [latestRefreshJobQuery.data?.status, latestRefreshJobQuery.data?.id]);
+
+  const refreshPagesMutation = useMutation({
+    mutationFn: startRefreshPagesJob,
+    onSuccess: (job) => {
+      setRefreshModalPageIds(null);
+      setDismissedRefreshJobId(null);
+      setBanner({
+        tone: "ok",
+        text: `Đã bắt đầu làm mới ${job.total_pages} Fanpage (${job.total_reels} Reels) chạy ngầm theo nhịp chống spam.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-refresh-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
+  const cancelRefreshMutation = useMutation({
+    mutationFn: cancelRefreshPagesJob,
+    onSuccess: () => {
+      setBanner({ tone: "warn", text: "Đã gửi lệnh dừng khẩn cấp tiến trình Làm mới Page." });
+      void queryClient.invalidateQueries({ queryKey: ["analytics-latest-refresh-job"] });
+    },
+    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+  });
+
   const groupMutation = useMutation({
     mutationFn: (payload: { name: string; description?: string | null; color?: string }) =>
       editingGroup ? updatePageGroup(editingGroup.id, payload) : createPageGroup(payload),
@@ -267,9 +338,10 @@ export function FanpageAnalyticsModule({
   const syncMutation = useMutation({
     mutationFn: triggerAnalyticsSync,
     onSuccess: (job) => {
+      const modeText = job.sync_mode === "full" ? "Quét đầy đủ" : "Quét nhanh";
       setBanner({
         tone: "ok",
-        text: `Đã bắt đầu làm mới số liệu (${job.scope_label} · ${job.total_pages} Page).`,
+        text: `Đã bắt đầu ${modeText} (${job.scope_label} · ${job.total_pages} Page).`,
       });
       void queryClient.invalidateQueries({ queryKey: ["analytics-latest-job"] });
     },
@@ -375,6 +447,8 @@ export function FanpageAnalyticsModule({
   }, [rawPages]);
 
   const pages = useMemo(() => {
+    const parsedMaxReels = Math.max(0, Number(customMaxReels) || 0);
+    const parsedMaxViews = Math.max(0, Number(customMaxViews) || 0);
     let list = rawPages.filter((p) => {
       if (tokenFilter === "no_token") {
         if ((p.linked_tokens?.length ?? 0) > 0) return false;
@@ -383,6 +457,19 @@ export function FanpageAnalyticsModule({
         if (!(p.linked_tokens ?? []).some((t) => t.token_id === tid)) return false;
       }
       if (minViewsFilter > 0 && p.total_reel_views < minViewsFilter) return false;
+      if (perfFilter === "zero_view_has_reels") {
+        if (p.reels_count < 1 || p.total_reel_views > 0) return false;
+      } else if (perfFilter === "low_2_reels_zero") {
+        if (p.reels_count < 1 || p.reels_count > 2 || p.total_reel_views > 0) return false;
+      } else if (perfFilter === "low_2_reels_50") {
+        if (p.reels_count < 1 || p.reels_count > 2 || p.total_reel_views > 50) return false;
+      } else if (perfFilter === "no_reels") {
+        if (p.reels_count !== 0) return false;
+      } else if (perfFilter === "custom") {
+        if (p.reels_count < 1 || p.reels_count > parsedMaxReels || p.total_reel_views > parsedMaxViews) {
+          return false;
+        }
+      }
       return true;
     });
     list = [...list].sort((a, b) => {
@@ -403,7 +490,7 @@ export function FanpageAnalyticsModule({
       }
     });
     return list;
-  }, [rawPages, tokenFilter, minViewsFilter, pageSortBy]);
+  }, [rawPages, tokenFilter, minViewsFilter, perfFilter, customMaxReels, customMaxViews, pageSortBy]);
 
   const selectedPagesForExport = useMemo(() => {
     const checkedSet = new Set(checkedPageIds);
@@ -424,6 +511,16 @@ export function FanpageAnalyticsModule({
     latestDetachJob &&
       (isDetachRunning || latestDetachJob.id !== dismissedDetachJobId) &&
       (isDetachRunning || latestDetachJob.processed_items > 0 || latestDetachJob.error_summary),
+  );
+  const latestRefreshJob = latestRefreshJobQuery.data;
+  const isRefreshRunning = Boolean(
+    latestRefreshJob &&
+      (latestRefreshJob.status === "pending" || latestRefreshJob.status === "running"),
+  );
+  const showRefreshBanner = Boolean(
+    latestRefreshJob &&
+      (isRefreshRunning || latestRefreshJob.id !== dismissedRefreshJobId) &&
+      (isRefreshRunning || latestRefreshJob.processed_pages > 0 || latestRefreshJob.error_summary),
   );
 
   const visibleIds = useMemo(() => pages.map((p) => p.id), [pages]);
@@ -558,13 +655,27 @@ export function FanpageAnalyticsModule({
           <button
             type="button"
             disabled={isJobRunning || syncMutation.isPending}
-            onClick={() => syncMutation.mutate({})}
+            onClick={() => syncMutation.mutate({ syncMode: "fast" })}
+            title="Quét nhanh: 1 API/Page + song song nhiều Token (Views, Followers, Likes, Comments, Shares)"
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >
-            <RefreshCw
-              className={`h-4 w-4 ${isJobRunning || syncMutation.isPending ? "animate-spin" : ""}`}
+            <Zap
+              className={`h-4 w-4 ${isJobRunning || syncMutation.isPending ? "animate-pulse" : ""}`}
             />
-            {isJobRunning ? "Đang đồng bộ..." : "Làm mới tất cả"}
+            {isJobRunning ? "Đang đồng bộ..." : "Quét nhanh tất cả"}
+          </button>
+
+          <button
+            type="button"
+            disabled={isJobRunning || syncMutation.isPending}
+            onClick={() => syncMutation.mutate({ syncMode: "full" })}
+            title="Quét đầy đủ: lấy thêm Watch Time, Replays, Thumbnail và lưu snapshot biểu đồ 24h"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isJobRunning || syncMutation.isPending ? "animate-spin" : ""}`}
+            />
+            Quét đầy đủ
           </button>
         </div>
       </div>
@@ -583,7 +694,8 @@ export function FanpageAnalyticsModule({
               <Clock className="h-3.5 w-3.5" />
               {isJobRunning ? (
                 <span>
-                  Đang đồng bộ ({latestJob.scope_label}):{" "}
+                  Đang {latestJob.sync_mode === "full" ? "quét đầy đủ" : "quét nhanh"} (
+                  {latestJob.scope_label}):{" "}
                   <strong>
                     {latestJob.processed_pages}/{latestJob.total_pages}
                   </strong>{" "}
@@ -592,7 +704,8 @@ export function FanpageAnalyticsModule({
                 </span>
               ) : (
                 <span>
-                  Lần đồng bộ gần nhất ({latestJob.scope_label}): {latestJob.succeeded_pages} OK ·{" "}
+                  Lần {latestJob.sync_mode === "full" ? "quét đầy đủ" : "quét nhanh"} gần nhất (
+                  {latestJob.scope_label}): {latestJob.succeeded_pages} OK ·{" "}
                   {latestJob.failed_pages} lỗi · {latestJob.skipped_pages} bỏ qua (khóa)
                 </span>
               )}
@@ -640,6 +753,16 @@ export function FanpageAnalyticsModule({
           isCancelling={cancelDetachMutation.isPending}
           onCancel={(jobId) => cancelDetachMutation.mutate(jobId)}
           onDismiss={(jobId) => setDismissedDetachJobId(jobId)}
+        />
+      )}
+
+      {/* Live Page Refresh Job Progress Bar */}
+      {showRefreshBanner && latestRefreshJob && (
+        <RefreshJobBanner
+          job={latestRefreshJob}
+          isCancelling={cancelRefreshMutation.isPending}
+          onCancel={(jobId) => cancelRefreshMutation.mutate(jobId)}
+          onDismiss={(jobId) => setDismissedRefreshJobId(jobId)}
         />
       )}
 
@@ -899,6 +1022,47 @@ export function FanpageAnalyticsModule({
                   </select>
 
                   <select
+                    value={perfFilter}
+                    onChange={(e) => setPerfFilter(e.target.value as PerformancePresetFilter)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none ${
+                      perfFilter !== "all"
+                        ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
+                        : "border-zinc-700 bg-zinc-950 text-zinc-200"
+                    }`}
+                    title="Lọc nhanh Page 0 view / ít view để làm mới hàng loạt"
+                  >
+                    <option value="all">Lọc Page cần làm mới: Tất cả</option>
+                    <option value="low_2_reels_zero">≤ 2 bài &amp; 0 view (Làm mới nhanh)</option>
+                    <option value="zero_view_has_reels">Có bài (≥1) nhưng 0 view</option>
+                    <option value="low_2_reels_50">≤ 2 bài &amp; ≤ 50 view</option>
+                    <option value="no_reels">Page trống (0 bài Reels)</option>
+                    <option value="custom">Tùy chỉnh (Số bài ≤ X &amp; View ≤ Y)</option>
+                  </select>
+
+                  {perfFilter === "custom" && (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-950/20 px-2 py-1 text-[11px] text-amber-200">
+                      <span>Bài ≤</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={customMaxReels}
+                        onChange={(e) => setCustomMaxReels(e.target.value)}
+                        className="w-12 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs text-white focus:border-amber-400 focus:outline-none"
+                      />
+                      <span>View ≤</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000000}
+                        value={customMaxViews}
+                        onChange={(e) => setCustomMaxViews(e.target.value)}
+                        className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-xs text-white focus:border-amber-400 focus:outline-none"
+                      />
+                    </div>
+                  )}
+
+                  <select
                     value={String(minViewsFilter)}
                     onChange={(e) => setMinViewsFilter(Number(e.target.value) || 0)}
                     className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
@@ -990,12 +1154,38 @@ export function FanpageAnalyticsModule({
 
                     <button
                       type="button"
-                      onClick={() => syncMutation.mutate({ pageIds: checkedPageIds })}
+                      onClick={() => syncMutation.mutate({ pageIds: checkedPageIds, syncMode: "fast" })}
                       disabled={isJobRunning}
                       className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      title="Quét nhanh thông số quan trọng cho các Page đang chọn"
+                    >
+                      <Zap className="h-3 w-3" />
+                      Quét nhanh đã chọn
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => syncMutation.mutate({ pageIds: checkedPageIds, syncMode: "full" })}
+                      disabled={isJobRunning}
+                      className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                      title="Quét đầy đủ kèm snapshot biểu đồ 24h & Watch Time"
                     >
                       <RefreshCw className="h-3 w-3" />
-                      Làm mới đã chọn
+                      Quét đầy đủ
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isRefreshRunning}
+                      onClick={() => {
+                        refreshPagesMutation.reset();
+                        setRefreshModalPageIds(checkedPageIds);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-600/90 px-2.5 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                      title="Xóa toàn bộ Reels trên Facebook của các Page đã chọn theo nhịp an toàn để đăng lại từ đầu"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Làm mới Page (Xóa Reels) ({checkedPageIds.length})
                     </button>
 
                     <button
@@ -1349,6 +1539,16 @@ export function FanpageAnalyticsModule({
           onClose={() => setDetachModalPageIds(null)}
           onNavigateToTokens={onNavigateToTokens}
           onConfirm={(payload) => detachMutation.mutate(payload)}
+        />
+      )}
+
+      {refreshModalPageIds && (
+        <PageRefreshModal
+          pageIds={refreshModalPageIds}
+          isSubmitting={refreshPagesMutation.isPending}
+          error={refreshPagesMutation.error?.message ?? null}
+          onClose={() => setRefreshModalPageIds(null)}
+          onSubmit={(payload) => refreshPagesMutation.mutate(payload)}
         />
       )}
 

@@ -147,6 +147,9 @@ class AnalyticsSettings(Base):
     auto_sync_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     sync_interval_minutes: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     reels_limit_per_page: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    # "fast" (combined 1-call essential metrics) | "full" (all metrics + snapshots)
+    default_sync_mode: Mapped[str] = mapped_column(String(16), default="fast", nullable=False)
+    sync_per_token_concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     last_auto_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
@@ -159,6 +162,7 @@ class AnalyticsSyncJob(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     trigger_type: Mapped[str] = mapped_column(String(20), default="manual", nullable=False)
     scope_label: Mapped[str] = mapped_column(String(200), default="Tất cả Fanpage", nullable=False)
+    sync_mode: Mapped[str] = mapped_column(String(16), default="fast", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     total_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     processed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -166,6 +170,39 @@ class AnalyticsSyncJob(Base):
     failed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     skipped_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     current_page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FbPageRefreshJob(Base):
+    __tablename__ = "fb_page_refresh_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # pending | running | completed | partial | failed | cancelled
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    # safe | ultra_safe
+    pace_preset: Mapped[str] = mapped_column(String(24), default="safe", nullable=False)
+    reset_avatar_flag: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    release_content_ownership: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    clear_cooldown_lock: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    remove_local_if_missing_on_fb: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    total_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    total_reels: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    deleted_reels: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_reels: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_reels: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    current_page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_token_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    results_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

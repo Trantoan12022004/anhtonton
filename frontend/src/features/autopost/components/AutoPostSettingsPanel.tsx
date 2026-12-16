@@ -10,7 +10,9 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
+  Repeat,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -20,7 +22,12 @@ import {
   Zap,
 } from "lucide-react";
 import { fetchAutoPostSettings, testAutoPostProxy, updateAutoPostSettings } from "../api";
-import type { AutoPostProxyTestResponse, AvatarCropMode, CommentMode } from "../types";
+import type {
+  AutoPostProxyTestResponse,
+  AvatarCropMode,
+  CommentMode,
+  TokenDistributionMode,
+} from "../types";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -40,6 +47,9 @@ export function AutoPostSettingsPanel() {
   const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
   const [commentDelayMax, setCommentDelayMax] = useState<string>("60");
   const [maxPostsPerHour, setMaxPostsPerHour] = useState<string>("8");
+  const [tokenDistributionMode, setTokenDistributionMode] =
+    useState<TokenDistributionMode>("round_robin");
+  const [error368Threshold, setError368Threshold] = useState<number>(2);
   const [autoSetAvatar, setAutoSetAvatar] = useState<boolean>(true);
   const [avatarCropMode, setAvatarCropMode] = useState<AvatarCropMode>("square_center");
   const [avatarDelayMin, setAvatarDelayMin] = useState<string>("30");
@@ -63,6 +73,8 @@ export function AutoPostSettingsPanel() {
     setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
     setCommentDelayMax(String(s.comment_delay_max_seconds ?? 60));
     setMaxPostsPerHour(String(s.max_posts_per_token_per_hour ?? 8));
+    setTokenDistributionMode(s.token_distribution_mode ?? "round_robin");
+    setError368Threshold(s.error_368_token_lock_threshold ?? 2);
     setAutoSetAvatar(s.auto_set_avatar_on_first_post ?? true);
     setAvatarCropMode(s.avatar_crop_mode ?? "square_center");
     setAvatarDelayMin(String(s.avatar_delay_min_seconds ?? 30));
@@ -84,6 +96,8 @@ export function AutoPostSettingsPanel() {
         comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
         comment_delay_max_seconds: Math.max(0, Math.min(1800, Number(commentDelayMax) || 0)),
         max_posts_per_token_per_hour: Math.max(0, Math.min(60, Number(maxPostsPerHour) || 0)),
+        token_distribution_mode: tokenDistributionMode,
+        error_368_token_lock_threshold: Math.max(1, Math.min(5, error368Threshold)),
         auto_set_avatar_on_first_post: autoSetAvatar,
         avatar_crop_mode: avatarCropMode,
         avatar_delay_min_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMin) || 0)),
@@ -522,11 +536,129 @@ export function AutoPostSettingsPanel() {
           )}
         </div>
 
-        {/* Phase 1 Publish Delay & Hourly Cap */}
+        {/* Phase 1 Publish Delay, Multi-Token Distribution & #368 Guard */}
         <div className="space-y-4 rounded-xl border border-emerald-500/20 bg-emerald-950/10 p-4">
-          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-            <ShieldCheck className="h-4 w-4" />
-            Tốc độ an toàn &amp; Giới hạn theo Token (Chống hạn chế BM)
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+              <ShieldCheck className="h-4 w-4" />
+              Tốc độ an toàn, Chia tải đa Token &amp; Chống khóa oan #368
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDelayMin("60");
+                  setDelayMax("120");
+                  setCommentDelayMin("30");
+                  setCommentDelayMax("60");
+                  setMaxPostsPerHour("8");
+                  setTokenDistributionMode("round_robin");
+                  setError368Threshold(2);
+                }}
+                className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
+              >
+                Preset: Siêu an toàn
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDelayMin("45");
+                  setDelayMax("90");
+                  setCommentDelayMin("25");
+                  setCommentDelayMax("50");
+                  setMaxPostsPerHour("15");
+                  setTokenDistributionMode("round_robin");
+                  setError368Threshold(2);
+                }}
+                className="rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+              >
+                Preset: An toàn chuẩn (Khuyên dùng)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDelayMin("30");
+                  setDelayMax("55");
+                  setCommentDelayMin("15");
+                  setCommentDelayMax("35");
+                  setMaxPostsPerHour("20");
+                  setTokenDistributionMode("round_robin");
+                  setError368Threshold(2);
+                }}
+                className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+              >
+                Preset: Cân bằng (≥2 Token)
+              </button>
+            </div>
+          </div>
+
+          {/* Multi-Token Distribution Strategy */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+              <Repeat className="h-3.5 w-3.5 text-emerald-400" />
+              Chiến lược phân bổ khi nhiều Token cùng quản lý 1 nhóm Page
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setTokenDistributionMode("round_robin")}
+                className={`rounded-lg border p-3 text-left transition ${
+                  tokenDistributionMode === "round_robin"
+                    ? "border-emerald-500 bg-emerald-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span>Chia tải xen kẽ (Round-Robin)</span>
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                    Khuyên dùng
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  Tự rải đều 50/50 giữa các Token sống (VD: 25/25 thay vì dồn 50 vào 1 Token) và tự nhảy sang Token rảnh khi 1 Token chạm giới hạn giờ.
+                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTokenDistributionMode("priority_failover")}
+                className={`rounded-lg border p-3 text-left transition ${
+                  tokenDistributionMode === "priority_failover"
+                    ? "border-indigo-500 bg-indigo-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="text-xs font-semibold">Ưu tiên Chính → Dự phòng</div>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  Dùng Token ưu tiên #1 trước; chỉ chuyển sang Token #2/#3 khi Token chính lỗi hoặc chạm giới hạn giờ.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          {/* #368 Page vs Token isolation threshold */}
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+              Cơ chế xử lý lỗi Meta #368 (Phân biệt lỗi cấp Page vs cấp Token)
+            </label>
+            <select
+              value={error368Threshold}
+              onChange={(e) => setError368Threshold(Number(e.target.value) || 2)}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-indigo-500"
+            >
+              <option value={2}>
+                Thông minh (Khuyên dùng) — Xác minh bằng Token dự phòng / Khóa riêng Page lần #1, chỉ khóa Token nếu 2 Page liên tiếp dính #368
+              </option>
+              <option value={3}>
+                Mềm — Chỉ khóa Token nếu 3 Page khác nhau liên tiếp dính #368
+              </option>
+              <option value={1}>
+                Nghiêm ngặt — Gặp #368 lần đầu là khóa ngay toàn bộ Token
+              </option>
+            </select>
+            <p className="text-[11px] text-zinc-500">
+              Chế độ <strong>Thông minh</strong> giúp tránh tình huống 1 Page lỗi nội dung/link kéo khóa oan cả Token quản lý 50 Page khác.
+            </p>
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
