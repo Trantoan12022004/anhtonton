@@ -29,6 +29,12 @@ class AutoPostSettings(Base):
     comment_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     comment_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     max_posts_per_token_per_hour: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
+    # "round_robin" | "priority_failover"
+    token_distribution_mode: Mapped[str] = mapped_column(
+        String(24), default="round_robin", nullable=False
+    )
+    # Number of distinct pages hitting Meta #368 consecutively on the same token before locking the token
+    error_368_token_lock_threshold: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     auto_set_avatar_on_first_post: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     # "square_center" (720x720 center crop) | "original_frame" (raw 9:16 preview frame)
     avatar_crop_mode: Mapped[str] = mapped_column(String(32), default="square_center", nullable=False)

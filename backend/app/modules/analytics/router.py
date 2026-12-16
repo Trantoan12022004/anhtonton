@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.modules.analytics import detach_service, post_delete_service, service
+from app.modules.analytics import detach_service, page_refresh_service, post_delete_service, service
 from app.modules.analytics.graph_analytics import MetaAnalyticsClient, get_analytics_client
 from app.modules.analytics.scheduler import analytics_scheduler
 from app.modules.analytics.schemas import (
@@ -27,6 +27,10 @@ from app.modules.analytics.schemas import (
     PageGroupUpdate,
     PageGrowthResponse,
     PageLockRequest,
+    PageRefreshExecuteRequest,
+    PageRefreshJobOut,
+    PageRefreshPreviewRequest,
+    PageRefreshPreviewResponse,
     PageVerifyUnlockResponse,
     SyncJobOut,
     SyncTriggerRequest,
@@ -177,6 +181,64 @@ def post_cancel_detach_job(job_id: int, db: Session = Depends(get_db)) -> PageDe
     return detach_service.cancel_detach_job(db, job_id)
 
 
+# --- Safe Bulk Page Refresh (Delete All Reels + Reset State) ---
+
+
+@router.post("/pages/refresh/preview", response_model=PageRefreshPreviewResponse)
+def post_refresh_pages_preview(
+    payload: PageRefreshPreviewRequest, db: Session = Depends(get_db)
+) -> PageRefreshPreviewResponse:
+    return page_refresh_service.build_refresh_preview(db, payload.page_ids)
+
+
+@router.post("/pages/refresh", response_model=PageRefreshJobOut, status_code=status.HTTP_202_ACCEPTED)
+async def post_refresh_pages(
+    payload: PageRefreshExecuteRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    graph_client: MetaGraphClient = Depends(get_graph_client),
+) -> PageRefreshJobOut:
+    job, target_page_ids = page_refresh_service.create_refresh_job(db, payload)
+    job_id = job.id
+
+    if inline:
+        from sqlalchemy.orm import sessionmaker
+
+        inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
+        await page_refresh_service.run_refresh_job_by_id(
+            job_id,
+            target_page_ids,
+            graph_client,
+            session_factory=inline_factory,
+            skip_delays=True,
+        )
+        db.expire_all()
+        return page_refresh_service.get_refresh_job(db, job_id)
+
+    task = asyncio.create_task(
+        page_refresh_service.run_refresh_job_by_id(job_id, target_page_ids, graph_client)
+    )
+    page_refresh_service.register_refresh_task(job_id, task)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return page_refresh_service.get_refresh_job(db, job_id)
+
+
+@router.get("/pages/refresh/jobs/latest", response_model=PageRefreshJobOut | None)
+def get_latest_refresh_job(db: Session = Depends(get_db)) -> PageRefreshJobOut | None:
+    return page_refresh_service.get_latest_refresh_job(db)
+
+
+@router.get("/pages/refresh/jobs/{job_id}", response_model=PageRefreshJobOut)
+def get_refresh_job(job_id: int, db: Session = Depends(get_db)) -> PageRefreshJobOut:
+    return page_refresh_service.get_refresh_job(db, job_id)
+
+
+@router.post("/pages/refresh/jobs/{job_id}/cancel", response_model=PageRefreshJobOut)
+def post_cancel_refresh_job(job_id: int, db: Session = Depends(get_db)) -> PageRefreshJobOut:
+    return page_refresh_service.cancel_refresh_job(db, job_id)
+
+
 @router.get("/pages/{page_id}", response_model=PageDetailOut)
 def get_page_detail(page_id: int, db: Session = Depends(get_db)) -> PageDetailOut:
     return service.get_page_detail(db, page_id)
@@ -284,6 +346,7 @@ async def post_sync(
         trigger_type="manual",
         page_ids=payload.page_ids,
         page_group_id=payload.page_group_id,
+        sync_mode=payload.sync_mode,
     )
     job_id = job.id
     session_factory = db.get_bind()

@@ -11,7 +11,9 @@ from typing import Any
 
 # Meta error codes that indicate rate limits or spam/action blocks -> must trip circuit breaker immediately.
 # Includes BUC Page/Account rate-limit codes (80000, 80001, 80003).
-CIRCUIT_BREAKER_ERROR_CODES: frozenset[int] = frozenset({368, 4, 17, 32, 613, 80000, 80001, 80003})
+RATE_LIMIT_BREAKER_CODES: frozenset[int] = frozenset({4, 17, 32, 613, 80000, 80001, 80003})
+ACTION_BLOCK_ERROR_CODES: frozenset[int] = frozenset({368})
+CIRCUIT_BREAKER_ERROR_CODES: frozenset[int] = RATE_LIMIT_BREAKER_CODES | ACTION_BLOCK_ERROR_CODES
 
 # Auth/session/app-deleted fatal errors that should immediately abort bulk sync/publish runs.
 AUTH_FATAL_ERROR_CODES: frozenset[int] = frozenset({190, 102, 463, 467})
@@ -161,6 +163,15 @@ def parse_usage_headers(headers: Mapping[str, str] | None) -> UsageSnapshot:
         estimated_wait_seconds=best_wait,
         source_header=best_source,
     )
+
+
+def is_action_block_368(exc: Any) -> bool:
+    """Return True if a MetaGraphError is specifically Meta #368 (spam / limited access block)."""
+    code = getattr(exc, "code", None)
+    if code in ACTION_BLOCK_ERROR_CODES:
+        return True
+    msg = str(getattr(exc, "message", None) or exc or "").lower()
+    return "#368" in msg or "for security reasons, your account has limited access" in msg
 
 
 def is_circuit_breaker_error(exc: Any) -> bool:
@@ -324,8 +335,14 @@ def inspect_response_usage(
     return state
 
 
-def record_meta_error(token: str, exc: Any) -> None:
-    """Trip the token circuit breaker when Meta returns #368 / rate-limit errors."""
+def record_meta_error(token: str, exc: Any, *, trip_on_368: bool = True) -> None:
+    """Trip the token circuit breaker when Meta returns #368 / rate-limit errors.
+
+    When `trip_on_368=False`, Meta #368 is deferred so the campaign runner can distinguish
+    page/content-level #368 from true token-level #368 before locking the whole token.
+    """
+    if not trip_on_368 and is_action_block_368(exc):
+        return
     if is_circuit_breaker_error(exc):
         reason = getattr(exc, "format_short", None)
         msg = reason() if callable(reason) else str(exc)

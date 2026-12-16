@@ -85,6 +85,17 @@ def _get_or_create_page_state(db: Session, page_id: int) -> FbPageState:
 MIN_SYNC_INTERVAL_MINUTES = 60
 
 
+def _normalize_sync_mode(value: str | None) -> str:
+    return "full" if (value or "").strip().lower() == "full" else "fast"
+
+
+def _clamp_per_token_concurrency(value: int | None) -> int:
+    try:
+        return max(1, min(4, int(value if value is not None else 2)))
+    except (TypeError, ValueError):
+        return 2
+
+
 def get_or_create_settings(db: Session) -> AnalyticsSettings:
     settings = db.execute(select(AnalyticsSettings).where(AnalyticsSettings.id == 1)).scalar_one_or_none()
     if settings is None:
@@ -93,6 +104,8 @@ def get_or_create_settings(db: Session) -> AnalyticsSettings:
             auto_sync_enabled=True,
             sync_interval_minutes=MIN_SYNC_INTERVAL_MINUTES,
             reels_limit_per_page=30,
+            default_sync_mode="fast",
+            sync_per_token_concurrency=2,
         )
         db.add(settings)
         db.commit()
@@ -1006,9 +1019,12 @@ def list_top_reels(
 
 _active_sync_tasks: dict[int, asyncio.Task] = {}
 SYNC_PAGE_CONCURRENCY = 2
-REEL_INSIGHTS_CONCURRENCY = 1
-SYNC_REQUEST_DELAY_MIN = 0.5
-SYNC_REQUEST_DELAY_MAX = 1.5
+SYNC_MAX_GLOBAL_CONCURRENCY = 16
+REEL_INSIGHTS_CONCURRENCY = 2
+SYNC_REQUEST_DELAY_MIN = 0.45
+SYNC_REQUEST_DELAY_MAX = 0.90
+FAST_SYNC_REQUEST_DELAY_MIN = 0.15
+FAST_SYNC_REQUEST_DELAY_MAX = 0.35
 STALE_ORPHAN_GRACE_SECONDS = 15
 
 
@@ -1113,26 +1129,60 @@ def _recompute_viral_flags(reels: list[FbReel]) -> int:
 
 async def _fetch_remote_page_bundle(
     fb_page_id: str,
-    page_tokens: list[str],
+    page_tokens: list[tuple[int, str]] | list[str],
     analytics_client: MetaAnalyticsClient,
     reels_limit: int,
     *,
+    sync_mode: str = "fast",
+    include_avatar: bool = False,
+    aborted_token_ids: set[int] | None = None,
     skip_delays: bool = False,
 ) -> tuple[bool, Any, list[Any], str | None, bool]:
-    """Fetch page stats + reels (+ paced insights fallback) with zero DB lock held."""
-    if not page_tokens:
+    """Fetch page stats + reels (+ paced insights fallback) with zero DB lock held.
+
+    Uses single combined Graph API call (`fetch_page_bundle_combined`) when supported by the client,
+    cutting Meta API round-trips in half and isolating rate-limit aborts per token.
+    """
+    normalized_tokens: list[tuple[int | None, str]] = []
+    for entry in page_tokens:
+        if isinstance(entry, tuple):
+            normalized_tokens.append((int(entry[0]), str(entry[1])))
+        else:
+            normalized_tokens.append((None, str(entry)))
+
+    if not normalized_tokens:
         return False, None, [], "SKIPPED_NO_ACTIVE_TOKEN", False
 
+    mode = _normalize_sync_mode(sync_mode)
+    d_min = FAST_SYNC_REQUEST_DELAY_MIN if mode == "fast" else SYNC_REQUEST_DELAY_MIN
+    d_max = FAST_SYNC_REQUEST_DELAY_MAX if mode == "fast" else SYNC_REQUEST_DELAY_MAX
+    combined_fn = getattr(analytics_client, "fetch_page_bundle_combined", None)
+    use_combined = callable(combined_fn)
+
     last_exc: Exception | None = None
-    for page_token in page_tokens:
+    saw_abort_error = False
+    tried_any = False
+
+    for tok_id, page_token in normalized_tokens:
+        if tok_id is not None and aborted_token_ids is not None and tok_id in aborted_token_ids:
+            continue
+        tried_any = True
         try:
-            # Paced sequential calls to avoid Meta burst spikes
-            stats = await analytics_client.fetch_page_basic_stats(page_token, fb_page_id)
-            if not skip_delays:
-                await asyncio.sleep(random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX))
-            remote_reels = await analytics_client.fetch_page_reels(
-                page_token, fb_page_id, limit=reels_limit
-            )
+            if use_combined:
+                stats, remote_reels = await combined_fn(
+                    page_token,
+                    fb_page_id,
+                    limit=reels_limit,
+                    sync_mode=mode,
+                    include_avatar=include_avatar,
+                )
+            else:
+                stats = await analytics_client.fetch_page_basic_stats(page_token, fb_page_id)
+                if not skip_delays:
+                    await asyncio.sleep(random.uniform(d_min, d_max))
+                remote_reels = await analytics_client.fetch_page_reels(
+                    page_token, fb_page_id, limit=reels_limit
+                )
 
             # Only call per-reel /video_insights for reels where nested insights were unavailable
             missing_insights = [r for r in remote_reels if not getattr(r, "insights_loaded", False)]
@@ -1142,13 +1192,16 @@ async def _fetch_remote_page_bundle(
                 async def _enrich(idx: int, r_item: Any) -> None:
                     async with sem:
                         if idx > 0 and not skip_delays:
-                            await asyncio.sleep(
-                                random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX)
-                            )
+                            await asyncio.sleep(random.uniform(d_min, d_max))
                         try:
-                            ins = await analytics_client.fetch_reel_insights(
-                                page_token, r_item.fb_reel_id
-                            )
+                            if use_combined:
+                                ins = await analytics_client.fetch_reel_insights(
+                                    page_token, r_item.fb_reel_id, sync_mode=mode
+                                )
+                            else:
+                                ins = await analytics_client.fetch_reel_insights(
+                                    page_token, r_item.fb_reel_id
+                                )
                             r_item.views = max(r_item.views, ins["views"])
                             r_item.plays = max(r_item.plays, ins["plays"])
                             r_item.replays = max(r_item.replays, ins["replays"])
@@ -1169,11 +1222,17 @@ async def _fetch_remote_page_bundle(
         except MetaGraphError as exc:
             last_exc = exc
             if is_sync_abort_error(exc):
-                return False, None, [], exc.format_short(), True
+                saw_abort_error = True
+                if tok_id is not None and aborted_token_ids is not None:
+                    aborted_token_ids.add(tok_id)
+                # Try next backup token for this Page if available; only abort if none left
+                continue
             continue
 
+    if not tried_any:
+        return False, None, [], "Tất cả Token quản lý Page này đang bị tạm dừng do giới hạn tốc độ Meta.", True
     err_text = last_exc.format_short() if isinstance(last_exc, MetaGraphError) else str(last_exc)
-    return False, None, [], err_text, False
+    return False, None, [], err_text, saw_abort_error
 
 
 def _persist_page_sync_success(
@@ -1182,11 +1241,18 @@ def _persist_page_sync_success(
     stats: Any,
     remote_reels: list[Any],
     now: datetime,
+    *,
+    sync_mode: str = "full",
 ) -> None:
+    mode = _normalize_sync_mode(sync_mode)
+    is_full = mode == "full"
+
     state = _get_or_create_page_state(db, page.id)
     page.name = stats.name
-    page.category = stats.category
-    page.avatar_url = stats.avatar_url
+    if stats.category is not None or is_full:
+        page.category = stats.category
+    if stats.avatar_url is not None or is_full:
+        page.avatar_url = stats.avatar_url
     page.followers_count = stats.followers_count
     page.fan_count = stats.fan_count
 
@@ -1207,80 +1273,86 @@ def _persist_page_sync_success(
 
         reel.description = item.description
         reel.permalink_url = item.permalink_url
-        reel.thumbnail_url = item.thumbnail_url
-        reel.length_seconds = item.length_seconds
+        if item.thumbnail_url is not None or is_full:
+            reel.thumbnail_url = item.thumbnail_url
+        if item.length_seconds is not None or is_full:
+            reel.length_seconds = item.length_seconds
         reel.published_at = item.published_at
         reel.views = item.views
         reel.plays = item.plays
-        reel.replays = item.replays
-        reel.reach = item.reach
+        if is_full:
+            reel.replays = item.replays
+            reel.reach = item.reach
+            reel.avg_watch_time_ms = item.avg_watch_time_ms
         reel.likes = item.likes
         reel.comments = item.comments
         reel.shares = item.shares
-        reel.avg_watch_time_ms = item.avg_watch_time_ms
 
         total_eng = item.likes + item.comments + item.shares
-        denom = max(item.reach, item.views)
+        denom = max(reel.reach, item.views)
         reel.engagement_rate = (total_eng / denom * 100.0) if denom > 0 else 0.0
         reel.views_delta_last = max(0, item.views - prev_views) if prev_views is not None else 0
-
-        oldest_24h = (
-            db.execute(
-                select(FbReelSnapshot)
-                .where(
-                    FbReelSnapshot.reel_id == reel.id,
-                    FbReelSnapshot.captured_at >= cutoff_24h,
-                )
-                .order_by(FbReelSnapshot.captured_at.asc())
-                .limit(1)
-            )
-            .scalars()
-            .first()
-        )
-        if oldest_24h is not None:
-            reel.views_delta_24h = max(0, item.views - oldest_24h.views)
-        else:
-            reel.views_delta_24h = reel.views_delta_last
-
         reel.last_synced_at = now
-        db.add(
-            FbReelSnapshot(
-                reel_id=reel.id,
-                captured_at=now,
-                views=reel.views,
-                plays=reel.plays,
-                reach=reel.reach,
-                likes=reel.likes,
-                comments=reel.comments,
-                shares=reel.shares,
-                avg_watch_time_ms=reel.avg_watch_time_ms,
+
+        if is_full:
+            oldest_24h = (
+                db.execute(
+                    select(FbReelSnapshot)
+                    .where(
+                        FbReelSnapshot.reel_id == reel.id,
+                        FbReelSnapshot.captured_at >= cutoff_24h,
+                    )
+                    .order_by(FbReelSnapshot.captured_at.asc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
             )
-        )
+            if oldest_24h is not None:
+                reel.views_delta_24h = max(0, item.views - oldest_24h.views)
+            else:
+                reel.views_delta_24h = reel.views_delta_last
+
+            db.add(
+                FbReelSnapshot(
+                    reel_id=reel.id,
+                    captured_at=now,
+                    views=reel.views,
+                    plays=reel.plays,
+                    reach=reel.reach,
+                    likes=reel.likes,
+                    comments=reel.comments,
+                    shares=reel.shares,
+                    avg_watch_time_ms=reel.avg_watch_time_ms,
+                )
+            )
 
     all_page_reels = (
         db.execute(select(FbReel).where(FbReel.page_id == page.id)).scalars().all()
     )
-    viral_count = _recompute_viral_flags(list(all_page_reels))
+    if is_full:
+        viral_count = _recompute_viral_flags(list(all_page_reels))
+        state.views_delta_24h = sum(r.views_delta_24h for r in all_page_reels)
+        state.viral_reels_count = viral_count
 
     state.reels_count = len(all_page_reels)
     state.total_reel_views = sum(r.views for r in all_page_reels)
     state.total_reel_engagements = sum(r.likes + r.comments + r.shares for r in all_page_reels)
-    state.views_delta_24h = sum(r.views_delta_24h for r in all_page_reels)
-    state.viral_reels_count = viral_count
     state.last_synced_at = now
     state.last_error = None
 
-    db.add(
-        FbPageSnapshot(
-            page_id=page.id,
-            captured_at=now,
-            followers_count=page.followers_count,
-            fan_count=page.fan_count,
-            reels_count=state.reels_count,
-            total_reel_views=state.total_reel_views,
-            total_reel_engagements=state.total_reel_engagements,
+    if is_full:
+        db.add(
+            FbPageSnapshot(
+                page_id=page.id,
+                captured_at=now,
+                followers_count=page.followers_count,
+                fan_count=page.fan_count,
+                reels_count=state.reels_count,
+                total_reel_views=state.total_reel_views,
+                total_reel_engagements=state.total_reel_engagements,
+            )
         )
-    )
     db.commit()
 
 
@@ -1311,6 +1383,7 @@ def _serialize_sync_job(job: AnalyticsSyncJob) -> SyncJobOut:
         id=job.id,
         trigger_type=job.trigger_type,
         scope_label=job.scope_label,
+        sync_mode=_normalize_sync_mode(getattr(job, "sync_mode", None)),
         status=job.status,
         total_pages=job.total_pages,
         processed_pages=job.processed_pages,
@@ -1340,6 +1413,13 @@ async def run_sync_job_by_id(
                 return
             settings = get_or_create_settings(db)
             reels_limit = settings.reels_limit_per_page
+            sync_mode = _normalize_sync_mode(
+                getattr(job, "sync_mode", None) or getattr(settings, "default_sync_mode", None)
+            )
+            per_token_conc = _clamp_per_token_concurrency(
+                getattr(settings, "sync_per_token_concurrency", 2)
+            )
+            job.sync_mode = sync_mode
             job.status = "running"
             job.started_at = _utcnow()
             job.total_pages = len(target_page_ids)
@@ -1360,29 +1440,64 @@ async def run_sync_job_by_id(
                 .all()
             )
             page_map = {p.id: p for p in pages}
-            work_specs: list[tuple[int, str | None, str | None, list[str]]] = []
+
+            # Balance pages evenly across active tokens (Round-Robin primary token selection)
+            token_assigned_counts: dict[int, int] = {}
+            work_specs: list[tuple[int, str | None, str | None, bool, int | None, list[tuple[int, str]]]] = []
+            all_distinct_token_ids: set[int] = set()
             for pid in target_page_ids:
                 p = page_map.get(pid)
                 if p is None:
-                    work_specs.append((pid, None, None, []))
-                else:
-                    toks = [tok for _link, tok in _pick_candidate_page_tokens(p)]
-                    work_specs.append((pid, p.fb_page_id, p.name, toks))
+                    work_specs.append((pid, None, None, False, None, []))
+                    continue
+                cand_pairs = [
+                    (lnk.token.id, tok)
+                    for lnk, tok in _pick_candidate_page_tokens(p)
+                    if lnk.token is not None and tok
+                ]
+                if not cand_pairs:
+                    work_specs.append((pid, p.fb_page_id, p.name, not bool(p.avatar_url), None, []))
+                    continue
+                for tid, _ in cand_pairs:
+                    all_distinct_token_ids.add(tid)
+                # Put the least-assigned token first so multi-token pages distribute load across pools
+                cand_pairs.sort(key=lambda pair: (token_assigned_counts.get(pair[0], 0), pair[0]))
+                primary_tid = cand_pairs[0][0]
+                token_assigned_counts[primary_tid] = token_assigned_counts.get(primary_tid, 0) + 1
+                work_specs.append(
+                    (pid, p.fb_page_id, p.name, not bool(p.avatar_url), primary_tid, cand_pairs)
+                )
 
-        sem = asyncio.Semaphore(SYNC_PAGE_CONCURRENCY)
+        # Independent semaphore per token (2-3 concurrent per token, capped globally at 16)
+        global_cap = min(
+            SYNC_MAX_GLOBAL_CONCURRENCY,
+            max(SYNC_PAGE_CONCURRENCY, len(all_distinct_token_ids) * per_token_conc),
+        )
+        global_sem = asyncio.Semaphore(global_cap)
+        token_sems: dict[int, asyncio.Semaphore] = {
+            tid: asyncio.Semaphore(per_token_conc) for tid in all_distinct_token_ids
+        }
+        token_worker_counters: dict[int, int] = {}
+        d_min = FAST_SYNC_REQUEST_DELAY_MIN if sync_mode == "fast" else SYNC_REQUEST_DELAY_MIN
+        d_max = FAST_SYNC_REQUEST_DELAY_MAX if sync_mode == "fast" else SYNC_REQUEST_DELAY_MAX
+
         db_write_lock = asyncio.Lock()
         abort_event = asyncio.Event()
+        aborted_token_ids: set[int] = set()
         abort_reasons: list[str] = []
         errors: list[str] = []
 
         async def _sync_one_worker(
-            idx: int,
             pid: int,
             fb_page_id: str | None,
             page_name: str | None,
-            page_tokens: list[str],
+            need_avatar: bool,
+            primary_tid: int | None,
+            page_tokens: list[tuple[int, str]],
         ) -> None:
-            async with sem:
+            tok_sem = token_sems.get(primary_tid) if primary_tid is not None else None
+
+            async def _execute_body() -> None:
                 if abort_event.is_set():
                     async with db_write_lock:
                         with session_factory() as db:
@@ -1396,20 +1511,23 @@ async def run_sync_job_by_id(
                             db.commit()
                     return
 
-                if idx > 0 and not skip_delays:
-                    await asyncio.sleep(random.uniform(SYNC_REQUEST_DELAY_MIN, SYNC_REQUEST_DELAY_MAX))
-                    if abort_event.is_set():
-                        async with db_write_lock:
-                            with session_factory() as db:
-                                job_row = db.execute(
-                                    select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)
-                                ).scalar_one_or_none()
-                                if job_row is None or job_row.status != "running":
-                                    return
-                                job_row.processed_pages += 1
-                                job_row.skipped_pages += 1
-                                db.commit()
-                        return
+                if primary_tid is not None:
+                    seen_for_tok = token_worker_counters.get(primary_tid, 0)
+                    token_worker_counters[primary_tid] = seen_for_tok + 1
+                    if seen_for_tok > 0 and not skip_delays:
+                        await asyncio.sleep(random.uniform(d_min, d_max))
+                        if abort_event.is_set():
+                            async with db_write_lock:
+                                with session_factory() as db:
+                                    job_row = db.execute(
+                                        select(AnalyticsSyncJob).where(AnalyticsSyncJob.id == job_id)
+                                    ).scalar_one_or_none()
+                                    if job_row is None or job_row.status != "running":
+                                        return
+                                    job_row.processed_pages += 1
+                                    job_row.skipped_pages += 1
+                                    db.commit()
+                            return
 
                 if fb_page_id is None:
                     async with db_write_lock:
@@ -1439,13 +1557,18 @@ async def run_sync_job_by_id(
                     page_tokens,
                     analytics_client,
                     reels_limit,
+                    sync_mode=sync_mode,
+                    include_avatar=need_avatar,
+                    aborted_token_ids=aborted_token_ids,
                     skip_delays=skip_delays,
                 )
 
                 if fatal_abort:
-                    abort_event.set()
                     if err:
                         abort_reasons.append(f"{page_name or pid}: {err}")
+                    # Only trip global abort if EVERY token in this job is now aborted (or single-token pool)
+                    if not all_distinct_token_ids or all_distinct_token_ids.issubset(aborted_token_ids):
+                        abort_event.set()
 
                 async with db_write_lock:
                     with session_factory() as db:
@@ -1459,7 +1582,9 @@ async def run_sync_job_by_id(
                         ).scalar_one_or_none()
                         if page_row is not None:
                             if ok and stats is not None:
-                                _persist_page_sync_success(db, page_row, stats, remote_reels, _utcnow())
+                                _persist_page_sync_success(
+                                    db, page_row, stats, remote_reels, _utcnow(), sync_mode=sync_mode
+                                )
                             elif err != "SKIPPED_NO_ACTIVE_TOKEN":
                                 st = _get_or_create_page_state(db, page_row.id)
                                 st.last_error = err
@@ -1476,10 +1601,17 @@ async def run_sync_job_by_id(
                                 errors.append(f"{page_name or pid}: {err}")
                         db.commit()
 
+            async with global_sem:
+                if tok_sem is not None:
+                    async with tok_sem:
+                        await _execute_body()
+                else:
+                    await _execute_body()
+
         await asyncio.gather(
             *[
-                _sync_one_worker(idx, pid, fb_id, pname, toks)
-                for idx, (pid, fb_id, pname, toks) in enumerate(work_specs)
+                _sync_one_worker(pid, fb_id, pname, need_av, prim_tid, toks)
+                for pid, fb_id, pname, need_av, prim_tid, toks in work_specs
             ]
         )
 
@@ -1538,7 +1670,12 @@ def create_sync_job(
     trigger_type: str = "manual",
     page_ids: list[int] | None = None,
     page_group_id: int | None = None,
+    sync_mode: str | None = None,
 ) -> tuple[AnalyticsSyncJob, list[int]]:
+    settings = get_or_create_settings(db)
+    resolved_mode = _normalize_sync_mode(
+        sync_mode if sync_mode is not None else getattr(settings, "default_sync_mode", "fast")
+    )
     scope_label = "Tất cả Fanpage"
     if page_ids:
         pages = db.execute(select(FbPage.id).where(FbPage.id.in_(page_ids))).scalars().all()
@@ -1562,6 +1699,7 @@ def create_sync_job(
     job = AnalyticsSyncJob(
         trigger_type=trigger_type,
         scope_label=scope_label,
+        sync_mode=resolved_mode,
         status="pending",
         total_pages=len(target_ids),
     )
@@ -1594,6 +1732,10 @@ def get_settings_out(db: Session, next_run_at: datetime | None = None) -> Analyt
         auto_sync_enabled=s.auto_sync_enabled,
         sync_interval_minutes=s.sync_interval_minutes,
         reels_limit_per_page=s.reels_limit_per_page,
+        default_sync_mode=_normalize_sync_mode(getattr(s, "default_sync_mode", "fast")),  # type: ignore[arg-type]
+        sync_per_token_concurrency=_clamp_per_token_concurrency(
+            getattr(s, "sync_per_token_concurrency", 2)
+        ),
         last_auto_sync_at=_ensure_utc(s.last_auto_sync_at),
         next_auto_sync_at=_ensure_utc(next_run_at),
     )
@@ -1609,6 +1751,10 @@ def update_settings(
         s.sync_interval_minutes = payload.sync_interval_minutes
     if payload.reels_limit_per_page is not None:
         s.reels_limit_per_page = payload.reels_limit_per_page
+    if payload.default_sync_mode is not None:
+        s.default_sync_mode = _normalize_sync_mode(payload.default_sync_mode)
+    if payload.sync_per_token_concurrency is not None:
+        s.sync_per_token_concurrency = _clamp_per_token_concurrency(payload.sync_per_token_concurrency)
     db.commit()
     db.refresh(s)
     return s

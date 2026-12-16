@@ -226,8 +226,8 @@ def test_analytics_sync_growth_viral_and_page_groups() -> None:
             assert assign.status_code == 200
             assert assign.json()["affected_count"] == 1
 
-            # Sync round 1 (inline=true for deterministic test)
-            j1 = client.post("/api/v1/analytics/sync?inline=true", json={})
+            # Sync round 1 (inline=true, sync_mode=full to test snapshot growth & viral)
+            j1 = client.post("/api/v1/analytics/sync?inline=true", json={"sync_mode": "full"})
             assert j1.status_code == 202
             assert j1.json()["status"] == "completed"
             assert j1.json()["succeeded_pages"] == 2
@@ -241,7 +241,7 @@ def test_analytics_sync_growth_viral_and_page_groups() -> None:
 
             # Sync round 2 -> reel_a1 jumps from 1000 to 3200 (+2200 -> viral!)
             fake_analytics.round = 2
-            j2 = client.post("/api/v1/analytics/sync?inline=true", json={})
+            j2 = client.post("/api/v1/analytics/sync?inline=true", json={"sync_mode": "full"})
             assert j2.status_code == 202
             assert j2.json()["succeeded_pages"] == 2
 

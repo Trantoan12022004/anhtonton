@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 
 AutoPostMode = Literal["normal", "repost", "top_views"]
 CommentMode = Literal["after_all", "immediate"]
+TokenDistributionMode = Literal["round_robin", "priority_failover"]
 CampaignStatus = Literal[
     "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
 ]
@@ -48,6 +49,8 @@ class AutoPostSettingsOut(BaseModel):
     comment_delay_min_seconds: int = 30
     comment_delay_max_seconds: int = 60
     max_posts_per_token_per_hour: int = 8
+    token_distribution_mode: TokenDistributionMode = "round_robin"
+    error_368_token_lock_threshold: int = 2
     auto_set_avatar_on_first_post: bool = True
     avatar_crop_mode: AvatarCropMode = "square_center"
     avatar_delay_min_seconds: int = 30
@@ -73,6 +76,8 @@ class AutoPostSettingsUpdate(BaseModel):
     comment_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
     comment_delay_max_seconds: int | None = Field(default=None, ge=0, le=1800)
     max_posts_per_token_per_hour: int | None = Field(default=None, ge=0, le=60)
+    token_distribution_mode: TokenDistributionMode | None = None
+    error_368_token_lock_threshold: int | None = Field(default=None, ge=1, le=5)
     auto_set_avatar_on_first_post: bool | None = None
     avatar_crop_mode: AvatarCropMode | None = None
     avatar_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)

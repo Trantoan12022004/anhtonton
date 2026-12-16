@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Settings2, X } from "lucide-react";
-import type { AnalyticsSettings, AnalyticsSettingsUpdate } from "../types";
+import { Settings2, X, Zap } from "lucide-react";
+import type { AnalyticsSettings, AnalyticsSettingsUpdate, SyncModeType } from "../types";
 
 const INTERVAL_OPTIONS = [
   { label: "Mỗi 60 phút (Mặc định — Tối thiểu an toàn)", value: 60 },
@@ -30,6 +30,12 @@ export function AutoSyncSettingsModal({
     Math.max(60, settings.sync_interval_minutes),
   );
   const [reelsLimit, setReelsLimit] = useState(settings.reels_limit_per_page);
+  const [defaultSyncMode, setDefaultSyncMode] = useState<SyncModeType>(
+    settings.default_sync_mode === "full" ? "full" : "fast",
+  );
+  const [perTokenConcurrency, setPerTokenConcurrency] = useState(
+    Math.min(4, Math.max(1, settings.sync_per_token_concurrency ?? 2)),
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,6 +43,8 @@ export function AutoSyncSettingsModal({
       auto_sync_enabled: autoEnabled,
       sync_interval_minutes: Math.max(60, intervalMinutes),
       reels_limit_per_page: Math.min(100, Math.max(10, reelsLimit)),
+      default_sync_mode: defaultSyncMode,
+      sync_per_token_concurrency: Math.min(4, Math.max(1, perTokenConcurrency)),
     });
   };
 
@@ -92,21 +100,76 @@ export function AutoSyncSettingsModal({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-zinc-300">
-              Số bài Reels mới nhất quét mỗi Page (10 – 100)
+            <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              Chế độ quét thông số mặc định
             </label>
-            <input
-              type="number"
-              min={10}
-              max={100}
-              value={reelsLimit}
-              onChange={(e) => setReelsLimit(Number(e.target.value) || 30)}
-              className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
-            />
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Mặc định 30 bài giúp quét nhanh và tiết kiệm giới hạn gọi Meta API.
-            </p>
+            <div className="mt-1.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setDefaultSyncMode("fast")}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  defaultSyncMode === "fast"
+                    ? "border-indigo-500 bg-indigo-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="text-xs font-semibold">Quét nhanh (Khuyên dùng)</div>
+                <div className="mt-0.5 text-[10px] text-zinc-400">
+                  1 API/Page: Views, Followers, Likes, Comments, Shares (~15–35s / 200 Page).
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDefaultSyncMode("full")}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  defaultSyncMode === "full"
+                    ? "border-emerald-500 bg-emerald-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="text-xs font-semibold">Quét đầy đủ</div>
+                <div className="mt-0.5 text-[10px] text-zinc-400">
+                  Lấy thêm Watch Time, Replays, Thumbnail &amp; lưu snapshot biểu đồ 24h.
+                </div>
+              </button>
+            </div>
           </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                Số bài Reels quét mỗi Page (10–100)
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={100}
+                value={reelsLimit}
+                onChange={(e) => setReelsLimit(Number(e.target.value) || 30)}
+                className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300">
+                Luồng quét song song / Token (1–4)
+              </label>
+              <select
+                value={perTokenConcurrency}
+                onChange={(e) => setPerTokenConcurrency(Number(e.target.value) || 2)}
+                className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+              >
+                <option value={1}>1 luồng/Token (Siêu êm)</option>
+                <option value={2}>2 luồng/Token (Khuyên dùng)</option>
+                <option value={3}>3 luồng/Token (Nhanh)</option>
+                <option value={4}>4 luồng/Token (Tối đa)</option>
+              </select>
+            </div>
+          </div>
+          <p className="text-[11px] text-zinc-500">
+            Mỗi Token quét song song độc lập (VD: 5 Token × 2 luồng = 10 Page cùng lúc) và vẫn có MetaRateGuard tự ngắt từng Token nếu Usage &gt; 70%.
+          </p>
 
           {error && (
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">

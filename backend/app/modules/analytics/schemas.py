@@ -219,10 +219,15 @@ class TopReelItemOut(ReelOut):
 # --- Auto-Sync Settings & Jobs ---
 
 
+SyncModeLiteral = Literal["fast", "full"]
+
+
 class AnalyticsSettingsOut(BaseModel):
     auto_sync_enabled: bool
     sync_interval_minutes: int
     reels_limit_per_page: int
+    default_sync_mode: SyncModeLiteral = "fast"
+    sync_per_token_concurrency: int = 2
     last_auto_sync_at: datetime | None = None
     next_auto_sync_at: datetime | None = None
 
@@ -231,17 +236,21 @@ class AnalyticsSettingsUpdate(BaseModel):
     auto_sync_enabled: bool | None = None
     sync_interval_minutes: int | None = Field(default=None, ge=60, le=1440)
     reels_limit_per_page: int | None = Field(default=None, ge=10, le=100)
+    default_sync_mode: SyncModeLiteral | None = None
+    sync_per_token_concurrency: int | None = Field(default=None, ge=1, le=4)
 
 
 class SyncTriggerRequest(BaseModel):
     page_ids: list[int] | None = None
     page_group_id: int | None = None
+    sync_mode: SyncModeLiteral | None = None
 
 
 class SyncJobOut(BaseModel):
     id: int
     trigger_type: str
     scope_label: str
+    sync_mode: str = "fast"
     status: str
     total_pages: int
     processed_pages: int
@@ -385,3 +394,88 @@ class BulkDeletePostsResponse(BaseModel):
     aborted_by_rate_limit: bool = False
     results: list[DeletePostItemResultOut] = Field(default_factory=list)
     message: str
+
+
+# --- Bulk Page Refresh (Delete All Reels + Reset Page State) ---
+
+
+PageRefreshPace = Literal["safe", "ultra_safe"]
+
+
+class PageRefreshPreviewRequest(BaseModel):
+    page_ids: list[int] = Field(..., min_length=1)
+
+
+class PageRefreshPreviewPageOut(BaseModel):
+    page_id: int
+    fb_page_id: str
+    page_name: str
+    avatar_url: str | None = None
+    reels_count: int = 0
+    total_reel_views: int = 0
+    active_token_count: int = 0
+    token_names: list[str] = Field(default_factory=list)
+    has_active_autopost: bool = False
+    eligible: bool = True
+    skip_reason: str | None = None
+
+
+class PageRefreshPreviewResponse(BaseModel):
+    pages: list[PageRefreshPreviewPageOut] = Field(default_factory=list)
+    total_pages: int = 0
+    eligible_pages: int = 0
+    skipped_pages: int = 0
+    total_reels_to_delete: int = 0
+    estimated_seconds_safe: int = 0
+    estimated_seconds_ultra_safe: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class PageRefreshExecuteRequest(BaseModel):
+    page_ids: list[int] = Field(..., min_length=1)
+    pace_preset: PageRefreshPace = "safe"
+    clear_cooldown_lock: bool = True
+    remove_local_if_missing_on_fb: bool = True
+    reset_avatar_flag: bool = False
+    release_content_ownership: bool = False
+
+
+class PageRefreshItemResultOut(BaseModel):
+    page_id: int
+    fb_page_id: str
+    page_name: str
+    status: Literal["succeeded", "partial", "failed", "skipped"]
+    reels_total: int = 0
+    reels_deleted: int = 0
+    reels_failed: int = 0
+    cooldown_cleared: bool = False
+    avatar_reset: bool = False
+    content_released_count: int = 0
+    tokens_used: list[str] = Field(default_factory=list)
+    message: str
+
+
+class PageRefreshJobOut(BaseModel):
+    id: int
+    status: str
+    pace_preset: str
+    reset_avatar_flag: bool = False
+    release_content_ownership: bool = False
+    clear_cooldown_lock: bool = True
+    remove_local_if_missing_on_fb: bool = True
+    total_pages: int = 0
+    processed_pages: int = 0
+    succeeded_pages: int = 0
+    failed_pages: int = 0
+    skipped_pages: int = 0
+    total_reels: int = 0
+    deleted_reels: int = 0
+    failed_reels: int = 0
+    skipped_reels: int = 0
+    current_page_name: str | None = None
+    current_token_name: str | None = None
+    results: list[PageRefreshItemResultOut] = Field(default_factory=list)
+    error_summary: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime

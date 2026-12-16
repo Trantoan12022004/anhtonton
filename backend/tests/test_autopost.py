@@ -874,7 +874,8 @@ def test_autopost_circuit_breaker_368_halts_campaign_and_two_phase_comments(tmp_
         assert fake_pub.event_log[:2] == ["publish:2001", "publish:2002"]
         assert fake_pub.event_log[2:] == ["comment:fb_reel_2001_1", "comment:fb_reel_2002_2"]
 
-        # 3. Verify Meta #368 locks Token AND immediately halts the entire Campaign (Page 2 is skipped, not published!)
+        # 3. Verify strict Meta #368 (threshold=1) locks Token AND immediately halts the entire Campaign (Page 2 is skipped!)
+        assert client.put("/api/v1/autopost/settings", json={"error_368_token_lock_threshold": 1}).status_code == 200
         v3 = tmp_path / "cb3.mp4"
         v4 = tmp_path / "cb4.mp4"
         v3.write_bytes(b"mp4-cb-3")

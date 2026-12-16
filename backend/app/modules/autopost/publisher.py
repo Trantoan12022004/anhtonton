@@ -11,6 +11,7 @@ from app.core.meta_rate_guard import (
     CIRCUIT_BREAKER_ERROR_CODES,
     ensure_token_ready,
     inspect_response_usage,
+    is_action_block_368,
     is_circuit_breaker_error,
     record_meta_error,
 )
@@ -33,6 +34,11 @@ class PublishedReelResult:
     fb_reel_id: str
     permalink_url: str
     fb_post_id: str | None = None
+
+
+def is_meta_368_error(exc: MetaGraphError) -> bool:
+    """Return True if the error is specifically Meta #368 (may be page/content-level or token-level)."""
+    return is_action_block_368(exc)
 
 
 def should_halt_campaign(exc: MetaGraphError) -> bool:
@@ -171,6 +177,7 @@ class MetaReelsPublisher:
         description: str,
         *,
         is_ai_generated: bool = False,
+        defer_368_breaker: bool = False,
         on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> PublishedReelResult:
         if not video_path.is_file():
@@ -255,7 +262,7 @@ class MetaReelsPublisher:
             try:
                 start_data = self._parse(r_start)
             except MetaGraphError as exc:
-                record_meta_error(page_access_token, exc)
+                record_meta_error(page_access_token, exc, trip_on_368=not defer_368_breaker)
                 if attempt + 1 < max_upload_attempts and _is_retryable_meta_exc(exc):
                     continue
                 raise
@@ -318,7 +325,7 @@ class MetaReelsPublisher:
             try:
                 upload_data = self._parse(r_upload)
             except MetaGraphError as exc:
-                record_meta_error(page_access_token, exc)
+                record_meta_error(page_access_token, exc, trip_on_368=not defer_368_breaker)
                 if attempt + 1 < max_upload_attempts and _is_retryable_meta_exc(exc):
                     continue
                 raise
@@ -372,7 +379,7 @@ class MetaReelsPublisher:
                 finish_data = self._parse(r_finish)
                 break
             except MetaGraphError as exc:
-                record_meta_error(page_access_token, exc)
+                record_meta_error(page_access_token, exc, trip_on_368=not defer_368_breaker)
                 if (
                     f_attempt + 1 < max_finish_attempts
                     and exc.status_code in {502, 503}
@@ -402,6 +409,7 @@ class MetaReelsPublisher:
         *,
         fb_page_id: str | None = None,
         fb_post_id: str | None = None,
+        defer_368_breaker: bool = False,
         on_progress: Callable[[str, int, float | None, str], None] | None = None,
     ) -> str:
         """Post the first comment with at most 2 attempts (only retrying transient/processing errors)."""
@@ -458,7 +466,7 @@ class MetaReelsPublisher:
                     _emit("done", 100, 0.0, "Đã bình luận")
                     return cid or "ok"
                 except MetaGraphError as exc:
-                    record_meta_error(page_access_token, exc)
+                    record_meta_error(page_access_token, exc, trip_on_368=not defer_368_breaker)
                     last_exc = exc
                     # Code #12 means bare post_id hit deprecated statuses API -> fall back to composite target
                     if exc.code == 12 and idx + 1 < len(targets):
