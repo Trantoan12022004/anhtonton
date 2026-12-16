@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BarChart3,
   Clock,
+  Copy,
   ExternalLink,
+  FileText,
   Flame,
   FolderPlus,
   KeyRound,
@@ -42,6 +44,12 @@ import {
 } from "./api";
 import { AutoSyncSettingsModal } from "./components/AutoSyncSettingsModal";
 import { DetachJobBanner } from "./components/DetachJobBanner";
+import { ExportPageNamesModal } from "./components/ExportPageNamesModal";
+import {
+  CopyPageNameButton,
+  ManualPostButton,
+  copyTextToClipboard,
+} from "./components/ManualPostButton";
 import { PageDetachModal } from "./components/PageDetachModal";
 import { PageDetailView } from "./components/PageDetailView";
 import { PageGroupModal } from "./components/PageGroupModal";
@@ -66,6 +74,14 @@ type GroupSidebarFilter =
   | { kind: "ungrouped" }
   | { kind: "group"; groupId: number };
 
+type PageSortKey =
+  | "views_desc"
+  | "views_asc"
+  | "delta_24h_desc"
+  | "followers_desc"
+  | "reels_desc"
+  | "name_asc";
+
 export function FanpageAnalyticsModule({
   onNavigateToTokens,
   onOpenTopViewRepost,
@@ -77,9 +93,13 @@ export function FanpageAnalyticsModule({
   const [selectedPageId, setSelectedPageId] = useState<number | null>(null);
   const [groupFilter, setGroupFilter] = useState<GroupSidebarFilter>({ kind: "all" });
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [tokenFilter, setTokenFilter] = useState<string>("all");
+  const [minViewsFilter, setMinViewsFilter] = useState<number>(0);
+  const [pageSortBy, setPageSortBy] = useState<PageSortKey>("views_desc");
   const [search, setSearch] = useState("");
   const [checkedPageIds, setCheckedPageIds] = useState<number[]>([]);
   const [bulkGroupTarget, setBulkGroupTarget] = useState<string>("");
+  const [exportModalOpen, setExportModalOpen] = useState(false);
   const [banner, setBanner] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(
     null,
   );
@@ -328,7 +348,70 @@ export function FanpageAnalyticsModule({
 
   const pageGroups = pageGroupsQuery.data ?? [];
   const listData = pagesQuery.data;
-  const pages = listData?.pages ?? [];
+  const rawPages = listData?.pages ?? [];
+
+  const tokenFilterOptions = useMemo(() => {
+    const map = new Map<
+      number,
+      { id: number; name: string; groupName: string | null; isLocked: boolean; count: number }
+    >();
+    for (const p of rawPages) {
+      for (const tok of p.linked_tokens ?? []) {
+        const cur = map.get(tok.token_id);
+        if (cur) {
+          cur.count += 1;
+        } else {
+          map.set(tok.token_id, {
+            id: tok.token_id,
+            name: tok.token_name,
+            groupName: tok.group_name,
+            isLocked: tok.is_locked,
+            count: 1,
+          });
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "vi"));
+  }, [rawPages]);
+
+  const pages = useMemo(() => {
+    let list = rawPages.filter((p) => {
+      if (tokenFilter === "no_token") {
+        if ((p.linked_tokens?.length ?? 0) > 0) return false;
+      } else if (tokenFilter !== "all") {
+        const tid = Number(tokenFilter);
+        if (!(p.linked_tokens ?? []).some((t) => t.token_id === tid)) return false;
+      }
+      if (minViewsFilter > 0 && p.total_reel_views < minViewsFilter) return false;
+      return true;
+    });
+    list = [...list].sort((a, b) => {
+      switch (pageSortBy) {
+        case "views_desc":
+          return b.total_reel_views - a.total_reel_views || a.name.localeCompare(b.name, "vi");
+        case "views_asc":
+          return a.total_reel_views - b.total_reel_views || a.name.localeCompare(b.name, "vi");
+        case "delta_24h_desc":
+          return b.views_delta_24h - a.views_delta_24h || b.total_reel_views - a.total_reel_views;
+        case "followers_desc":
+          return b.followers_count - a.followers_count || b.total_reel_views - a.total_reel_views;
+        case "reels_desc":
+          return b.reels_count - a.reels_count || b.total_reel_views - a.total_reel_views;
+        case "name_asc":
+        default:
+          return a.name.localeCompare(b.name, "vi");
+      }
+    });
+    return list;
+  }, [rawPages, tokenFilter, minViewsFilter, pageSortBy]);
+
+  const selectedPagesForExport = useMemo(() => {
+    const checkedSet = new Set(checkedPageIds);
+    const inOrder = pages.filter((p) => checkedSet.has(p.id));
+    const included = new Set(inOrder.map((p) => p.id));
+    const rest = rawPages.filter((p) => checkedSet.has(p.id) && !included.has(p.id));
+    return [...inOrder, ...rest];
+  }, [pages, rawPages, checkedPageIds]);
   const latestJob = latestJobQuery.data;
   const isJobRunning = Boolean(
     latestJob && (latestJob.status === "pending" || latestJob.status === "running"),
@@ -798,10 +881,54 @@ export function FanpageAnalyticsModule({
                     <option value="locked_post_cooldown">Nghỉ sau đăng bài</option>
                     <option value="all_locked">Tất cả đang khóa / cảnh báo</option>
                   </select>
+
+                  <select
+                    value={tokenFilter}
+                    onChange={(e) => setTokenFilter(e.target.value)}
+                    className="max-w-[210px] rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                    title="Lọc Fanpage theo Token đang quản lý"
+                  >
+                    <option value="all">Tất cả Token</option>
+                    <option value="no_token">Chưa gắn Token</option>
+                    {tokenFilterOptions.map((tok) => (
+                      <option key={tok.id} value={String(tok.id)}>
+                        {tok.isLocked ? "[Khóa] " : ""}
+                        {tok.name} ({tok.count})
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={String(minViewsFilter)}
+                    onChange={(e) => setMinViewsFilter(Number(e.target.value) || 0)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                    title="Lọc Fanpage theo ngưỡng Tổng View tối thiểu"
+                  >
+                    <option value="0">Tất cả View</option>
+                    <option value="1000">≥ 1K view</option>
+                    <option value="10000">≥ 10K view</option>
+                    <option value="50000">≥ 50K view</option>
+                    <option value="100000">≥ 100K view</option>
+                    <option value="500000">≥ 500K view</option>
+                  </select>
+
+                  <select
+                    value={pageSortBy}
+                    onChange={(e) => setPageSortBy(e.target.value as PageSortKey)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                    title="Sắp xếp danh sách Fanpage"
+                  >
+                    <option value="views_desc">View cao → thấp</option>
+                    <option value="views_asc">View thấp → cao</option>
+                    <option value="delta_24h_desc">Tăng trưởng 24h cao → thấp</option>
+                    <option value="followers_desc">Followers cao → thấp</option>
+                    <option value="reels_desc">Số Reels nhiều → ít</option>
+                    <option value="name_asc">Tên Page A → Z</option>
+                  </select>
                 </div>
 
                 <div className="text-[11px] text-zinc-500">
-                  Bấm vào 1 Fanpage để xem danh sách Reels &amp; biểu đồ tăng trưởng View
+                  Hiển thị <strong className="text-zinc-300">{pages.length}</strong> Fanpage · Bấm tên Page xem Reels &amp; biểu đồ
                 </div>
               </div>
 
@@ -873,6 +1000,38 @@ export function FanpageAnalyticsModule({
 
                     <button
                       type="button"
+                      onClick={() => {
+                        const names = selectedPagesForExport.map((p) => p.name).join("\n");
+                        void copyTextToClipboard(names).then((ok) => {
+                          setBanner(
+                            ok
+                              ? {
+                                  tone: "ok",
+                                  text: `Đã copy danh sách tên ${selectedPagesForExport.length} Fanpage vào clipboard.`,
+                                }
+                              : { tone: "error", text: "Không thể copy vào clipboard." },
+                          );
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 font-medium text-zinc-100 hover:bg-zinc-800"
+                      title="Copy nhanh danh sách tên các Fanpage đã chọn (mỗi dòng 1 tên)"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy tên ({selectedPagesForExport.length})
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setExportModalOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-medium text-sky-200 hover:bg-sky-500/25"
+                      title="Xem trước, đổi định dạng hoặc tải file .txt danh sách Fanpage đã chọn"
+                    >
+                      <FileText className="h-3 w-3" />
+                      Xuất list ({selectedPagesForExport.length})
+                    </button>
+
+                    <button
+                      type="button"
                       disabled={isDetachRunning}
                       onClick={() => {
                         detachMutation.reset();
@@ -932,59 +1091,62 @@ export function FanpageAnalyticsModule({
                               </td>
 
                               <td className="px-3 py-3">
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedPageId(p.id)}
-                                  className="flex items-center gap-2.5 text-left group"
-                                >
-                                  {p.avatar_url ? (
-                                    <img
-                                      src={p.avatar_url}
-                                      alt=""
-                                      className="h-9 w-9 shrink-0 rounded-lg object-cover"
-                                    />
-                                  ) : (
-                                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[11px] font-semibold text-zinc-300">
-                                      {p.name.slice(0, 2).toUpperCase()}
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedPageId(p.id)}
+                                    className="flex min-w-0 items-center gap-2.5 text-left group"
+                                  >
+                                    {p.avatar_url ? (
+                                      <img
+                                        src={p.avatar_url}
+                                        alt=""
+                                        className="h-9 w-9 shrink-0 rounded-lg object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-[11px] font-semibold text-zinc-300">
+                                        {p.name.slice(0, 2).toUpperCase()}
+                                      </div>
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100 group-hover:text-indigo-300">
+                                        <span>{p.name}</span>
+                                        {p.page_group_name && (
+                                          <span
+                                            className="rounded-full px-2 py-0.5 text-[10px] text-white"
+                                            style={{
+                                              backgroundColor: `${p.page_group_color ?? "#10b981"}33`,
+                                            }}
+                                          >
+                                            {p.page_group_name}
+                                          </span>
+                                        )}
+                                        {p.viral_reels_count > 0 && (
+                                          <span className="inline-flex items-center gap-0.5 rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-300">
+                                            <Flame className="h-2.5 w-2.5" /> {p.viral_reels_count}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="font-mono text-[10px] text-zinc-500">
+                                        {p.fb_page_id}
+                                        {p.linked_tokens && p.linked_tokens.length > 0 && (
+                                          <span
+                                            className="ml-1 font-sans text-zinc-400"
+                                            title={p.linked_tokens
+                                              .map((t) => `${t.token_name}${t.remote_unassign_via ? ` (${t.remote_unassign_via})` : ""}`)
+                                              .join(", ")}
+                                          >
+                                            · {p.linked_tokens.length} Token
+                                          </span>
+                                        )}
+                                        {p.last_synced_at
+                                          ? ` · Sync: ${new Date(p.last_synced_at).toLocaleTimeString("vi-VN")}`
+                                          : " · Chưa sync Reels"}
+                                      </div>
                                     </div>
-                                  )}
-                                  <div>
-                                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-zinc-100 group-hover:text-indigo-300">
-                                      <span>{p.name}</span>
-                                      {p.page_group_name && (
-                                        <span
-                                          className="rounded-full px-2 py-0.5 text-[10px] text-white"
-                                          style={{
-                                            backgroundColor: `${p.page_group_color ?? "#10b981"}33`,
-                                          }}
-                                        >
-                                          {p.page_group_name}
-                                        </span>
-                                      )}
-                                      {p.viral_reels_count > 0 && (
-                                        <span className="inline-flex items-center gap-0.5 rounded-full bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-orange-300">
-                                          <Flame className="h-2.5 w-2.5" /> {p.viral_reels_count}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="font-mono text-[10px] text-zinc-500">
-                                      {p.fb_page_id}
-                                      {p.linked_tokens && p.linked_tokens.length > 0 && (
-                                        <span
-                                          className="ml-1 font-sans text-zinc-400"
-                                          title={p.linked_tokens
-                                            .map((t) => `${t.token_name}${t.remote_unassign_via ? ` (${t.remote_unassign_via})` : ""}`)
-                                            .join(", ")}
-                                        >
-                                          · {p.linked_tokens.length} Token
-                                        </span>
-                                      )}
-                                      {p.last_synced_at
-                                        ? ` · Sync: ${new Date(p.last_synced_at).toLocaleTimeString("vi-VN")}`
-                                        : " · Chưa sync Reels"}
-                                    </div>
-                                  </div>
-                                </button>
+                                  </button>
+                                  <CopyPageNameButton pageName={p.name} />
+                                </div>
                               </td>
 
                               <td className="px-3 py-3 text-zinc-200">
@@ -1032,6 +1194,8 @@ export function FanpageAnalyticsModule({
 
                               <td className="px-3 py-3 text-right">
                                 <div className="inline-flex items-center gap-1">
+                                  <ManualPostButton fbPageId={p.fb_page_id} pageName={p.name} />
+
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -1187,6 +1351,12 @@ export function FanpageAnalyticsModule({
           onConfirm={(payload) => detachMutation.mutate(payload)}
         />
       )}
+
+      <ExportPageNamesModal
+        open={exportModalOpen}
+        pages={selectedPagesForExport}
+        onClose={() => setExportModalOpen(false)}
+      />
     </div>
   );
 }

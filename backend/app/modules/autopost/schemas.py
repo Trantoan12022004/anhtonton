@@ -109,6 +109,15 @@ class AutoPostTokenGroupOut(BaseModel):
     unique_page_count: int
 
 
+class AutoPostTokenOptionOut(BaseModel):
+    id: int
+    name: str
+    group_id: int | None = None
+    group_name: str | None = None
+    is_locked: bool = False
+    page_count: int = 0
+
+
 class AutoPostPageGroupOut(BaseModel):
     id: int
     name: str
@@ -135,6 +144,7 @@ class AutoPostTargetPageOut(BaseModel):
     primary_token_id: int | None = None
     primary_token_name: str | None = None
     backup_token_names: list[str] = Field(default_factory=list)
+    linked_token_ids: list[int] = Field(default_factory=list)
     active_token_count: int = 0
     total_token_count: int = 0
     eligible_for_post: bool = False
@@ -145,11 +155,15 @@ class AutoPostTargetPageOut(BaseModel):
     active_campaign_status: str | None = None
     reels_count: int = 0
     total_reel_views: int = 0
+    views_delta_24h: int = 0
+    viral_reels_count: int = 0
+    followers_count: int = 0
     owned_content_count: int = 0
 
 
 class AutoPostTargetsResponse(BaseModel):
     token_groups: list[AutoPostTokenGroupOut] = Field(default_factory=list)
+    tokens: list[AutoPostTokenOptionOut] = Field(default_factory=list)
     page_groups: list[AutoPostPageGroupOut] = Field(default_factory=list)
     selected_token_group_id: int | None = None
     pages: list[AutoPostTargetPageOut] = Field(default_factory=list)
@@ -224,6 +238,7 @@ class AutoPostPairInput(BaseModel):
 
 class AutoPostPreviewRequest(BaseModel):
     token_group_id: int | None = None
+    preferred_token_id: int | None = None
     page_ids: list[int] = Field(default_factory=list)
     page_group_ids: list[int] = Field(default_factory=list)
     content_item_ids: list[int] = Field(default_factory=list)
@@ -261,6 +276,7 @@ class AutoPostPreviewResponse(BaseModel):
 class AutoPostCampaignCreateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     token_group_id: int | None = None
+    preferred_token_id: int | None = None
     pairs: list[AutoPostPairInput] = Field(..., min_length=1)
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True

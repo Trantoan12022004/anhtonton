@@ -47,6 +47,7 @@ from app.modules.autopost.schemas import (
     AutoPostTargetPageOut,
     AutoPostTargetsResponse,
     AutoPostTokenGroupOut,
+    AutoPostTokenOptionOut,
     BulkTopViewPreviewResponse,
     BulkTopViewPreviewRowOut,
     BulkTopViewRepostRequest,
@@ -511,11 +512,12 @@ def _get_ordered_token_links_for_page(
     page: FbPage,
     token_group_id: int | None = None,
     excluded_token_ids: set[int] | None = None,
+    preferred_token_id: int | None = None,
 ) -> tuple[list[FbTokenPage], list[FbTokenPage], str | None]:
-    """Return (active_links, all_matching_links, error_reason) ordered by (priority ASC, id ASC).
+    """Return (active_links, all_matching_links, error_reason) ordered by (preferred, priority ASC, id ASC).
 
     When `token_group_id` is None (default), all enabled tokens managing this Page are considered
-    in priority order: #1 Primary -> #2 Backup -> #3 Backup...
+    in priority order: Preferred Token (if requested) -> #1 Primary -> #2 Backup -> #3 Backup...
     """
     matching = [
         lnk
@@ -524,7 +526,13 @@ def _get_ordered_token_links_for_page(
         and lnk.token is not None
         and (token_group_id is None or lnk.token.group_id == token_group_id)
     ]
-    matching.sort(key=lambda lnk: (int(lnk.priority or 1), lnk.id))
+    matching.sort(
+        key=lambda lnk: (
+            0 if (preferred_token_id is not None and lnk.token_id == preferred_token_id) else 1,
+            int(lnk.priority or 1),
+            lnk.id,
+        )
+    )
     if not matching:
         if token_group_id is not None:
             return [], [], "Page không thuộc Nhóm Token đang chọn."
@@ -548,9 +556,13 @@ def _pick_token_link_for_page(
     page: FbPage,
     token_group_id: int | None = None,
     excluded_token_ids: set[int] | None = None,
+    preferred_token_id: int | None = None,
 ) -> tuple[FbTokenPage | None, list[FbTokenPage], str | None]:
     active, matching, err = _get_ordered_token_links_for_page(
-        page, token_group_id=token_group_id, excluded_token_ids=excluded_token_ids
+        page,
+        token_group_id=token_group_id,
+        excluded_token_ids=excluded_token_ids,
+        preferred_token_id=preferred_token_id,
     )
     if active:
         return active[0], active[1:], None
@@ -647,6 +659,27 @@ def get_autopost_targets(
             )
         )
 
+    all_tokens = (
+        db.execute(
+            select(FbToken)
+            .options(selectinload(FbToken.group), selectinload(FbToken.page_links))
+            .order_by(FbToken.name.asc(), FbToken.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    token_outs = [
+        AutoPostTokenOptionOut(
+            id=tok.id,
+            name=tok.name,
+            group_id=tok.group_id,
+            group_name=tok.group.name if tok.group else None,
+            is_locked=bool(tok.is_locked),
+            page_count=len({lnk.page_id for lnk in (tok.page_links or []) if lnk.is_enabled}),
+        )
+        for tok in all_tokens
+    ]
+
     selected_tg_id = token_group_id
 
     page_groups = (
@@ -733,6 +766,9 @@ def get_autopost_targets(
                 primary_token_id=tok_id,
                 primary_token_name=tok_name,
                 backup_token_names=backup_names,
+                linked_token_ids=sorted(
+                    {lnk.token_id for lnk in all_matching if lnk.token is not None}
+                ),
                 active_token_count=len(active_links),
                 total_token_count=len(all_matching),
                 eligible_for_post=eligible,
@@ -743,6 +779,9 @@ def get_autopost_targets(
                 active_campaign_status=active_camp[2] if active_camp else None,
                 reels_count=st.reels_count if st else 0,
                 total_reel_views=st.total_reel_views if st else 0,
+                views_delta_24h=st.views_delta_24h if st else 0,
+                viral_reels_count=st.viral_reels_count if st else 0,
+                followers_count=p.followers_count or 0,
                 owned_content_count=owned_counts.get(p.id, 0),
             )
         )
@@ -750,6 +789,7 @@ def get_autopost_targets(
 
     return AutoPostTargetsResponse(
         token_groups=tg_outs,
+        tokens=token_outs,
         page_groups=pg_outs,
         selected_token_group_id=selected_tg_id,
         pages=page_outs,
@@ -1075,7 +1115,11 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
         nonlocal ready_c, blocked_c, unmatched_c
         st = state_by_page.get(page.id)
         eff = analytics_service.compute_page_effective_status(db, page, st)
-        lnk, backup_links, grp_err = _pick_token_link_for_page(page, token_group_id=tg_id)
+        lnk, backup_links, grp_err = _pick_token_link_for_page(
+            page,
+            token_group_id=tg_id,
+            preferred_token_id=payload.preferred_token_id,
+        )
         tok_id = lnk.token.id if (lnk and lnk.token) else None
         tok_name = lnk.token.name if (lnk and lnk.token) else None
         backup_names = [b.token.name for b in backup_links if b.token is not None]
@@ -1208,7 +1252,11 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
         for p in ordered_pages:
             st = state_by_page.get(p.id)
             eff = analytics_service.compute_page_effective_status(db, p, st)
-            _lnk, _bks, grp_err = _pick_token_link_for_page(p, token_group_id=tg_id)
+            _lnk, _bks, grp_err = _pick_token_link_for_page(
+                p,
+                token_group_id=tg_id,
+                preferred_token_id=payload.preferred_token_id,
+            )
             if (
                 p.id in active_pages_map
                 or grp_err
@@ -1996,6 +2044,7 @@ async def run_campaign_by_id(
                     page,
                     token_group_id=token_group_id,
                     excluded_token_ids=locked_token_ids_this_run,
+                    preferred_token_id=it.token_id,
                 )
                 if not active_links:
                     it.status = "failed"
@@ -2848,7 +2897,11 @@ async def create_campaign(
     db.flush()
 
     for page, ci, cap, ch1, is_rep in resolved_items:
-        lnk, _, _ = _pick_token_link_for_page(page, token_group_id=tg_id)
+        lnk, _, _ = _pick_token_link_for_page(
+            page,
+            token_group_id=tg_id,
+            preferred_token_id=payload.preferred_token_id,
+        )
         comment_text = _build_first_comment(
             camp.comment_enabled, camp.comment_prefix, ch1
         )

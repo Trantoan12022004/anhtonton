@@ -15,6 +15,10 @@ import {
 } from "lucide-react";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
 import {
+  CopyPageNameButton,
+  ManualPostButton,
+} from "../../analytics/components/ManualPostButton";
+import {
   formatCompactNumber,
   formatRemainingTime,
   openUrlInApp,
@@ -148,6 +152,9 @@ export function RepostPagesPanel({
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [groupFilter, setGroupFilter] = useState<string>("all");
+  const [tokenFilter, setTokenFilter] = useState<string>("all");
+  const [minViewsFilter, setMinViewsFilter] = useState<number>(0);
+  const [sortBy, setSortBy] = useState<"views_desc" | "delta_24h_desc" | "name_asc">("views_desc");
   const [expandedPageIds, setExpandedPageIds] = useState<number[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -179,18 +186,37 @@ export function RepostPagesPanel({
 
   const pages = targetsQuery.data?.pages ?? [];
   const pageGroups = targetsQuery.data?.page_groups ?? [];
+  const tokenOptions = targetsQuery.data?.tokens ?? [];
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return pages.filter((p) => {
+    const list = pages.filter((p) => {
       if (groupFilter !== "all") {
         if (groupFilter === "ungrouped" && p.page_group_id !== null) return false;
         if (groupFilter !== "ungrouped" && String(p.page_group_id) !== groupFilter) return false;
       }
+      if (tokenFilter !== "all") {
+        const tid = Number(tokenFilter);
+        const linked = p.linked_token_ids ?? (p.primary_token_id ? [p.primary_token_id] : []);
+        if (!linked.includes(tid)) return false;
+      }
+      if (minViewsFilter > 0 && p.total_reel_views < minViewsFilter) return false;
       if (!q) return true;
       return p.name.toLowerCase().includes(q) || p.fb_page_id.toLowerCase().includes(q);
     });
-  }, [pages, search, groupFilter]);
+    return [...list].sort((a, b) => {
+      if (sortBy === "views_desc") {
+        return b.total_reel_views - a.total_reel_views || a.name.localeCompare(b.name, "vi");
+      }
+      if (sortBy === "delta_24h_desc") {
+        return (
+          (b.views_delta_24h ?? 0) - (a.views_delta_24h ?? 0) ||
+          b.total_reel_views - a.total_reel_views
+        );
+      }
+      return a.name.localeCompare(b.name, "vi");
+    });
+  }, [pages, search, groupFilter, tokenFilter, minViewsFilter, sortBy]);
 
   const toggleExpand = (pid: number) => {
     setExpandedPageIds((prev) =>
@@ -225,6 +251,41 @@ export function RepostPagesPanel({
               </option>
             ))}
           </select>
+          <select
+            value={tokenFilter}
+            onChange={(e) => setTokenFilter(e.target.value)}
+            className="max-w-[200px] rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 outline-none focus:border-indigo-500"
+          >
+            <option value="all">Tất cả Token</option>
+            {tokenOptions.map((tok) => (
+              <option key={tok.id} value={String(tok.id)}>
+                {tok.is_locked ? "[Khóa] " : ""}
+                {tok.name} ({tok.page_count})
+              </option>
+            ))}
+          </select>
+          <select
+            value={String(minViewsFilter)}
+            onChange={(e) => setMinViewsFilter(Number(e.target.value) || 0)}
+            className="rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 outline-none focus:border-indigo-500"
+          >
+            <option value="0">Tất cả View</option>
+            <option value="1000">≥ 1K view</option>
+            <option value="10000">≥ 10K view</option>
+            <option value="50000">≥ 50K view</option>
+            <option value="100000">≥ 100K view</option>
+          </select>
+          <select
+            value={sortBy}
+            onChange={(e) =>
+              setSortBy(e.target.value as "views_desc" | "delta_24h_desc" | "name_asc")
+            }
+            className="rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 outline-none focus:border-indigo-500"
+          >
+            <option value="views_desc">View cao → thấp</option>
+            <option value="delta_24h_desc">Tăng trưởng 24h</option>
+            <option value="name_asc">Tên A → Z</option>
+          </select>
         </div>
 
         <p className="text-xs text-zinc-400">
@@ -256,10 +317,17 @@ export function RepostPagesPanel({
                 className="overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/50"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                  <button
-                    type="button"
+                  <div
+                    role="button"
+                    tabIndex={0}
                     onClick={() => toggleExpand(p.id)}
-                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        toggleExpand(p.id);
+                      }
+                    }}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
                   >
                     {expanded ? (
                       <ChevronDown className="h-4 w-4 shrink-0 text-zinc-400" />
@@ -269,6 +337,7 @@ export function RepostPagesPanel({
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-semibold text-white">{p.name}</span>
+                        <CopyPageNameButton pageName={p.name} size="xs" />
                         {p.page_group_name && (
                           <span
                             className="rounded px-1.5 py-0.5 text-[10px] text-zinc-200"
@@ -302,9 +371,10 @@ export function RepostPagesPanel({
                         </span>
                       </div>
                     </div>
-                  </button>
+                  </div>
 
                   <div className="flex shrink-0 items-center gap-2">
+                    <ManualPostButton fbPageId={p.fb_page_id} pageName={p.name} showLabel />
                     {p.effective_status === "locked_post_cooldown" && (
                       <button
                         type="button"
