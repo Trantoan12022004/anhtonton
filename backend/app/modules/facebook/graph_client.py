@@ -24,6 +24,26 @@ CANDIDATE_INSIGHTS_METRICS = [
 AUTH_OR_PERMISSION_ERROR_CODES = {10, 190, 200, 102, 463, 467}
 
 
+def format_meta_http_error(status_code: int, body_text: str) -> str:
+    """Format non-JSON HTTP error bodies (especially Meta HTML 502/503/504 pages) cleanly."""
+    snippet = (body_text or "").strip()
+    head = snippet[:250].lower()
+    is_html = "<html" in head or "<!doctype" in head or "<head" in head or "<title" in head
+    if is_html or status_code in (502, 503, 504):
+        if status_code == 502:
+            return "Server Meta tạm thời lỗi cổng kết nối (HTTP 502 Bad Gateway). Vui lòng thử lại sau ít phút."
+        if status_code == 503:
+            return "Server Meta tạm thời quá tải hoặc đang bảo trì (HTTP 503 Service Unavailable). Vui lòng thử lại sau ít phút."
+        if status_code == 504:
+            return "Server Meta phản hồi quá thời gian chờ (HTTP 504 Gateway Timeout). Vui lòng thử lại sau ít phút."
+        if status_code >= 500:
+            return f"Server Meta tạm thời gặp sự cố (HTTP {status_code}). Vui lòng thử lại sau ít phút."
+        return f"Meta trả về trang lỗi HTTP {status_code} (không phải JSON)."
+    if not snippet:
+        return f"HTTP {status_code} (Meta trả về phản hồi rỗng)."
+    return f"HTTP {status_code}: {snippet[:300]}"
+
+
 class MetaGraphError(Exception):
     def __init__(
         self,
@@ -94,7 +114,7 @@ class MetaGraphClient:
         except ValueError as exc:
             if response.is_error:
                 raise MetaGraphError(
-                    message=f"HTTP {response.status_code}: {response.text[:300]}",
+                    message=format_meta_http_error(response.status_code, response.text),
                     status_code=response.status_code,
                 ) from exc
             raise MetaGraphError(message="Meta Graph API trả về dữ liệu không phải JSON.") from exc
@@ -113,7 +133,7 @@ class MetaGraphClient:
 
         if response.is_error:
             raise MetaGraphError(
-                message=f"HTTP {response.status_code}: {response.text[:300]}",
+                message=format_meta_http_error(response.status_code, response.text),
                 status_code=response.status_code,
             )
 
