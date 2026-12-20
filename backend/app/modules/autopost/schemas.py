@@ -51,6 +51,7 @@ class AutoPostSettingsOut(BaseModel):
     max_posts_per_token_per_hour: int = 8
     token_distribution_mode: TokenDistributionMode = "round_robin"
     error_368_token_lock_threshold: int = 2
+    auto_delete_suspended_pages: bool = True
     auto_set_avatar_on_first_post: bool = True
     avatar_crop_mode: AvatarCropMode = "square_center"
     avatar_delay_min_seconds: int = 30
@@ -78,6 +79,7 @@ class AutoPostSettingsUpdate(BaseModel):
     max_posts_per_token_per_hour: int | None = Field(default=None, ge=0, le=60)
     token_distribution_mode: TokenDistributionMode | None = None
     error_368_token_lock_threshold: int | None = Field(default=None, ge=1, le=5)
+    auto_delete_suspended_pages: bool | None = None
     auto_set_avatar_on_first_post: bool | None = None
     avatar_crop_mode: AvatarCropMode | None = None
     avatar_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)

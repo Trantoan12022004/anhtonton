@@ -32,6 +32,8 @@ from app.modules.facebook.schemas import (
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
     TokenCreate,
+    TokenErrorLogClearResponse,
+    TokenErrorLogListResponse,
     TokenGroupCreate,
     TokenGroupOut,
     TokenGroupUpdate,
@@ -434,3 +436,31 @@ async def post_auto_provision_bm_token(
         inline=inline,
         background_tasks=_background_tasks,
     )
+
+
+# --- Persistent Token Error & Auto-Purged Suspended Page History ---
+
+
+@router.get("/error-logs", response_model=TokenErrorLogListResponse)
+def get_token_error_logs(
+    event_type: str | None = Query(default=None),
+    token_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> TokenErrorLogListResponse:
+    return service.list_token_error_logs(
+        db,
+        event_type=event_type,
+        token_id=token_id,
+        search=search,
+        limit=limit,
+    )
+
+
+@router.delete("/error-logs", response_model=TokenErrorLogClearResponse)
+def delete_token_error_logs(
+    event_type: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> TokenErrorLogClearResponse:
+    return service.clear_token_error_logs(db, event_type=event_type)

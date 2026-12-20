@@ -315,3 +315,29 @@ class FbPageAssignJob(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class FbTokenErrorLog(Base):
+    """Persistent audit log of Token errors/locks and auto-purged suspended Pages."""
+
+    __tablename__ = "fb_token_error_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # "page_suspended_purged" | "page_suspended_locked" | "page_access_lost" | "token_locked" | "page_error_368"
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # "autopost" | "analytics_sync" | "page_refresh" | "token_verify" | "manual"
+    source: Mapped[str] = mapped_column(String(32), default="autopost", nullable=False, index=True)
+    token_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("fb_tokens.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    token_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    fb_page_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    page_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    campaign_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    error_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_subcode: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    action_taken: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )

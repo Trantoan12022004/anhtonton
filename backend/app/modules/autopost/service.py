@@ -60,6 +60,7 @@ from app.modules.autopost.schemas import (
 from app.modules.content import service as content_service
 from app.modules.content.models import ContentItem
 from app.modules.content.schemas import ContentItemCreate
+from app.modules.facebook import service as facebook_service
 from app.modules.facebook.graph_client import MetaGraphError
 from app.modules.facebook.models import FbPage, FbToken, FbTokenGroup, FbTokenPage
 from app.modules.media.downloader import VideoDownloadError, VideoDownloader, get_video_downloader
@@ -413,6 +414,7 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         error_368_token_lock_threshold=_clamp_368_threshold(
             getattr(s, "error_368_token_lock_threshold", 2)
         ),
+        auto_delete_suspended_pages=bool(getattr(s, "auto_delete_suspended_pages", True)),
         auto_set_avatar_on_first_post=bool(s.auto_set_avatar_on_first_post),
         avatar_crop_mode=crop_mode,  # type: ignore[arg-type]
         avatar_delay_min_seconds=int(s.avatar_delay_min_seconds),
@@ -459,6 +461,8 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.token_distribution_mode = _normalize_token_distribution_mode(payload.token_distribution_mode)
     if payload.error_368_token_lock_threshold is not None:
         s.error_368_token_lock_threshold = _clamp_368_threshold(payload.error_368_token_lock_threshold)
+    if payload.auto_delete_suspended_pages is not None:
+        s.auto_delete_suspended_pages = bool(payload.auto_delete_suspended_pages)
     if payload.auto_set_avatar_on_first_post is not None:
         s.auto_set_avatar_on_first_post = bool(payload.auto_set_avatar_on_first_post)
     if payload.avatar_crop_mode is not None:
@@ -1912,6 +1916,7 @@ async def run_campaign_by_id(
             error_368_threshold = _clamp_368_threshold(
                 getattr(settings, "error_368_token_lock_threshold", 2)
             )
+            auto_delete_suspended = bool(getattr(settings, "auto_delete_suspended_pages", True))
             auto_avatar_enabled = bool(settings.auto_set_avatar_on_first_post)
             avatar_crop_mode = (
                 settings.avatar_crop_mode
@@ -1962,6 +1967,7 @@ async def run_campaign_by_id(
                 if not c_pages:
                     return True
                 c_page = c_pages[0]
+                c_page_id = c_page.id
                 c_page_name = c_page.name
                 c_fb_page_id = c_page.fb_page_id
                 c_fb_reel_id = it_c.fb_reel_id
@@ -2069,6 +2075,48 @@ async def run_campaign_by_id(
                 except MetaGraphError as exc:
                     comment_err = exc.format_short()
                     err_kind = classify_publish_error(exc)
+                    if err_kind == "page_suspended":
+                        with session_factory() as db:
+                            if auto_delete_suspended:
+                                facebook_service.purge_suspended_page_locally(
+                                    db,
+                                    c_page_id,
+                                    reason=f"Page bị đình chỉ / không truy cập được khi bình luận: {comment_err}",
+                                    source="autopost",
+                                    token_id=cc_tok_id,
+                                    token_name=cc_tok_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=comment_err,
+                                )
+                                db.commit()
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                return True
+                            else:
+                                analytics_service.apply_post_error_lock(
+                                    db, c_page_id, f"Page bị đình chỉ/không truy cập được: {comment_err}"
+                                )
+                                facebook_service.record_token_error_log(
+                                    db,
+                                    event_type="page_suspended_locked",
+                                    source="autopost",
+                                    token_id=cc_tok_id,
+                                    token_name=cc_tok_name,
+                                    fb_page_id=c_fb_page_id,
+                                    page_name=c_page_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=comment_err,
+                                    action_taken="Giữ Token sống & khóa riêng Page bị đình chỉ (tắt tự xóa).",
+                                )
+                                db.commit()
+                        break
+                    if err_kind == "page_access_lost":
+                        if c_idx + 1 < len(c_candidates):
+                            continue
+                        break
                     if err_kind == "token_error" or should_halt_campaign(exc):
                         with session_factory() as db:
                             tok = db.get(FbToken, cc_tok_id)
@@ -2079,6 +2127,20 @@ async def run_campaign_by_id(
                                 tok.lock_source = "autopost"
                                 tok.lock_reason = f"Lỗi bình luận: {comment_err}"
                                 tok.last_error = comment_err
+                            facebook_service.record_token_error_log(
+                                db,
+                                event_type="token_locked",
+                                source="autopost",
+                                token_id=cc_tok_id,
+                                token_name=cc_tok_name,
+                                fb_page_id=c_fb_page_id,
+                                page_name=c_page_name,
+                                campaign_id=campaign_id,
+                                error_code=exc.code,
+                                error_subcode=exc.subcode,
+                                error_message=comment_err,
+                                action_taken=f"Khóa Token '{cc_tok_name}' do lỗi bình luận.",
+                            )
                             db.commit()
                         locked_token_ids_this_run.add(cc_tok_id)
                         if c_idx + 1 < len(c_candidates):
@@ -2373,6 +2435,7 @@ async def run_campaign_by_id(
                 tmp_avatar_path: Path | None = None
                 avatar_ok = False
                 avatar_err_msg: str | None = None
+                page_purged_during_avatar = False
                 try:
                     cfg_app = get_settings()
                     tmp_avatar_path = await asyncio.to_thread(
@@ -2417,7 +2480,61 @@ async def run_campaign_by_id(
                             break
                         except MetaGraphError as exc:
                             err_short = exc.format_short()
+                            av_kind = classify_publish_error(exc)
                             avatar_err_msg = f"Đổi Avatar thất bại ({a_tname}): {err_short}"
+                            if av_kind == "page_suspended":
+                                with session_factory() as db:
+                                    if auto_delete_suspended:
+                                        facebook_service.purge_suspended_page_locally(
+                                            db,
+                                            page_id,
+                                            reason=f"Page bị đình chỉ / không truy cập được khi đổi Avatar: {err_short}",
+                                            source="autopost",
+                                            token_id=a_tid,
+                                            token_name=a_tname,
+                                            campaign_id=campaign_id,
+                                            error_code=exc.code,
+                                            error_subcode=exc.subcode,
+                                            error_message=err_short,
+                                        )
+                                        _release_content_items_if_unclaimed(db, [content_item_id])
+                                        db.commit()
+                                        _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                        rt.message = f"Page '{page_name}' bị đình chỉ — đã tự xóa & chuyển sang Page tiếp theo"
+                                    else:
+                                        it_av = db.get(AutoPostItem, item_id)
+                                        if it_av is not None:
+                                            it_av.token_id = a_tid
+                                            it_av.status = "failed"
+                                            it_av.error_type = "page_error"
+                                            it_av.error_message = f"[Page bị đình chỉ — giữ Token sống] {err_short}"
+                                            it_av.updated_at = _utcnow()
+                                        _release_content_items_if_unclaimed(db, [content_item_id])
+                                        analytics_service.apply_post_error_lock(
+                                            db, page_id, f"Page bị đình chỉ/không truy cập được: {err_short}"
+                                        )
+                                        facebook_service.record_token_error_log(
+                                            db,
+                                            event_type="page_suspended_locked",
+                                            source="autopost",
+                                            token_id=a_tid,
+                                            token_name=a_tname,
+                                            fb_page_id=fb_page_id,
+                                            page_name=page_name,
+                                            campaign_id=campaign_id,
+                                            error_code=exc.code,
+                                            error_subcode=exc.subcode,
+                                            error_message=err_short,
+                                            action_taken="Giữ Token sống & khóa riêng Page bị đình chỉ (tắt tự xóa).",
+                                        )
+                                        db.commit()
+                                        _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                page_purged_during_avatar = True
+                                break
+                            if av_kind == "page_access_lost":
+                                if a_idx + 1 < len(candidates):
+                                    continue
+                                break
                             if should_halt_campaign(exc):
                                 with session_factory() as db:
                                     tok = db.get(FbToken, a_tid)
@@ -2428,6 +2545,20 @@ async def run_campaign_by_id(
                                         tok.lock_source = "autopost"
                                         tok.lock_reason = f"Lỗi đổi Avatar Page: {err_short}"
                                         tok.last_error = err_short
+                                    facebook_service.record_token_error_log(
+                                        db,
+                                        event_type="token_locked",
+                                        source="autopost",
+                                        token_id=a_tid,
+                                        token_name=a_tname,
+                                        fb_page_id=fb_page_id,
+                                        page_name=page_name,
+                                        campaign_id=campaign_id,
+                                        error_code=exc.code,
+                                        error_subcode=exc.subcode,
+                                        error_message=err_short,
+                                        action_taken=f"Khóa Token '{a_tname}' do lỗi đổi Avatar Page.",
+                                    )
                                     db.commit()
                                 locked_token_ids_this_run.add(a_tid)
                                 if a_idx + 1 < len(candidates):
@@ -2445,6 +2576,9 @@ async def run_campaign_by_id(
                             tmp_avatar_path.unlink(missing_ok=True)
                         except OSError:
                             pass
+
+                if page_purged_during_avatar:
+                    continue
 
                 if not avatar_ok and avatar_err_msg:
                     with session_factory() as db:
@@ -2488,6 +2622,7 @@ async def run_campaign_by_id(
             failover_history: list[str] = []
             first_368_candidate: dict[str, Any] | None = None
             first_368_exc: MetaGraphError | None = None
+            access_lost_candidates: list[tuple[dict[str, Any], MetaGraphError]] = []
 
             for cand_idx, cand in enumerate(candidates):
                 cand_token_id = int(cand["token_id"])
@@ -2640,6 +2775,41 @@ async def run_campaign_by_id(
                     used_token_name = cand_token_name
                     # This token succeeded -> clear any prior #368 suspicion streak on it
                     token_368_pages.pop(cand_token_id, None)
+                    # If previous token(s) lost admin access on THIS page while this token succeeded,
+                    # detach only the bad (token, page) link so that token stays healthy for all other pages!
+                    if access_lost_candidates:
+                        with session_factory() as db:
+                            for bad_cand, bad_exc in access_lost_candidates:
+                                bad_tid = int(bad_cand["token_id"])
+                                bad_tname = str(bad_cand["token_name"])
+                                bad_err = bad_exc.format_short()
+                                facebook_service.detach_page_link_locally(
+                                    db,
+                                    bad_tid,
+                                    page_id,
+                                    record_exclusion=True,
+                                    purge_orphan=False,
+                                    reason=f"Mất quyền quản trị trên Page '{page_name}': {bad_err}",
+                                    sync_bm_cache=False,
+                                )
+                                facebook_service.record_token_error_log(
+                                    db,
+                                    event_type="page_access_lost",
+                                    source="autopost",
+                                    token_id=bad_tid,
+                                    token_name=bad_tname,
+                                    fb_page_id=fb_page_id,
+                                    page_name=page_name,
+                                    campaign_id=campaign_id,
+                                    error_code=bad_exc.code,
+                                    error_subcode=bad_exc.subcode,
+                                    error_message=bad_err,
+                                    action_taken=(
+                                        f"Gỡ liên kết Page '{page_name}' khỏi Token '{bad_tname}' "
+                                        f"(giữ Token sống, đăng thành công bằng '{cand_token_name}')."
+                                    ),
+                                )
+                            db.commit()
                     # If a previous token hit #368 on THIS EXACT PAGE while this token succeeded,
                     # that proves the previous token itself is genuinely #368-blocked -> lock it now!
                     if first_368_candidate is not None and first_368_exc is not None:
@@ -2656,6 +2826,23 @@ async def run_campaign_by_id(
                                 tok.lock_source = "autopost"
                                 tok.lock_reason = f"Lỗi đăng Reels: {prev_err}"
                                 tok.last_error = prev_err
+                            facebook_service.record_token_error_log(
+                                db,
+                                event_type="token_locked",
+                                source="autopost",
+                                token_id=prev_tid,
+                                token_name=prev_tname,
+                                fb_page_id=fb_page_id,
+                                page_name=page_name,
+                                campaign_id=campaign_id,
+                                error_code=first_368_exc.code,
+                                error_subcode=first_368_exc.subcode,
+                                error_message=prev_err,
+                                action_taken=(
+                                    f"Xác nhận Token '{prev_tname}' bị #368 (vì '{cand_token_name}' "
+                                    f"đăng được trên '{page_name}') → đã khóa Token."
+                                ),
+                            )
                             db.commit()
                         locked_token_ids_this_run.add(prev_tid)
                         meta_rate_guard.trip_circuit_breaker(prev_ptok, prev_err)
@@ -2670,6 +2857,136 @@ async def run_campaign_by_id(
                     err_short = exc.format_short()
                     halt_now = should_halt_campaign(exc)
                     is_368 = is_meta_368_error(exc)
+
+                    # ---- Page Suspended / Inaccessible (e.g. #190 "Page that is not accessible") ----
+                    # NEVER lock any Token and NEVER burn backup tokens on a dead/suspended Page!
+                    if err_kind == "page_suspended":
+                        with session_factory() as db:
+                            if auto_delete_suspended:
+                                facebook_service.purge_suspended_page_locally(
+                                    db,
+                                    page_id,
+                                    reason=f"Page bị đình chỉ / không truy cập được khi đăng Reels: {err_short}",
+                                    source="autopost",
+                                    token_id=cand_token_id,
+                                    token_name=cand_token_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=err_short,
+                                )
+                                _release_content_items_if_unclaimed(db, [content_item_id])
+                                db.commit()
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                rt.message = (
+                                    f"Page '{page_name}' bị đình chỉ — đã tự động xóa khỏi App & chuyển sang Page tiếp theo"
+                                )
+                            else:
+                                it = db.get(AutoPostItem, item_id)
+                                if it is not None:
+                                    it.token_id = cand_token_id
+                                    it.status = "failed"
+                                    it.error_type = "page_error"
+                                    it.error_message = (
+                                        f"[Page bị đình chỉ / không truy cập được — giữ Token '{cand_token_name}' sống] {err_short}"
+                                    )
+                                    it.updated_at = _utcnow()
+                                _release_content_items_if_unclaimed(db, [content_item_id])
+                                analytics_service.apply_post_error_lock(
+                                    db, page_id, f"Page bị đình chỉ / không truy cập được: {err_short}"
+                                )
+                                facebook_service.record_token_error_log(
+                                    db,
+                                    event_type="page_suspended_locked",
+                                    source="autopost",
+                                    token_id=cand_token_id,
+                                    token_name=cand_token_name,
+                                    fb_page_id=fb_page_id,
+                                    page_name=page_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=err_short,
+                                    action_taken="Giữ Token sống & khóa riêng Page bị đình chỉ (tắt tự xóa).",
+                                )
+                                db.commit()
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                        break
+
+                    # ---- Page Impersonation Denied (#190 subcode 492: lost admin/editor role on THIS Page) ----
+                    # NEVER lock the Token globally; try other backup tokens first, and only purge Page if ALL tokens fail!
+                    if err_kind == "page_access_lost":
+                        access_lost_candidates.append((cand, exc))
+                        has_next_backup = any(
+                            int(c["token_id"]) not in locked_token_ids_this_run
+                            for c in candidates[cand_idx + 1 :]
+                        )
+                        if has_next_backup:
+                            next_c = next(
+                                c
+                                for c in candidates[cand_idx + 1 :]
+                                if int(c["token_id"]) not in locked_token_ids_this_run
+                            )
+                            note = (
+                                f"Token '{cand_token_name}' mất quyền trên '{page_name}' → "
+                                f"giữ Token sống, thử Dự phòng '{next_c['token_name']}'"
+                            )
+                            failover_history.append(note)
+                            rt.item_failover_notes[item_id] = note
+                            rt.stage_label = note
+                            continue
+
+                        with session_factory() as db:
+                            if auto_delete_suspended:
+                                facebook_service.purge_suspended_page_locally(
+                                    db,
+                                    page_id,
+                                    reason=f"Tất cả Token đều mất quyền truy cập Page '{page_name}': {err_short}",
+                                    source="autopost",
+                                    token_id=cand_token_id,
+                                    token_name=cand_token_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=err_short,
+                                )
+                                _release_content_items_if_unclaimed(db, [content_item_id])
+                                db.commit()
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                                rt.message = (
+                                    f"Page '{page_name}' mất toàn bộ quyền truy cập — đã tự xóa & chuyển sang Page tiếp theo"
+                                )
+                            else:
+                                it = db.get(AutoPostItem, item_id)
+                                if it is not None:
+                                    it.token_id = cand_token_id
+                                    it.status = "failed"
+                                    it.error_type = "page_error"
+                                    it.error_message = (
+                                        f"[Mất quyền quản trị trên Page — giữ Token sống] {err_short}"
+                                    )
+                                    it.updated_at = _utcnow()
+                                _release_content_items_if_unclaimed(db, [content_item_id])
+                                analytics_service.apply_post_error_lock(
+                                    db, page_id, f"Tất cả Token mất quyền trên Page: {err_short}"
+                                )
+                                facebook_service.record_token_error_log(
+                                    db,
+                                    event_type="page_access_lost",
+                                    source="autopost",
+                                    token_id=cand_token_id,
+                                    token_name=cand_token_name,
+                                    fb_page_id=fb_page_id,
+                                    page_name=page_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=err_short,
+                                    action_taken="Tất cả Token mất quyền trên Page — giữ Token sống & khóa riêng Page.",
+                                )
+                                db.commit()
+                                _refresh_campaign_counters(db, campaign_id, allow_complete=False)
+                        break
 
                     # ---- Smart #368 Page-vs-Token Discrimination (when threshold >= 2) ----
                     if is_368 and error_368_threshold > 1:
@@ -2732,6 +3049,21 @@ async def run_campaign_by_id(
                                         _release_content_items_if_unclaimed(db, [it.content_item_id])
                                     db.commit()
                                     analytics_service.apply_post_error_lock(db, page_id, page_lock_reason)
+                                    facebook_service.record_token_error_log(
+                                        db,
+                                        event_type="page_error_368",
+                                        source="autopost",
+                                        token_id=cand_token_id,
+                                        token_name=cand_token_name,
+                                        fb_page_id=fb_page_id,
+                                        page_name=page_name,
+                                        campaign_id=campaign_id,
+                                        error_code=exc.code,
+                                        error_subcode=exc.subcode,
+                                        error_message=err_short,
+                                        action_taken=f"Cô lập Page #368 — giữ Token '{cand_token_name}' sống kiểm chứng.",
+                                    )
+                                    db.commit()
                                     _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                                 break
                             # Reached threshold (e.g. 2nd distinct page hit #368 on same token) -> lock token below!
@@ -2756,6 +3088,21 @@ async def run_campaign_by_id(
                                     _release_content_items_if_unclaimed(db, [it.content_item_id])
                                 db.commit()
                                 analytics_service.apply_post_error_lock(db, page_id, page_lock_reason)
+                                facebook_service.record_token_error_log(
+                                    db,
+                                    event_type="page_error_368",
+                                    source="autopost",
+                                    token_id=cand_token_id,
+                                    token_name=cand_token_name,
+                                    fb_page_id=fb_page_id,
+                                    page_name=page_name,
+                                    campaign_id=campaign_id,
+                                    error_code=exc.code,
+                                    error_subcode=exc.subcode,
+                                    error_message=err_short,
+                                    action_taken=f"Xác nhận #368 cấp Page — giữ cả Token '{prev_tname}' & '{cand_token_name}' sống.",
+                                )
+                                db.commit()
                                 _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                             break
 
@@ -2769,6 +3116,20 @@ async def run_campaign_by_id(
                                 tok.lock_source = "autopost"
                                 tok.lock_reason = f"Lỗi đăng Reels: {err_short}"
                                 tok.last_error = err_short
+                            facebook_service.record_token_error_log(
+                                db,
+                                event_type="token_locked",
+                                source="autopost",
+                                token_id=cand_token_id,
+                                token_name=cand_token_name,
+                                fb_page_id=fb_page_id,
+                                page_name=page_name,
+                                campaign_id=campaign_id,
+                                error_code=exc.code,
+                                error_subcode=exc.subcode,
+                                error_message=err_short,
+                                action_taken=f"Khóa Token '{cand_token_name}' do lỗi đăng Reels.",
+                            )
                             db.commit()
                         locked_token_ids_this_run.add(cand_token_id)
 

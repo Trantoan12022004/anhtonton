@@ -7,7 +7,11 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import SessionLocal
-from app.core.meta_rate_guard import is_sync_abort_error
+from app.core.meta_rate_guard import (
+    is_page_impersonation_denied_error,
+    is_page_suspended_or_inaccessible_error,
+    is_sync_abort_error,
+)
 from app.core.security import decrypt_secret
 from app.modules.analytics.detach_service import (
     build_bm_resolution_maps,
@@ -1221,6 +1225,21 @@ async def _fetch_remote_page_bundle(
             return True, stats, remote_reels, None, False
         except MetaGraphError as exc:
             last_exc = exc
+            if is_page_suspended_or_inaccessible_error(exc):
+                # Page itself is suspended/inaccessible -> do NOT burn backup tokens or abort other pages!
+                code_str = str(exc.code) if exc.code is not None else ""
+                sub_str = str(exc.subcode) if exc.subcode is not None else ""
+                tid_str = str(tok_id) if tok_id is not None else ""
+                return (
+                    False,
+                    None,
+                    [],
+                    f"PAGE_SUSPENDED::{tid_str}::{code_str}::{sub_str}::{exc.format_short()}",
+                    False,
+                )
+            if is_page_impersonation_denied_error(exc):
+                # Token lost role on this single Page -> try next backup token without aborting token globally
+                continue
             if is_sync_abort_error(exc):
                 saw_abort_error = True
                 if tok_id is not None and aborted_token_ids is not None:
@@ -1487,6 +1506,17 @@ async def run_sync_job_by_id(
         abort_reasons: list[str] = []
         errors: list[str] = []
 
+        from app.modules.autopost.models import AutoPostSettings
+        from app.modules.facebook import service as facebook_service
+
+        with session_factory() as db:
+            ap_set = db.get(AutoPostSettings, 1)
+            auto_delete_suspended = (
+                bool(getattr(ap_set, "auto_delete_suspended_pages", True))
+                if ap_set is not None
+                else True
+            )
+
         async def _sync_one_worker(
             pid: int,
             fb_page_id: str | None,
@@ -1580,11 +1610,54 @@ async def run_sync_job_by_id(
                         page_row = db.execute(
                             select(FbPage).where(FbPage.id == pid)
                         ).scalar_one_or_none()
+                        suspended_handled = False
                         if page_row is not None:
                             if ok and stats is not None:
                                 _persist_page_sync_success(
                                     db, page_row, stats, remote_reels, _utcnow(), sync_mode=sync_mode
                                 )
+                            elif isinstance(err, str) and err.startswith("PAGE_SUSPENDED::"):
+                                parts = err.split("::", 4)
+                                s_tid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                                s_code = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
+                                s_sub = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+                                clean_err = parts[4] if len(parts) > 4 else err
+                                tok_row = db.get(FbToken, s_tid) if s_tid is not None else None
+                                s_tname = tok_row.name if tok_row is not None else None
+                                if auto_delete_suspended:
+                                    facebook_service.purge_suspended_page_locally(
+                                        db,
+                                        page_row.id,
+                                        reason=f"Page bị đình chỉ / không truy cập được khi đồng bộ Analytics: {clean_err}",
+                                        source="analytics_sync",
+                                        token_id=s_tid,
+                                        token_name=s_tname,
+                                        error_code=s_code,
+                                        error_subcode=s_sub,
+                                        error_message=clean_err,
+                                    )
+                                    suspended_handled = True
+                                    err = f"Đã tự xóa Page bị đình chỉ ({clean_err})"
+                                else:
+                                    st = _get_or_create_page_state(db, page_row.id)
+                                    st.last_error = clean_err
+                                    apply_post_error_lock(
+                                        db, page_row.id, f"Page bị đình chỉ / không truy cập được: {clean_err}"
+                                    )
+                                    facebook_service.record_token_error_log(
+                                        db,
+                                        event_type="page_suspended_locked",
+                                        source="analytics_sync",
+                                        token_id=s_tid,
+                                        token_name=s_tname,
+                                        fb_page_id=page_row.fb_page_id,
+                                        page_name=page_row.name,
+                                        error_code=s_code,
+                                        error_subcode=s_sub,
+                                        error_message=clean_err,
+                                        action_taken="Giữ Token sống & khóa riêng Page bị đình chỉ khi đồng bộ (tắt tự xóa).",
+                                    )
+                                    err = clean_err
                             elif err != "SKIPPED_NO_ACTIVE_TOKEN":
                                 st = _get_or_create_page_state(db, page_row.id)
                                 st.last_error = err
@@ -1593,8 +1666,10 @@ async def run_sync_job_by_id(
                         job_row.current_page_name = page_name
                         if ok:
                             job_row.succeeded_pages += 1
-                        elif err == "SKIPPED_NO_ACTIVE_TOKEN":
+                        elif err == "SKIPPED_NO_ACTIVE_TOKEN" or suspended_handled:
                             job_row.skipped_pages += 1
+                            if suspended_handled and err:
+                                errors.append(f"{page_name or pid}: {err}")
                         else:
                             job_row.failed_pages += 1
                             if err:

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2,
   CheckCircle2,
+  History,
   KeyRound,
   Layers,
   Lock,
@@ -31,6 +32,7 @@ import { AssignPagesModal } from "./components/AssignPagesModal";
 import { BmAdminTab } from "./components/BmAdminTab";
 import { PagesOverviewTab } from "./components/PagesOverviewTab";
 import { TokenCard } from "./components/TokenCard";
+import { TokenErrorLogsTab } from "./components/TokenErrorLogsTab";
 import { VerifyModal, type VerifyTarget } from "./components/VerifyModal";
 import type {
   FbTokenItem,
@@ -40,7 +42,7 @@ import type {
   TokenVerifyResponse,
 } from "./types";
 
-type ActiveTab = "tokens" | "pages" | "bm_admin";
+type ActiveTab = "tokens" | "pages" | "bm_admin" | "error_logs";
 type TokenFilter = "all" | "active" | "locked";
 
 export function FacebookPagesModule() {
@@ -392,6 +394,18 @@ export function FacebookPagesModule() {
           <Building2 className="h-4 w-4" />
           Quản trị BM (Admin)
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("error_logs")}
+          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
+            activeTab === "error_logs"
+              ? "border-rose-500 text-rose-300"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          <History className="h-4 w-4" />
+          Lịch sử lỗi &amp; Page đã xóa
+        </button>
       </div>
 
       {banner && (
@@ -432,6 +446,8 @@ export function FacebookPagesModule() {
           }}
           onNavigateToBmAdmin={() => setActiveTab("bm_admin")}
         />
+      ) : activeTab === "error_logs" ? (
+        <TokenErrorLogsTab tokens={allTokens} />
       ) : activeTab === "bm_admin" ? (
         <BmAdminTab
           onAssignPagesToToken={(fbPageIds, bmId) => {

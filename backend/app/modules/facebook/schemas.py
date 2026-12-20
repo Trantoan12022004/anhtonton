@@ -580,3 +580,45 @@ class BmAutoProvisionTokenResponse(BaseModel):
     assigned_pages_queued: int = 0
     warnings: list[str] = Field(default_factory=list)
     message: str
+
+
+# --- Token & Suspended Page Error History Logs ---
+
+
+TokenErrorEventType = Literal[
+    "page_suspended_purged",
+    "page_suspended_locked",
+    "page_access_lost",
+    "token_locked",
+    "page_error_368",
+]
+
+
+class TokenErrorLogOut(BaseModel):
+    id: int
+    event_type: str
+    source: str
+    token_id: int | None = None
+    token_name: str | None = None
+    fb_page_id: str | None = None
+    page_name: str | None = None
+    campaign_id: int | None = None
+    error_code: int | None = None
+    error_subcode: int | None = None
+    error_message: str
+    action_taken: str
+    created_at: datetime
+
+
+class TokenErrorLogListResponse(BaseModel):
+    total: int
+    purged_pages_count: int
+    token_locked_count: int
+    page_368_count: int
+    access_lost_count: int
+    items: list[TokenErrorLogOut] = Field(default_factory=list)
+
+
+class TokenErrorLogClearResponse(BaseModel):
+    deleted_count: int
+    message: str

@@ -23,6 +23,7 @@ from app.modules.facebook.models import (
     FbBmSystemUser,
     FbPage,
     FbToken,
+    FbTokenErrorLog,
     FbTokenGroup,
     FbTokenPage,
     FbTokenPageExclusion,
@@ -39,6 +40,9 @@ from app.modules.facebook.schemas import (
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
     TokenCreate,
+    TokenErrorLogClearResponse,
+    TokenErrorLogListResponse,
+    TokenErrorLogOut,
     TokenGroupCreate,
     TokenGroupOut,
     TokenGroupUpdate,
@@ -113,6 +117,217 @@ def _loads_insights_sample(raw: str | None) -> list[InsightMetricSample]:
         return [InsightMetricSample(**item) for item in parsed if isinstance(item, dict)]
     except (json.JSONDecodeError, ValueError):
         return []
+
+
+MAX_TOKEN_ERROR_LOGS = 1000
+
+
+def record_token_error_log(
+    db: Session,
+    *,
+    event_type: str,
+    source: str,
+    error_message: str,
+    action_taken: str,
+    token_id: int | None = None,
+    token_name: str | None = None,
+    fb_page_id: str | None = None,
+    page_name: str | None = None,
+    campaign_id: int | None = None,
+    error_code: int | None = None,
+    error_subcode: int | None = None,
+) -> FbTokenErrorLog:
+    """Append a persistent audit entry to fb_token_error_logs and keep table bounded."""
+    row = FbTokenErrorLog(
+        event_type=str(event_type)[:32],
+        source=str(source)[:32],
+        token_id=token_id,
+        token_name=(token_name or None),
+        fb_page_id=(fb_page_id or None),
+        page_name=(page_name or None),
+        campaign_id=campaign_id,
+        error_code=error_code,
+        error_subcode=error_subcode,
+        error_message=(error_message or "")[:2000],
+        action_taken=(action_taken or "")[:1000],
+        created_at=_utcnow(),
+    )
+    db.add(row)
+    db.flush()
+
+    total_rows = int(db.execute(select(func.count(FbTokenErrorLog.id))).scalar() or 0)
+    if total_rows > MAX_TOKEN_ERROR_LOGS + 50:
+        cutoff_id = db.execute(
+            select(FbTokenErrorLog.id)
+            .order_by(FbTokenErrorLog.id.desc())
+            .offset(MAX_TOKEN_ERROR_LOGS)
+            .limit(1)
+        ).scalar_one_or_none()
+        if cutoff_id is not None:
+            db.execute(delete(FbTokenErrorLog).where(FbTokenErrorLog.id <= cutoff_id))
+    return row
+
+
+def purge_suspended_page_locally(
+    db: Session,
+    page_id: int,
+    *,
+    reason: str,
+    source: str = "autopost",
+    token_id: int | None = None,
+    token_name: str | None = None,
+    campaign_id: int | None = None,
+    error_code: int | None = None,
+    error_subcode: int | None = None,
+    error_message: str | None = None,
+    record_exclusion: bool = True,
+) -> dict[str, Any]:
+    """Detach a suspended/inaccessible Page from ALL Tokens, add sync exclusions, purge FbPage + Analytics, and log event."""
+    page = (
+        db.execute(
+            select(FbPage)
+            .options(selectinload(FbPage.token_links).selectinload(FbTokenPage.token))
+            .where(FbPage.id == page_id)
+        )
+        .scalar_one_or_none()
+    )
+    if page is None:
+        return {"purged": False, "fb_page_id": None, "page_name": None, "detached_tokens": 0}
+
+    fb_page_id = page.fb_page_id
+    page_name = page.name
+    now = _utcnow()
+    links = list(page.token_links or [])
+    detached_count = 0
+
+    for link in links:
+        tid = link.token_id
+        db.delete(link)
+        detached_count += 1
+        if record_exclusion and fb_page_id:
+            existing_exc = db.execute(
+                select(FbTokenPageExclusion).where(
+                    FbTokenPageExclusion.token_id == tid,
+                    FbTokenPageExclusion.fb_page_id == fb_page_id,
+                )
+            ).scalar_one_or_none()
+            excl_reason = (reason or "Tự động xóa: Page bị đình chỉ / không truy cập được trên Facebook")[:300]
+            if existing_exc is None:
+                db.add(
+                    FbTokenPageExclusion(
+                        token_id=tid,
+                        fb_page_id=fb_page_id,
+                        page_name=page_name,
+                        reason=excl_reason,
+                        excluded_at=now,
+                    )
+                )
+            else:
+                existing_exc.page_name = page_name
+                existing_exc.reason = excl_reason
+                existing_exc.excluded_at = now
+
+    db.flush()
+    remove_bm_page_from_local_cache(db, None, fb_page_id)
+    purged_count = _purge_orphan_pages(db, [page_id])
+
+    record_token_error_log(
+        db,
+        event_type="page_suspended_purged",
+        source=source,
+        token_id=token_id,
+        token_name=token_name,
+        fb_page_id=fb_page_id,
+        page_name=page_name,
+        campaign_id=campaign_id,
+        error_code=error_code,
+        error_subcode=error_subcode,
+        error_message=error_message or reason,
+        action_taken=(
+            f"Đã tự động xóa Page '{page_name}' khỏi App (gỡ khỏi {detached_count} Token & chặn sync kéo lại), "
+            "giữ nguyên Token sống và chuyển sang Page kế tiếp."
+        ),
+    )
+    db.flush()
+    return {
+        "purged": purged_count > 0,
+        "fb_page_id": fb_page_id,
+        "page_name": page_name,
+        "detached_tokens": detached_count,
+    }
+
+
+def list_token_error_logs(
+    db: Session,
+    *,
+    event_type: str | None = None,
+    token_id: int | None = None,
+    search: str | None = None,
+    limit: int = 100,
+) -> TokenErrorLogListResponse:
+    counts_rows = db.execute(
+        select(FbTokenErrorLog.event_type, func.count(FbTokenErrorLog.id)).group_by(
+            FbTokenErrorLog.event_type
+        )
+    ).all()
+    count_by_type = {str(k): int(v) for k, v in counts_rows}
+    total_all = sum(count_by_type.values())
+
+    stmt = select(FbTokenErrorLog).order_by(desc(FbTokenErrorLog.created_at), desc(FbTokenErrorLog.id))
+    if event_type and event_type != "all":
+        stmt = stmt.where(FbTokenErrorLog.event_type == event_type)
+    if token_id is not None:
+        stmt = stmt.where(FbTokenErrorLog.token_id == token_id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        stmt = stmt.where(
+            FbTokenErrorLog.page_name.ilike(q)
+            | FbTokenErrorLog.fb_page_id.ilike(q)
+            | FbTokenErrorLog.token_name.ilike(q)
+            | FbTokenErrorLog.error_message.ilike(q)
+            | FbTokenErrorLog.action_taken.ilike(q)
+        )
+
+    rows = db.execute(stmt.limit(max(1, min(limit, 500)))).scalars().all()
+    items = [
+        TokenErrorLogOut(
+            id=r.id,
+            event_type=r.event_type,
+            source=r.source,
+            token_id=r.token_id,
+            token_name=r.token_name,
+            fb_page_id=r.fb_page_id,
+            page_name=r.page_name,
+            campaign_id=r.campaign_id,
+            error_code=r.error_code,
+            error_subcode=r.error_subcode,
+            error_message=r.error_message,
+            action_taken=r.action_taken,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+    return TokenErrorLogListResponse(
+        total=total_all,
+        purged_pages_count=count_by_type.get("page_suspended_purged", 0),
+        token_locked_count=count_by_type.get("token_locked", 0),
+        page_368_count=count_by_type.get("page_error_368", 0),
+        access_lost_count=count_by_type.get("page_access_lost", 0),
+        items=items,
+    )
+
+
+def clear_token_error_logs(db: Session, *, event_type: str | None = None) -> TokenErrorLogClearResponse:
+    stmt = delete(FbTokenErrorLog)
+    if event_type and event_type != "all":
+        stmt = stmt.where(FbTokenErrorLog.event_type == event_type)
+    res = db.execute(stmt)
+    deleted = int(res.rowcount or 0)
+    db.commit()
+    return TokenErrorLogClearResponse(
+        deleted_count=deleted,
+        message=f"Đã xóa {deleted} dòng nhật ký lỗi Token / Page.",
+    )
 
 
 def _lock_token(token: FbToken, reason: str, source: str = "meta_error") -> None:
@@ -334,6 +549,9 @@ def _purge_orphan_pages(db: Session, candidate_page_ids: list[int] | None = None
         db.execute(delete(FbReel).where(FbReel.id.in_(reel_ids)))
     db.execute(delete(FbPageSnapshot).where(FbPageSnapshot.page_id.in_(orphan_ids)))
     db.execute(delete(FbPageState).where(FbPageState.page_id.in_(orphan_ids)))
+    from app.modules.autopost.models import AutoPostItem
+
+    db.execute(delete(AutoPostItem).where(AutoPostItem.page_id.in_(orphan_ids)))
     db.execute(delete(FbPage).where(FbPage.id.in_(orphan_ids)))
     db.flush()
     return len(orphan_ids)

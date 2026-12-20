@@ -19,6 +19,7 @@ import type {
   TokenBatchVerifyPayload,
   TokenBatchVerifyResponse,
   TokenCreatePayload,
+  TokenErrorLogListResponse,
   TokenGroup,
   TokenGroupCreatePayload,
   TokenGroupUpdatePayload,
@@ -296,6 +297,28 @@ export function startAssignPagesJob(payload: PageAssignExecutePayload): Promise<
 
 export function fetchLatestAssignJob(): Promise<PageAssignJob | null> {
   return apiGet<PageAssignJob | null>("/facebook/pages/assign/jobs/latest");
+}
+
+export function fetchTokenErrorLogs(params?: {
+  eventType?: string | null;
+  tokenId?: number | null;
+  search?: string;
+  limit?: number;
+}): Promise<TokenErrorLogListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.eventType && params.eventType !== "all") qs.set("event_type", params.eventType);
+  if (params?.tokenId !== undefined && params?.tokenId !== null) {
+    qs.set("token_id", String(params.tokenId));
+  }
+  if (params?.search?.trim()) qs.set("search", params.search.trim());
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiGet<TokenErrorLogListResponse>(`/facebook/error-logs${suffix}`);
+}
+
+export function clearTokenErrorLogs(eventType?: string | null): Promise<void> {
+  const qs = eventType && eventType !== "all" ? `?event_type=${encodeURIComponent(eventType)}` : "";
+  return apiDelete(`/facebook/error-logs${qs}`);
 }
 
 export function cancelAssignPagesJob(jobId: number): Promise<PageAssignJob> {
