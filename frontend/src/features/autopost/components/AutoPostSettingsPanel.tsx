@@ -50,6 +50,7 @@ export function AutoPostSettingsPanel() {
   const [tokenDistributionMode, setTokenDistributionMode] =
     useState<TokenDistributionMode>("round_robin");
   const [error368Threshold, setError368Threshold] = useState<number>(2);
+  const [autoDeleteSuspendedPages, setAutoDeleteSuspendedPages] = useState<boolean>(true);
   const [autoSetAvatar, setAutoSetAvatar] = useState<boolean>(true);
   const [avatarCropMode, setAvatarCropMode] = useState<AvatarCropMode>("square_center");
   const [avatarDelayMin, setAvatarDelayMin] = useState<string>("30");
@@ -75,6 +76,7 @@ export function AutoPostSettingsPanel() {
     setMaxPostsPerHour(String(s.max_posts_per_token_per_hour ?? 8));
     setTokenDistributionMode(s.token_distribution_mode ?? "round_robin");
     setError368Threshold(s.error_368_token_lock_threshold ?? 2);
+    setAutoDeleteSuspendedPages(s.auto_delete_suspended_pages ?? true);
     setAutoSetAvatar(s.auto_set_avatar_on_first_post ?? true);
     setAvatarCropMode(s.avatar_crop_mode ?? "square_center");
     setAvatarDelayMin(String(s.avatar_delay_min_seconds ?? 30));
@@ -98,6 +100,7 @@ export function AutoPostSettingsPanel() {
         max_posts_per_token_per_hour: Math.max(0, Math.min(60, Number(maxPostsPerHour) || 0)),
         token_distribution_mode: tokenDistributionMode,
         error_368_token_lock_threshold: Math.max(1, Math.min(5, error368Threshold)),
+        auto_delete_suspended_pages: autoDeleteSuspendedPages,
         auto_set_avatar_on_first_post: autoSetAvatar,
         avatar_crop_mode: avatarCropMode,
         avatar_delay_min_seconds: Math.max(0, Math.min(1800, Number(avatarDelayMin) || 0)),
@@ -705,6 +708,26 @@ export function AutoPostSettingsPanel() {
             />
             <p className="text-[11px] text-zinc-400">
               Mặc định <strong>8 bài/giờ/Token</strong> (đặt <code>0</code> để tắt). Khi 1 Token đã đăng đủ 8 bài trong 60 phút gần nhất, chiến dịch sẽ <strong>tự động chờ</strong> đến khung giờ tiếp theo rồi đăng tiếp (không bỏ sót Page).
+            </p>
+          </div>
+
+          <div className="space-y-1.5 rounded-lg border border-rose-500/30 bg-rose-950/15 p-3">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-rose-200">
+              <input
+                type="checkbox"
+                checked={autoDeleteSuspendedPages}
+                onChange={(e) => setAutoDeleteSuspendedPages(e.target.checked)}
+                className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-rose-500"
+              />
+              <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+              Tự động xóa Page bị đình chỉ / không truy cập được &amp; chuyển sang Page kế tiếp
+            </label>
+            <p className="text-[11px] text-zinc-400">
+              Mặc định <strong>Bật</strong>. Khi Facebook trả lỗi Page bị đình chỉ/vô hiệu hóa (VD:{" "}
+              <code className="rounded bg-rose-500/15 px-1 py-0.5 text-rose-200">
+                #190 Page that is not accessible
+              </code>
+              ), hệ thống <strong>không khóa Token</strong>, tự giải phóng video chưa đăng về kho, xóa sạch Page chết khỏi App (chặn đồng bộ kéo lại), ghi vào <strong>Tab Token → Lịch sử lỗi &amp; Page đã xóa</strong>, và chạy thẳng sang Page tiếp theo.
             </p>
           </div>
         </div>

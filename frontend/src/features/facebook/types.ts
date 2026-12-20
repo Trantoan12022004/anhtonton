@@ -496,3 +496,40 @@ export interface BmAutoProvisionTokenResponse {
   warnings: string[];
   message: string;
 }
+
+export type TokenErrorEventType =
+  | "page_suspended_purged"
+  | "page_suspended_locked"
+  | "page_access_lost"
+  | "token_locked"
+  | "page_error_368";
+
+export interface TokenErrorLogItem {
+  id: number;
+  event_type: TokenErrorEventType | string;
+  source: string;
+  token_id: number | null;
+  token_name: string | null;
+  fb_page_id: string | null;
+  page_name: string | null;
+  campaign_id: number | null;
+  error_code: number | null;
+  error_subcode: number | null;
+  error_message: string;
+  action_taken: string;
+  created_at: string;
+}
+
+export interface TokenErrorLogListResponse {
+  total: number;
+  purged_pages_count: number;
+  token_locked_count: number;
+  page_368_count: number;
+  access_lost_count: number;
+  items: TokenErrorLogItem[];
+}
+
+export interface TokenErrorLogClearResponse {
+  deleted_count: number;
+  message: string;
+}

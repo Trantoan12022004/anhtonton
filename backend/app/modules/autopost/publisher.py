@@ -13,6 +13,8 @@ from app.core.meta_rate_guard import (
     inspect_response_usage,
     is_action_block_368,
     is_circuit_breaker_error,
+    is_page_impersonation_denied_error,
+    is_page_suspended_or_inaccessible_error,
     record_meta_error,
 )
 from app.core.proxy import (
@@ -42,7 +44,12 @@ def is_meta_368_error(exc: MetaGraphError) -> bool:
 
 
 def should_halt_campaign(exc: MetaGraphError) -> bool:
-    """Return True when Meta returns #368 / rate-limit / usage cooldown / fatal auth errors."""
+    """Return True when Meta returns #368 / rate-limit / usage cooldown / fatal auth errors.
+
+    Never halts the campaign for Page-specific suspended/inaccessible or single-page impersonation errors.
+    """
+    if is_page_suspended_or_inaccessible_error(exc) or is_page_impersonation_denied_error(exc):
+        return False
     if is_circuit_breaker_error(exc):
         return True
     if exc.code in AUTH_FATAL_ERROR_CODES:
@@ -50,14 +57,18 @@ def should_halt_campaign(exc: MetaGraphError) -> bool:
     return False
 
 
-def classify_publish_error(exc: MetaGraphError) -> Literal["token_error", "page_error", "transient"]:
-    """Classify Meta Graph API publishing failures into Token-level, Page-level, or transient errors.
-
-    Meta #368 (spam/action block) and rate-limit errors (#4, #17, #32, #613, usage > 70%) are ALWAYS
-    classified as `token_error` so the Token is locked and the entire Campaign halts immediately.
-    """
+def classify_publish_error(
+    exc: MetaGraphError,
+) -> Literal["token_error", "page_suspended", "page_access_lost", "page_error", "transient"]:
+    """Classify Meta Graph API publishing failures into Token-level, Page-suspended, Page-access-lost, Page-level, or transient errors."""
     msg = (exc.message or "").lower()
     err_type = (exc.error_type or "").lower()
+
+    # Check Page-specific suspended/inaccessible & impersonation-denied FIRST (Meta reuses code #190 for these!)
+    if is_page_suspended_or_inaccessible_error(exc):
+        return "page_suspended"
+    if is_page_impersonation_denied_error(exc):
+        return "page_access_lost"
 
     if is_circuit_breaker_error(exc):
         return "token_error"

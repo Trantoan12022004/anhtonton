@@ -35,6 +35,7 @@ class AutoPostSettings(Base):
     )
     # Number of distinct pages hitting Meta #368 consecutively on the same token before locking the token
     error_368_token_lock_threshold: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    auto_delete_suspended_pages: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     auto_set_avatar_on_first_post: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     # "square_center" (720x720 center crop) | "original_frame" (raw 9:16 preview frame)
     avatar_crop_mode: Mapped[str] = mapped_column(String(32), default="square_center", nullable=False)

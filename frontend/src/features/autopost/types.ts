@@ -56,6 +56,7 @@ export interface AutoPostSettings {
   max_posts_per_token_per_hour: number;
   token_distribution_mode: TokenDistributionMode;
   error_368_token_lock_threshold: number;
+  auto_delete_suspended_pages?: boolean;
   auto_set_avatar_on_first_post: boolean;
   avatar_crop_mode: AvatarCropMode;
   avatar_delay_min_seconds: number;
@@ -83,6 +84,7 @@ export interface AutoPostSettingsUpdatePayload {
   max_posts_per_token_per_hour?: number;
   token_distribution_mode?: TokenDistributionMode;
   error_368_token_lock_threshold?: number;
+  auto_delete_suspended_pages?: boolean;
   auto_set_avatar_on_first_post?: boolean;
   avatar_crop_mode?: AvatarCropMode;
   avatar_delay_min_seconds?: number;

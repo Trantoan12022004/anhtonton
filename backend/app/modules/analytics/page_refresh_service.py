@@ -8,7 +8,11 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import SessionLocal
-from app.core.meta_rate_guard import is_circuit_breaker_error, meta_rate_guard
+from app.core.meta_rate_guard import (
+    is_circuit_breaker_error,
+    is_page_suspended_or_inaccessible_error,
+    meta_rate_guard,
+)
 from app.core.security import decrypt_secret
 from app.modules.analytics.models import FbPageRefreshJob, FbPageState, FbReel
 from app.modules.analytics.post_delete_service import (
@@ -23,9 +27,10 @@ from app.modules.analytics.schemas import (
     PageRefreshPreviewResponse,
 )
 from app.modules.analytics.service import _get_or_create_page_state
-from app.modules.autopost.models import AutoPostCampaign, AutoPostItem
+from app.modules.autopost.models import AutoPostCampaign, AutoPostItem, AutoPostSettings
 from app.modules.content import service as content_service
 from app.modules.content.models import ContentItem
+from app.modules.facebook import service as facebook_service
 from app.modules.facebook.graph_client import MetaGraphClient, MetaGraphError
 from app.modules.facebook.models import FbPage, FbToken, FbTokenPage
 
@@ -701,6 +706,7 @@ async def run_refresh_job_by_id(
                             db.commit()
 
                     token_tripped = False
+                    page_suspended_exc: MetaGraphError | None = None
                     for oid in t_item["object_ids"]:
                         try:
                             ok = await graph_client.delete_post(ptok, oid)
@@ -713,6 +719,9 @@ async def run_refresh_job_by_id(
                             saw_non_not_found = True
                         except MetaGraphError as exc:
                             last_exc = exc
+                            if is_page_suspended_or_inaccessible_error(exc):
+                                page_suspended_exc = exc
+                                break
                             if is_circuit_breaker_error(exc):
                                 rate_limited_token_ids.add(tid)
                                 token_tripped = True
@@ -724,6 +733,28 @@ async def run_refresh_job_by_id(
                             continue
 
                     if item_deleted:
+                        break
+                    if page_suspended_exc is not None:
+                        with session_factory() as db:
+                            ap_set = db.get(AutoPostSettings, 1)
+                            auto_del = (
+                                bool(getattr(ap_set, "auto_delete_suspended_pages", True))
+                                if ap_set is not None
+                                else True
+                            )
+                            if auto_del:
+                                facebook_service.purge_suspended_page_locally(
+                                    db,
+                                    page_id,
+                                    reason=f"Page bị đình chỉ / không truy cập được khi Làm mới Page: {page_suspended_exc.format_short()}",
+                                    source="page_refresh",
+                                    token_id=tid,
+                                    token_name=tname,
+                                    error_code=page_suspended_exc.code,
+                                    error_subcode=page_suspended_exc.subcode,
+                                    error_message=page_suspended_exc.format_short(),
+                                )
+                                db.commit()
                         break
                     if token_tripped:
                         continue
@@ -766,7 +797,8 @@ async def run_refresh_job_by_id(
             content_released_count = 0
 
             with session_factory() as db:
-                if deleted_reel_row_ids:
+                page_still_exists = db.get(FbPage, page_id) is not None
+                if page_still_exists and deleted_reel_row_ids:
                     reel_rows = (
                         db.execute(select(FbReel).where(FbReel.id.in_(deleted_reel_row_ids)))
                         .scalars()
@@ -789,10 +821,11 @@ async def run_refresh_job_by_id(
                             ap.updated_at = _utcnow()
 
                 db.flush()
-                recalculate_page_state_kpis(db, page_id)
+                if page_still_exists:
+                    recalculate_page_state_kpis(db, page_id)
 
                 all_page_reels_cleared = page_failed_count == 0
-                if all_page_reels_cleared:
+                if page_still_exists and all_page_reels_cleared:
                     st = _get_or_create_page_state(db, page_id)
                     if clear_cooldown_lock and st.lock_type in ("post_cooldown", "post_error"):
                         st.lock_type = "none"

@@ -37,6 +37,26 @@ ACTION_BLOCK_KEYWORDS: tuple[str, ...] = (
     "bảo vệ cộng đồng khỏi spam",
 )
 
+PAGE_SUSPENDED_KEYWORDS: tuple[str, ...] = (
+    "belongs to a page that is not accessible",
+    "page that is not accessible",
+    "page is not accessible",
+    "page has been suspended",
+    "page is suspended",
+    "page has been disabled",
+    "page is disabled",
+    "page is unpublished",
+    "page has been unpublished",
+    "page was deleted",
+    "page has been deleted",
+    "page does not exist",
+)
+
+PAGE_IMPERSONATION_DENIED_KEYWORDS: tuple[str, ...] = (
+    "must be an administrator, editor, or moderator of the page in order to impersonate it",
+    "in order to impersonate it",
+)
+
 
 def token_fingerprint(token: str) -> str:
     """Hash access token into a non-reversible short key so raw secrets are never stored in memory."""
@@ -185,8 +205,30 @@ def is_circuit_breaker_error(exc: Any) -> bool:
     return any(kw in msg for kw in ACTION_BLOCK_KEYWORDS)
 
 
+def is_page_suspended_or_inaccessible_error(exc: Any) -> bool:
+    """Return True when Meta explicitly indicates the target Page is suspended/disabled/inaccessible (NOT a dead Token)."""
+    msg = str(getattr(exc, "message", None) or exc or "").lower()
+    if any(kw in msg for kw in PAGE_SUSPENDED_KEYWORDS):
+        return True
+    return False
+
+
+def is_page_impersonation_denied_error(exc: Any) -> bool:
+    """Return True when Meta #190 indicates this Token lost admin/editor permission on ONE specific Page."""
+    code = getattr(exc, "code", None)
+    subcode = getattr(exc, "subcode", None)
+    msg = str(getattr(exc, "message", None) or exc or "").lower()
+    if any(kw in msg for kw in PAGE_IMPERSONATION_DENIED_KEYWORDS):
+        return True
+    if code == 190 and subcode == 492:
+        return True
+    return False
+
+
 def is_sync_abort_error(exc: Any) -> bool:
     """Return True if a MetaGraphError should immediately abort a multi-page Analytics sync job."""
+    if is_page_suspended_or_inaccessible_error(exc) or is_page_impersonation_denied_error(exc):
+        return False
     if is_circuit_breaker_error(exc):
         return True
     code = getattr(exc, "code", None)
