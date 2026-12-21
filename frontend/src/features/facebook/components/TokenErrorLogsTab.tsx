@@ -10,6 +10,7 @@ import {
   Trash2,
   UserX,
 } from "lucide-react";
+import { formatGmt7DateTime } from "../../../shared/utils/datetime";
 import { clearTokenErrorLogs, fetchTokenErrorLogs } from "../api";
 import type { FbTokenItem } from "../types";
 
@@ -219,7 +220,7 @@ export function TokenErrorLogsTab({ tokens }: TokenErrorLogsTabProps) {
                   return (
                     <tr key={item.id} className="align-top hover:bg-zinc-900/70">
                       <td className="whitespace-nowrap px-3 py-2.5 text-[11px] text-zinc-400">
-                        <div>{new Date(item.created_at).toLocaleString("vi-VN")}</div>
+                        <div>{formatGmt7DateTime(item.created_at)}</div>
                         <div className="mt-0.5 text-[10px] text-zinc-500">
                           {SOURCE_LABELS[item.source] ?? item.source}
                           {item.campaign_id ? ` · CD #${item.campaign_id}` : ""}

@@ -29,7 +29,7 @@ class AutoPostSettings(Base):
     comment_delay_min_seconds: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     comment_delay_max_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     max_posts_per_token_per_hour: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
-    # "round_robin" | "priority_failover"
+    # "round_robin" | "priority_failover" | "daily_single_token"
     token_distribution_mode: Mapped[str] = mapped_column(
         String(24), default="round_robin", nullable=False
     )

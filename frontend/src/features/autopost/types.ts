@@ -1,6 +1,6 @@
 export type AutoPostMode = "normal" | "repost" | "top_views";
 export type CommentMode = "after_all" | "immediate";
-export type TokenDistributionMode = "round_robin" | "priority_failover";
+export type TokenDistributionMode = "round_robin" | "priority_failover" | "daily_single_token";
 export type AvatarCropMode = "square_center" | "original_frame";
 export type CampaignStatus =
   | "scheduled"
@@ -121,6 +121,10 @@ export interface AutoPostTokenOption {
   group_name: string | null;
   is_locked: boolean;
   page_count: number;
+  used_today?: boolean;
+  last_auto_post_date?: string | null;
+  last_auto_post_campaign_id?: number | null;
+  days_rested?: number | null;
 }
 
 export interface AutoPostPageGroup {

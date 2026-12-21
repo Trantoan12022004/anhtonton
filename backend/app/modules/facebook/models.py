@@ -51,6 +51,11 @@ class FbToken(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Daily single-token Auto Post rotation tracking (GMT+7 calendar day YYYY-MM-DD)
+    last_auto_post_date: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
+    last_auto_post_campaign_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_auto_post_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     post_check_status: Mapped[str] = mapped_column(String(32), default="untested", nullable=False)
     post_check_page_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     post_check_message: Mapped[str | None] = mapped_column(Text, nullable=True)

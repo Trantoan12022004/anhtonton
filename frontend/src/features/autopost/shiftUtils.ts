@@ -1,3 +1,4 @@
+import { getGmt7Hour } from "../../shared/utils/datetime";
 import type { AutoPostTokenGroup } from "./types";
 
 function normalizeShiftText(value: string): string {
@@ -56,12 +57,12 @@ function getShiftKeywordsForHour(hour: number): {
 
 export function describeShiftTimePeriod(scheduledLocal?: string | null): string {
   const ref = resolveReferenceDate(scheduledLocal);
-  return getShiftKeywordsForHour(ref.getHours()).label;
+  return getShiftKeywordsForHour(getGmt7Hour(ref)).label;
 }
 
 /**
- * Pick the default token group matching the target hour (either scheduled time
- * or current local clock time). Users can override the selection anytime.
+ * Pick the default token group matching the target hour in GMT+7 (either scheduled time
+ * or current GMT+7 clock time). Users can override the selection anytime.
  */
 export function pickTokenGroupForTime(
   tokenGroups: AutoPostTokenGroup[],
@@ -70,7 +71,7 @@ export function pickTokenGroupForTime(
   if (tokenGroups.length === 0) return null;
 
   const ref = resolveReferenceDate(scheduledLocal);
-  const { keywordGroups } = getShiftKeywordsForHour(ref.getHours());
+  const { keywordGroups } = getShiftKeywordsForHour(getGmt7Hour(ref));
 
   for (const keywords of keywordGroups) {
     const matches = tokenGroups.filter((tg) => {

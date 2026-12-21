@@ -75,6 +75,11 @@ export interface FbTokenItem {
   lock_reason: string | null;
   last_error: string | null;
   last_synced_at: string | null;
+  last_auto_post_date?: string | null;
+  last_auto_post_campaign_id?: number | null;
+  last_auto_post_at?: string | null;
+  used_today?: boolean;
+  days_rested?: number | null;
   page_count: number;
   enabled_page_count: number;
   post_check_status: "untested" | "passed" | "failed" | string;
@@ -205,6 +210,11 @@ export interface TokenPromotePrimaryResponse {
   token_id: number;
   token_name: string;
   updated_pages_count: number;
+  message: string;
+}
+
+export interface TokenDailyUsageResetResponse {
+  reset_count: number;
   message: string;
 }
 

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload, sessionmaker
 from app.core.database import SessionLocal
 from app.core.meta_rate_guard import AUTH_FATAL_ERROR_CODES, is_circuit_breaker_error, meta_rate_guard
 from app.core.security import decrypt_secret, encrypt_secret, hash_secret, mask_secret
+from app.core.time_utils import days_since_gmt7_date, ensure_utc, gmt7_today_str
 from app.modules.analytics.models import (
     FbPageSnapshot,
     FbPageState,
@@ -40,6 +41,7 @@ from app.modules.facebook.schemas import (
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
     TokenCreate,
+    TokenDailyUsageResetResponse,
     TokenErrorLogClearResponse,
     TokenErrorLogListResponse,
     TokenErrorLogOut,
@@ -303,7 +305,7 @@ def list_token_error_logs(
             error_subcode=r.error_subcode,
             error_message=r.error_message,
             action_taken=r.action_taken,
-            created_at=r.created_at,
+            created_at=ensure_utc(r.created_at) or _utcnow(),
         )
         for r in rows
     ]
@@ -368,6 +370,10 @@ def _serialize_token(token: FbToken) -> TokenOut:
     missing = [s for s in RECOMMENDED_SCOPES if s not in scopes] if scopes else []
     links = token.page_links or []
     enabled_count = sum(1 for link in links if link.is_enabled)
+    today_gmt7 = gmt7_today_str()
+    last_post_date = getattr(token, "last_auto_post_date", None)
+    used_today = bool(last_post_date and last_post_date == today_gmt7)
+    days_rested = days_since_gmt7_date(last_post_date, today_str=today_gmt7)
 
     return TokenOut(
         id=token.id,
@@ -383,24 +389,29 @@ def _serialize_token(token: FbToken) -> TokenOut:
         missing_recommended_scopes=missing,
         status=token.status,
         is_locked=token.is_locked,
-        locked_at=token.locked_at,
+        locked_at=ensure_utc(token.locked_at),
         lock_reason=token.lock_reason,
         lock_source=token.lock_source,
         last_error=token.last_error,
-        last_synced_at=token.last_synced_at,
+        last_synced_at=ensure_utc(token.last_synced_at),
+        last_auto_post_date=last_post_date,
+        last_auto_post_campaign_id=getattr(token, "last_auto_post_campaign_id", None),
+        last_auto_post_at=ensure_utc(getattr(token, "last_auto_post_at", None)),
+        used_today=used_today,
+        days_rested=days_rested,
         page_count=len(links),
         enabled_page_count=enabled_count,
         post_check_status=token.post_check_status,
         post_check_page_id=token.post_check_page_id,
         post_check_message=token.post_check_message,
-        post_checked_at=token.post_checked_at,
+        post_checked_at=ensure_utc(token.post_checked_at),
         insights_check_status=token.insights_check_status,
         insights_check_page_id=token.insights_check_page_id,
         insights_check_message=token.insights_check_message,
         insights_sample=_loads_insights_sample(token.insights_sample_json),
-        insights_checked_at=token.insights_checked_at,
-        created_at=token.created_at,
-        updated_at=token.updated_at,
+        insights_checked_at=ensure_utc(token.insights_checked_at),
+        created_at=ensure_utc(token.created_at) or _utcnow(),
+        updated_at=ensure_utc(token.updated_at) or _utcnow(),
     )
 
 
@@ -1728,4 +1739,46 @@ def promote_token_as_primary(db: Session, token_id: int) -> TokenPromotePrimaryR
         token_name=token.name,
         updated_pages_count=updated_pages,
         message=f"Đã đặt '{token.name}' làm Token Chính (#1) cho {len(by_page)} Fanpage ({updated_pages} Page thay đổi thứ tự).",
+    )
+
+
+def reset_token_daily_usage(
+    db: Session, token_id: int | None = None
+) -> TokenDailyUsageResetResponse:
+    """Clear today's GMT+7 daily-single-token usage mark for one Token or all Tokens used today."""
+    today_gmt7 = gmt7_today_str()
+    if token_id is not None:
+        tok = db.get(FbToken, token_id)
+        if tok is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy Token.")
+        tok.last_auto_post_date = None
+        tok.last_auto_post_campaign_id = None
+        tok.last_auto_post_at = None
+        tok.updated_at = _utcnow()
+        db.commit()
+        return TokenDailyUsageResetResponse(
+            reset_count=1,
+            message=f"Đã reset lượt đăng hôm nay (GMT+7) cho Token '{tok.name}'.",
+        )
+
+    tokens_today = (
+        db.execute(select(FbToken).where(FbToken.last_auto_post_date == today_gmt7))
+        .scalars()
+        .all()
+    )
+    now = _utcnow()
+    for tok in tokens_today:
+        tok.last_auto_post_date = None
+        tok.last_auto_post_campaign_id = None
+        tok.last_auto_post_at = None
+        tok.updated_at = now
+    db.commit()
+    cnt = len(tokens_today)
+    return TokenDailyUsageResetResponse(
+        reset_count=cnt,
+        message=(
+            f"Đã reset lượt đăng hôm nay (GMT+7) cho {cnt} Token."
+            if cnt > 0
+            else "Chưa có Token nào dùng lượt hôm nay (GMT+7)."
+        ),
     )
