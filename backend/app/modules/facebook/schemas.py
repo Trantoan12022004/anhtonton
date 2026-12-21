@@ -104,6 +104,11 @@ class TokenOut(BaseModel):
     lock_source: str | None = None
     last_error: str | None = None
     last_synced_at: datetime | None = None
+    last_auto_post_date: str | None = None
+    last_auto_post_campaign_id: int | None = None
+    last_auto_post_at: datetime | None = None
+    used_today: bool = False
+    days_rested: int | None = None
     page_count: int = 0
     enabled_page_count: int = 0
     post_check_status: str = "untested"
@@ -233,6 +238,11 @@ class TokenPromotePrimaryResponse(BaseModel):
     token_id: int
     token_name: str
     updated_pages_count: int
+    message: str
+
+
+class TokenDailyUsageResetResponse(BaseModel):
+    reset_count: int
     message: str
 
 

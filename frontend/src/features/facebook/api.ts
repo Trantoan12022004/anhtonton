@@ -19,6 +19,7 @@ import type {
   TokenBatchVerifyPayload,
   TokenBatchVerifyResponse,
   TokenCreatePayload,
+  TokenDailyUsageResetResponse,
   TokenErrorLogListResponse,
   TokenGroup,
   TokenGroupCreatePayload,
@@ -123,6 +124,15 @@ export function unlockToken(
 
 export function promoteTokenAsPrimary(tokenId: number): Promise<TokenPromotePrimaryResponse> {
   return apiPost<TokenPromotePrimaryResponse>(`/facebook/tokens/${tokenId}/set-primary`);
+}
+
+export function resetTokenDailyUsage(
+  tokenId?: number | null,
+): Promise<TokenDailyUsageResetResponse> {
+  if (tokenId !== undefined && tokenId !== null) {
+    return apiPost<TokenDailyUsageResetResponse>(`/facebook/tokens/${tokenId}/reset-daily-usage`);
+  }
+  return apiPost<TokenDailyUsageResetResponse>("/facebook/tokens/reset-daily-usage");
 }
 
 export function updatePageTokenPriorities(

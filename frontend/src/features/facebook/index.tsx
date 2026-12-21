@@ -8,6 +8,7 @@ import {
   Layers,
   Lock,
   Plus,
+  RotateCcw,
   Search,
   ShieldCheck,
   UserPlus,
@@ -20,6 +21,7 @@ import {
   fetchTokens,
   lockToken,
   promoteTokenAsPrimary,
+  resetTokenDailyUsage,
   startAssignPagesJob,
   syncToken,
   unlockToken,
@@ -68,6 +70,7 @@ export function FacebookPagesModule() {
   const [batchVerifyResult, setBatchVerifyResult] = useState<TokenBatchVerifyResponse | null>(null);
   const [syncingTokenId, setSyncingTokenId] = useState<number | null>(null);
   const [promotingTokenId, setPromotingTokenId] = useState<number | null>(null);
+  const [resettingDailyTokenId, setResettingDailyTokenId] = useState<number | null>(null);
 
   const tokensQuery = useQuery({
     queryKey: ["fb-tokens", filter, search],
@@ -240,6 +243,24 @@ export function FacebookPagesModule() {
         text: `Đã mở khóa Token '${res.token.name}'. Bạn có thể bấm Kiểm tra hoặc Quét Page lại.`,
       });
       invalidateAll();
+    },
+  });
+
+  const resetDailyUsageMutation = useMutation({
+    mutationFn: async (tokenId?: number | null) => {
+      setResettingDailyTokenId(tokenId ?? -1);
+      try {
+        return await resetTokenDailyUsage(tokenId);
+      } finally {
+        setResettingDailyTokenId(null);
+      }
+    },
+    onSuccess: (res) => {
+      setBanner({ tone: "ok", text: res.message });
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: err.message });
     },
   });
 
@@ -535,6 +556,19 @@ export function FacebookPagesModule() {
             </div>
 
             <div className="flex items-center gap-2">
+              {allTokens.some((t) => t.used_today) && (
+                <button
+                  type="button"
+                  disabled={resetDailyUsageMutation.isPending}
+                  onClick={() => resetDailyUsageMutation.mutate(null)}
+                  title="Reset cờ 'Đã dùng hôm nay (GMT+7)' cho tất cả Token đã chạy hôm nay"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset lượt hôm nay ({allTokens.filter((t) => t.used_today).length})
+                </button>
+              )}
+
               {selectedTokenIds.length > 0 && (
                 <button
                   type="button"
@@ -596,6 +630,7 @@ export function FacebookPagesModule() {
                   onOpenVerify={openVerifySingle}
                   onLock={(tokenId) => lockMutation.mutate(tokenId)}
                   onUnlockOnly={(tokenId) => unlockOnlyMutation.mutate(tokenId)}
+                  onResetDailyUsage={(tokenId) => resetDailyUsageMutation.mutate(tokenId)}
                   onDelete={(token) => {
                     if (
                       window.confirm(
@@ -607,6 +642,7 @@ export function FacebookPagesModule() {
                   }}
                   isSyncing={syncingTokenId === tok.id}
                   isPromoting={promotingTokenId === tok.id}
+                  isResettingDaily={resettingDailyTokenId === tok.id}
                 />
               ))}
             </div>

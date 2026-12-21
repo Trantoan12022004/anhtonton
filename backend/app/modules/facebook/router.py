@@ -32,6 +32,7 @@ from app.modules.facebook.schemas import (
     TokenBatchVerifyRequest,
     TokenBatchVerifyResponse,
     TokenCreate,
+    TokenDailyUsageResetResponse,
     TokenErrorLogClearResponse,
     TokenErrorLogListResponse,
     TokenGroupCreate,
@@ -125,6 +126,21 @@ async def post_verify_tokens_batch(
     graph_client: MetaGraphClient = Depends(get_graph_client),
 ) -> TokenBatchVerifyResponse:
     return await service.verify_tokens_batch(db, payload, graph_client)
+
+
+@router.post("/tokens/reset-daily-usage", response_model=TokenDailyUsageResetResponse)
+def post_reset_all_tokens_daily_usage(
+    db: Session = Depends(get_db),
+) -> TokenDailyUsageResetResponse:
+    return service.reset_token_daily_usage(db, token_id=None)
+
+
+@router.post("/tokens/{token_id}/reset-daily-usage", response_model=TokenDailyUsageResetResponse)
+def post_reset_token_daily_usage(
+    token_id: int,
+    db: Session = Depends(get_db),
+) -> TokenDailyUsageResetResponse:
+    return service.reset_token_daily_usage(db, token_id=token_id)
 
 
 @router.patch("/tokens/{token_id}", response_model=TokenOut)

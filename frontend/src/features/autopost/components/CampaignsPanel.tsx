@@ -23,6 +23,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import { formatGmt7DateTime } from "../../../shared/utils/datetime";
 import {
   DeletePostsModal,
   type DeletePostTarget,
@@ -418,7 +419,7 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                         {c.scheduled_at && c.status === "scheduled" && (
                           <span className="inline-flex items-center gap-1 text-sky-400">
                             <CalendarClock className="h-3 w-3" />
-                            {new Date(c.scheduled_at).toLocaleString("vi-VN")}
+                            {formatGmt7DateTime(c.scheduled_at, false)} (GMT+7)
                           </span>
                         )}
                       </div>

@@ -22,6 +22,12 @@ from app.core.proxy import (
     test_outbound_proxy,
 )
 from app.core.security import decrypt_secret, encrypt_secret
+from app.core.time_utils import (
+    days_since_gmt7_date,
+    gmt7_today_str,
+    now_gmt7,
+    to_gmt7_date_str,
+)
 from app.modules.analytics import service as analytics_service
 from app.modules.analytics.models import FbPageGroup, FbPageState, FbReel
 from app.modules.autopost.models import AutoPostCampaign, AutoPostItem, AutoPostSettings
@@ -214,7 +220,12 @@ def _normalize_comment_mode(value: str | None) -> str:
 
 
 def _normalize_token_distribution_mode(value: str | None) -> str:
-    return "priority_failover" if (value or "").strip().lower() == "priority_failover" else "round_robin"
+    norm = (value or "").strip().lower()
+    if norm == "daily_single_token":
+        return "daily_single_token"
+    if norm == "priority_failover":
+        return "priority_failover"
+    return "round_robin"
 
 
 def _clamp_368_threshold(value: int | None) -> int:
@@ -612,6 +623,67 @@ def _compute_token_recent_load_map(
     return counts
 
 
+def _get_daily_used_token_ids(
+    db: Session,
+    *,
+    exclude_campaign_id: int | None = None,
+    today_str: str | None = None,
+) -> set[int]:
+    """Return token_ids that already used their single GMT+7 daily Auto Post slot in another campaign.
+
+    Considers:
+    1. Tokens stamped with `last_auto_post_date == today_gmt7` (excluding `exclude_campaign_id`).
+    2. Tokens currently reserved/used by another active campaign (`running`/`queued`/`paused`/today's `scheduled`).
+    """
+    today = today_str or gmt7_today_str()
+    used: set[int] = set()
+
+    stmt_tok = select(FbToken.id, FbToken.last_auto_post_campaign_id).where(
+        FbToken.last_auto_post_date == today
+    )
+    for tid, last_cid in db.execute(stmt_tok).all():
+        if exclude_campaign_id is not None and last_cid is not None and int(last_cid) == exclude_campaign_id:
+            continue
+        used.add(int(tid))
+
+    stmt_active = (
+        select(
+            AutoPostItem.token_id,
+            AutoPostCampaign.id,
+            AutoPostCampaign.status,
+            AutoPostCampaign.scheduled_at,
+            AutoPostCampaign.created_at,
+        )
+        .join(AutoPostCampaign, AutoPostItem.campaign_id == AutoPostCampaign.id)
+        .where(
+            AutoPostItem.token_id.is_not(None),
+            AutoPostCampaign.status.in_(ACTIVE_CAMPAIGN_STATUSES),
+            AutoPostItem.status.in_(("pending", "uploading", "published", "deleted")),
+        )
+    )
+    if exclude_campaign_id is not None:
+        stmt_active = stmt_active.where(AutoPostCampaign.id != exclude_campaign_id)
+    for tok_id, _cid, c_status, sched_at, created_at in db.execute(stmt_active).all():
+        if tok_id is None:
+            continue
+        if c_status == "scheduled":
+            if to_gmt7_date_str(sched_at) == today:
+                used.add(int(tok_id))
+        elif c_status == "running" or to_gmt7_date_str(created_at) == today:
+            used.add(int(tok_id))
+
+    return used
+
+
+def _token_daily_lru_key(lnk: FbTokenPage) -> tuple[str, float, int, int]:
+    """Sort key placing never-used / longest-rested (oldest GMT+7 date) tokens first."""
+    tok = lnk.token
+    last_date = (getattr(tok, "last_auto_post_date", None) or "0000-00-00") if tok is not None else "9999-99-99"
+    last_at = _ensure_utc(getattr(tok, "last_auto_post_at", None)) if tok is not None else None
+    last_ts = last_at.timestamp() if last_at is not None else 0.0
+    return (last_date, last_ts, int(lnk.priority or 1), lnk.id)
+
+
 def _order_active_links_for_distribution(
     active_links: list[FbTokenPage],
     *,
@@ -620,8 +692,10 @@ def _order_active_links_for_distribution(
     session_load: dict[int, int] | None = None,
     last_used_seq: dict[int, int] | None = None,
     preferred_token_id: int | None = None,
+    daily_used_token_ids: set[int] | None = None,
+    campaign_sticky_token_ids: set[int] | None = None,
 ) -> list[FbTokenPage]:
-    """Order active token links according to `round_robin` (least-loaded) or `priority_failover`.
+    """Order active token links according to `daily_single_token`, `round_robin`, or `priority_failover`.
 
     If `preferred_token_id` is explicitly provided, that token is always placed first while remaining
     tokens follow the configured distribution order.
@@ -629,6 +703,18 @@ def _order_active_links_for_distribution(
     if len(active_links) <= 1:
         return list(active_links)
     mode = _normalize_token_distribution_mode(distribution_mode)
+    if mode == "daily_single_token":
+        daily_used = daily_used_token_ids or set()
+        sticky = campaign_sticky_token_ids or set()
+        return sorted(
+            active_links,
+            key=lambda lnk: (
+                0 if (preferred_token_id is not None and lnk.token_id == preferred_token_id) else 1,
+                0 if lnk.token_id in sticky else 1,
+                0 if lnk.token_id not in daily_used else 1,
+                _token_daily_lru_key(lnk),
+            ),
+        )
     if mode != "round_robin":
         return sorted(
             active_links,
@@ -663,6 +749,9 @@ def _pick_token_link_for_page(
     recent_load: dict[int, int] | None = None,
     session_load: dict[int, int] | None = None,
     last_used_seq: dict[int, int] | None = None,
+    daily_used_token_ids: set[int] | None = None,
+    campaign_sticky_token_ids: set[int] | None = None,
+    strict_daily_block: bool = True,
 ) -> tuple[FbTokenPage | None, list[FbTokenPage], str | None]:
     active, matching, err = _get_ordered_token_links_for_page(
         page,
@@ -671,14 +760,34 @@ def _pick_token_link_for_page(
         preferred_token_id=preferred_token_id,
     )
     if active:
+        mode = _normalize_token_distribution_mode(distribution_mode)
         ordered = _order_active_links_for_distribution(
             active,
-            distribution_mode=distribution_mode,
+            distribution_mode=mode,
             recent_load=recent_load,
             session_load=session_load,
             last_used_seq=last_used_seq,
             preferred_token_id=preferred_token_id,
+            daily_used_token_ids=daily_used_token_ids,
+            campaign_sticky_token_ids=campaign_sticky_token_ids,
         )
+        if mode == "daily_single_token" and strict_daily_block and preferred_token_id is None:
+            daily_used = daily_used_token_ids or set()
+            sticky = campaign_sticky_token_ids or set()
+            has_available = any(
+                (lnk.token_id in sticky) or (lnk.token_id not in daily_used)
+                for lnk in ordered
+            )
+            if not has_available:
+                names = ", ".join(lnk.token.name for lnk in ordered if lnk.token)
+                return (
+                    ordered[0],
+                    ordered[1:],
+                    (
+                        f"Tất cả {len(ordered)} Token của Page này ({names}) đã dùng xong lượt hôm nay (GMT+7) — "
+                        "tự mở lại lúc 00:00 ngày mai (hoặc bấm Reset lượt hôm nay / chọn đích danh Token ưu tiên)."
+                    ),
+                )
         return ordered[0], ordered[1:], None
     return (matching[0] if matching else None), [], err
 
@@ -718,7 +827,7 @@ def pick_default_token_group_id(
 ) -> int | None:
     if not tg_outs:
         return None
-    hour = datetime.now().hour if reference_hour is None else reference_hour
+    hour = now_gmt7().hour if reference_hour is None else reference_hour
     if 5 <= hour < 12:
         keyword_groups = [("sang", "morning", "am")]
     elif 12 <= hour < 18:
@@ -782,6 +891,12 @@ def get_autopost_targets(
         .scalars()
         .all()
     )
+    today_gmt7 = gmt7_today_str()
+    daily_used_ids = _get_daily_used_token_ids(db, today_str=today_gmt7)
+    target_settings = get_or_create_settings(db)
+    target_dist_mode = _normalize_token_distribution_mode(
+        getattr(target_settings, "token_distribution_mode", None)
+    )
     token_outs = [
         AutoPostTokenOptionOut(
             id=tok.id,
@@ -790,6 +905,12 @@ def get_autopost_targets(
             group_name=tok.group.name if tok.group else None,
             is_locked=bool(tok.is_locked),
             page_count=len({lnk.page_id for lnk in (tok.page_links or []) if lnk.is_enabled}),
+            used_today=(tok.id in daily_used_ids),
+            last_auto_post_date=getattr(tok, "last_auto_post_date", None),
+            last_auto_post_campaign_id=getattr(tok, "last_auto_post_campaign_id", None),
+            days_rested=days_since_gmt7_date(
+                getattr(tok, "last_auto_post_date", None), today_str=today_gmt7
+            ),
         )
         for tok in all_tokens
     ]
@@ -839,13 +960,27 @@ def get_autopost_targets(
         active_links, all_matching, tok_err = _get_ordered_token_links_for_page(
             p, token_group_id=selected_tg_id
         )
-        primary_lnk = active_links[0] if active_links else (all_matching[0] if all_matching else None)
+        if target_dist_mode == "daily_single_token" and tok_err is None:
+            picked_lnk, backup_links_ordered, daily_err = _pick_token_link_for_page(
+                p,
+                token_group_id=selected_tg_id,
+                distribution_mode="daily_single_token",
+                daily_used_token_ids=daily_used_ids,
+                strict_daily_block=True,
+            )
+            primary_lnk = picked_lnk
+            backup_names = [
+                lnk.token.name for lnk in backup_links_ordered if lnk.token is not None
+            ]
+            tok_err = daily_err
+        else:
+            primary_lnk = active_links[0] if active_links else (all_matching[0] if all_matching else None)
+            backup_names = [
+                lnk.token.name for lnk in active_links[1:] if lnk.token is not None
+            ]
         tok_id: int | None = primary_lnk.token.id if (primary_lnk and primary_lnk.token) else None
         tok_name: str | None = primary_lnk.token.name if (primary_lnk and primary_lnk.token) else None
         tok_locked = bool(primary_lnk.token.is_locked) if (primary_lnk and primary_lnk.token) else False
-        backup_names = [
-            lnk.token.name for lnk in active_links[1:] if lnk.token is not None
-        ]
         eligible = tok_err is None
         reason: str | None = tok_err
 
@@ -1224,6 +1359,10 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
         lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
     }
     prev_recent_load = _compute_token_recent_load_map(db, all_prev_tok_ids)
+    prev_daily_used = (
+        _get_daily_used_token_ids(db) if prev_dist_mode == "daily_single_token" else set()
+    )
+    prev_sticky_token_ids: set[int] = set()
     prev_session_load: dict[int, int] = {}
     prev_last_seq: dict[int, int] = {}
     prev_seq = 0
@@ -1249,6 +1388,9 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
             recent_load=prev_recent_load,
             session_load=prev_session_load,
             last_used_seq=prev_last_seq,
+            daily_used_token_ids=prev_daily_used,
+            campaign_sticky_token_ids=prev_sticky_token_ids,
+            strict_daily_block=True,
         )
         tok_id = lnk.token.id if (lnk and lnk.token) else None
         tok_name = lnk.token.name if (lnk and lnk.token) else None
@@ -1257,6 +1399,8 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
             prev_seq += 1
             prev_session_load[tok_id] = prev_session_load.get(tok_id, 0) + 1
             prev_last_seq[tok_id] = prev_seq
+            if prev_dist_mode == "daily_single_token":
+                prev_sticky_token_ids.add(tok_id)
 
         warnings: list[str] = []
         active_page_camp = active_pages_map.get(page.id)
@@ -1390,6 +1534,10 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
                 p,
                 token_group_id=tg_id,
                 preferred_token_id=payload.preferred_token_id,
+                distribution_mode=prev_dist_mode,
+                daily_used_token_ids=prev_daily_used,
+                campaign_sticky_token_ids=prev_sticky_token_ids,
+                strict_daily_block=True,
             )
             if (
                 p.id in active_pages_map
@@ -1945,6 +2093,24 @@ async def run_campaign_by_id(
         session_token_load: dict[int, int] = {}
         session_token_last_seq: dict[int, int] = {}
         session_publish_seq = 0
+        campaign_sticky_token_ids: set[int] = set()
+        with session_factory() as db:
+            prev_pub_tids = (
+                db.execute(
+                    select(AutoPostItem.token_id)
+                    .where(
+                        AutoPostItem.campaign_id == campaign_id,
+                        AutoPostItem.status.in_(("published", "deleted")),
+                        AutoPostItem.token_id.is_not(None),
+                    )
+                    .distinct()
+                )
+                .scalars()
+                .all()
+            )
+            for ptid in prev_pub_tids:
+                if ptid is not None:
+                    campaign_sticky_token_ids.add(int(ptid))
         halted_campaign = False
         published_or_attempted_any = False
 
@@ -1986,14 +2152,24 @@ async def run_campaign_by_id(
                     db.commit()
                     return True
 
-                ordered_c_links = sorted(
-                    c_active_links,
-                    key=lambda lnk: (
-                        0 if (preferred_tok_id and lnk.token_id == preferred_tok_id) else 1,
-                        int(lnk.priority or 1),
-                        lnk.id,
-                    ),
-                )
+                if token_distribution_mode == "daily_single_token":
+                    c_daily_used = _get_daily_used_token_ids(db, exclude_campaign_id=campaign_id)
+                    ordered_c_links = _order_active_links_for_distribution(
+                        c_active_links,
+                        distribution_mode="daily_single_token",
+                        preferred_token_id=preferred_tok_id,
+                        daily_used_token_ids=c_daily_used,
+                        campaign_sticky_token_ids=campaign_sticky_token_ids - locked_token_ids_this_run,
+                    )
+                else:
+                    ordered_c_links = sorted(
+                        c_active_links,
+                        key=lambda lnk: (
+                            0 if (preferred_tok_id and lnk.token_id == preferred_tok_id) else 1,
+                            int(lnk.priority or 1),
+                            lnk.id,
+                        ),
+                    )
                 c_candidates = [
                     {
                         "token_id": lnk.token.id,
@@ -2259,7 +2435,41 @@ async def run_campaign_by_id(
                     _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     continue
 
-                if token_distribution_mode == "round_robin" and len(active_links) > 1:
+                campaign_sticky_token_ids -= locked_token_ids_this_run
+                if token_distribution_mode == "daily_single_token" and len(active_links) > 1:
+                    live_daily_used = _get_daily_used_token_ids(
+                        db, exclude_campaign_id=campaign_id
+                    )
+                    has_sticky_for_page = any(
+                        lnk.token_id in campaign_sticky_token_ids for lnk in active_links
+                    )
+                    has_unused_for_page = any(
+                        lnk.token_id not in live_daily_used for lnk in active_links
+                    )
+                    if has_sticky_for_page:
+                        pref_tid = None
+                    elif (
+                        it.token_id is not None
+                        and it.token_id not in locked_token_ids_this_run
+                        and it.token_id not in live_daily_used
+                    ):
+                        pref_tid = it.token_id
+                    elif has_unused_for_page:
+                        pref_tid = None
+                    else:
+                        pref_tid = (
+                            it.token_id
+                            if (it.token_id is not None and it.token_id not in locked_token_ids_this_run)
+                            else None
+                        )
+                    active_links = _order_active_links_for_distribution(
+                        active_links,
+                        distribution_mode="daily_single_token",
+                        preferred_token_id=pref_tid,
+                        daily_used_token_ids=live_daily_used,
+                        campaign_sticky_token_ids=campaign_sticky_token_ids,
+                    )
+                elif token_distribution_mode == "round_robin" and len(active_links) > 1:
                     live_recent_load = _compute_token_recent_load_map(
                         db, {lnk.token_id for lnk in active_links if lnk.token is not None}
                     )
@@ -2669,14 +2879,16 @@ async def run_campaign_by_id(
                         _refresh_campaign_counters(db, campaign_id, allow_complete=False)
                     break
 
-                # Check per-token rolling 60-minute quota: switch immediately to another free token if available!
+                # Check per-token rolling 60-minute quota:
+                # - In round_robin / priority_failover: switch immediately to another free token if available.
+                # - In daily_single_token: NEVER wake up a second token just for hourly quota — Auto-Wait on the same token!
                 hourly_wait_seconds = 0
                 if max_posts_per_hour > 0:
                     with session_factory() as db:
                         hourly_wait_seconds = compute_token_hourly_wait_seconds(
                             db, cand_token_id, max_posts_per_hour
                         )
-                        if hourly_wait_seconds > 0:
+                        if hourly_wait_seconds > 0 and token_distribution_mode != "daily_single_token":
                             # Prefer failing over to any remaining candidate token that is NOT at hourly cap
                             free_backup_name: str | None = None
                             for alt_cand in candidates[cand_idx + 1 :]:
@@ -3235,9 +3447,16 @@ async def run_campaign_by_id(
                     session_publish_seq += 1
                     session_token_load[used_token_id] = session_token_load.get(used_token_id, 0) + 1
                     session_token_last_seq[used_token_id] = session_publish_seq
+                    campaign_sticky_token_ids.add(used_token_id)
                 if failover_history:
                     rt.item_failover_notes[item_id] = f"Đã dùng dự phòng '{used_token_name}' ({failover_history[-1]})"
                 with session_factory() as db:
+                    if used_token_id is not None:
+                        tok_used = db.get(FbToken, used_token_id)
+                        if tok_used is not None:
+                            tok_used.last_auto_post_date = to_gmt7_date_str(now)
+                            tok_used.last_auto_post_campaign_id = campaign_id
+                            tok_used.last_auto_post_at = now
                     it = db.get(AutoPostItem, item_id)
                     if it is not None:
                         it.token_id = used_token_id
@@ -3529,7 +3748,7 @@ async def create_campaign(
     initial_status = "scheduled" if is_scheduled else ("queued" if already_running else "running")
     label_suffix = f" · {tg.name}" if tg is not None else ""
     camp_name = (payload.name or "").strip() or (
-        f"Auto Post{label_suffix} · {len(resolved_items)} Page ({datetime.now().strftime('%H:%M %d/%m')})"
+        f"Auto Post{label_suffix} · {len(resolved_items)} Page ({now_gmt7().strftime('%H:%M %d/%m')})"
     )
 
     is_ai_gen = (
@@ -3567,12 +3786,17 @@ async def create_campaign(
         if lnk.is_enabled and lnk.token is not None
     }
     create_recent_load = _compute_token_recent_load_map(db, all_create_tok_ids)
+    create_daily_used = (
+        _get_daily_used_token_ids(db) if dist_mode == "daily_single_token" else set()
+    )
+    create_sticky_token_ids: set[int] = set()
     create_session_load: dict[int, int] = {}
     create_last_seq: dict[int, int] = {}
     create_seq = 0
 
-    for page, ci, cap, ch1, is_rep in resolved_items:
-        lnk, _, _ = _pick_token_link_for_page(
+    picked_links_for_items: list[FbTokenPage | None] = []
+    for page, _ci, _cap, _ch1, _is_rep in resolved_items:
+        lnk, _, pick_err = _pick_token_link_for_page(
             page,
             token_group_id=tg_id,
             preferred_token_id=payload.preferred_token_id,
@@ -3580,11 +3804,25 @@ async def create_campaign(
             recent_load=create_recent_load,
             session_load=create_session_load,
             last_used_seq=create_last_seq,
+            daily_used_token_ids=create_daily_used,
+            campaign_sticky_token_ids=create_sticky_token_ids,
+            strict_daily_block=True,
         )
+        if dist_mode == "daily_single_token" and pick_err and payload.preferred_token_id is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Fanpage '{page.name}': {pick_err}",
+            )
         if lnk and lnk.token:
             create_seq += 1
             create_session_load[lnk.token.id] = create_session_load.get(lnk.token.id, 0) + 1
             create_last_seq[lnk.token.id] = create_seq
+            if dist_mode == "daily_single_token":
+                create_sticky_token_ids.add(lnk.token.id)
+        picked_links_for_items.append(lnk)
+
+    for (page, ci, cap, ch1, is_rep), lnk in zip(resolved_items, picked_links_for_items):
         comment_text = _build_first_comment(
             camp.comment_enabled, camp.comment_prefix, ch1
         )
@@ -3759,7 +3997,24 @@ async def create_single_repost(
         else (ci.first_chapter_url or _extract_first_url(cap))
     )
     comment_text = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
-    lnk, _, _ = _pick_token_link_for_page(page, token_group_id=tg_id)
+    repost_dist_mode = _normalize_token_distribution_mode(
+        getattr(settings, "token_distribution_mode", None)
+    )
+    repost_daily_used = (
+        _get_daily_used_token_ids(db) if repost_dist_mode == "daily_single_token" else set()
+    )
+    lnk, _, repost_tok_err = _pick_token_link_for_page(
+        page,
+        token_group_id=tg_id,
+        distribution_mode=repost_dist_mode,
+        daily_used_token_ids=repost_daily_used,
+        strict_daily_block=True,
+    )
+    if repost_dist_mode == "daily_single_token" and repost_tok_err:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Fanpage '{page.name}': {repost_tok_err}",
+        )
 
     now = _utcnow()
     sched = _ensure_utc(payload.scheduled_at)
@@ -3880,6 +4135,10 @@ def _collect_bulk_top_views_plan(
         lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
     }
     tv_recent_load = _compute_token_recent_load_map(db, tv_tok_ids, now=now)
+    tv_daily_used = (
+        _get_daily_used_token_ids(db) if tv_dist_mode == "daily_single_token" else set()
+    )
+    tv_sticky_token_ids: set[int] = set()
     tv_session_load: dict[int, int] = {}
     tv_last_seq: dict[int, int] = {}
     tv_seq = 0
@@ -3903,6 +4162,9 @@ def _collect_bulk_top_views_plan(
             recent_load=tv_recent_load,
             session_load=tv_session_load,
             last_used_seq=tv_last_seq,
+            daily_used_token_ids=tv_daily_used,
+            campaign_sticky_token_ids=tv_sticky_token_ids,
+            strict_daily_block=True,
         )
 
         if p.id in active_pages_map:
@@ -4008,6 +4270,8 @@ def _collect_bulk_top_views_plan(
             tv_seq += 1
             tv_session_load[lnk.token.id] = tv_session_load.get(lnk.token.id, 0) + 1
             tv_last_seq[lnk.token.id] = tv_seq
+            if tv_dist_mode == "daily_single_token":
+                tv_sticky_token_ids.add(lnk.token.id)
 
     db.commit()
     preview = BulkTopViewPreviewResponse(
@@ -4383,6 +4647,12 @@ async def retry_failed_items(
         if lnk.is_enabled and lnk.token is not None
     }
     retry_recent_load = _compute_token_recent_load_map(db, retry_tok_ids)
+    retry_daily_used = (
+        _get_daily_used_token_ids(db, exclude_campaign_id=campaign_id)
+        if retry_dist_mode == "daily_single_token"
+        else set()
+    )
+    retry_sticky_token_ids: set[int] = set()
     retry_session_load: dict[int, int] = {}
     retry_last_seq: dict[int, int] = {}
     retry_seq = 0
@@ -4391,22 +4661,27 @@ async def retry_failed_items(
         it.status = "pending"
         it.error_type = "none"
         it.error_message = None
-        if retry_dist_mode == "round_robin":
+        if retry_dist_mode in ("round_robin", "daily_single_token"):
             p_obj = retry_pages_by_id.get(it.page_id)
             if p_obj is not None:
                 lnk, _, _ = _pick_token_link_for_page(
                     p_obj,
                     token_group_id=camp.token_group_id,
-                    distribution_mode="round_robin",
+                    distribution_mode=retry_dist_mode,
                     recent_load=retry_recent_load,
                     session_load=retry_session_load,
                     last_used_seq=retry_last_seq,
+                    daily_used_token_ids=retry_daily_used,
+                    campaign_sticky_token_ids=retry_sticky_token_ids,
+                    strict_daily_block=False,
                 )
                 if lnk and lnk.token:
                     it.token_id = lnk.token.id
                     retry_seq += 1
                     retry_session_load[lnk.token.id] = retry_session_load.get(lnk.token.id, 0) + 1
                     retry_last_seq[lnk.token.id] = retry_seq
+                    if retry_dist_mode == "daily_single_token":
+                        retry_sticky_token_ids.add(lnk.token.id)
     _reserve_content_items_for_campaign(db, [it.content_item_id for it in failed_items])
     camp.finished_at = None
     db.commit()

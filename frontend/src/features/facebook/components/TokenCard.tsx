@@ -3,11 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BarChart3,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Lock,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldCheck,
   Star,
@@ -16,21 +18,12 @@ import {
   UserPlus,
   XCircle,
 } from "lucide-react";
+import { formatGmt7DateLabel, formatGmt7DateTime } from "../../../shared/utils/datetime";
 import { fetchTokenPages, toggleTokenPage } from "../api";
 import type { FbTokenItem } from "../types";
 
 export function formatVnDateTime(iso: string | null): string {
-  if (!iso) return "—";
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
-  return dt.toLocaleString("vi-VN", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  return formatGmt7DateTime(iso, true);
 }
 
 interface TokenCardProps {
@@ -43,9 +36,11 @@ interface TokenCardProps {
   onOpenVerify: (token: FbTokenItem, unlockFirst?: boolean) => void;
   onLock: (tokenId: number) => void;
   onUnlockOnly: (tokenId: number) => void;
+  onResetDailyUsage?: (tokenId: number) => void;
   onDelete: (token: FbTokenItem) => void;
   isSyncing: boolean;
   isPromoting?: boolean;
+  isResettingDaily?: boolean;
 }
 
 export function TokenCard({
@@ -58,9 +53,11 @@ export function TokenCard({
   onOpenVerify,
   onLock,
   onUnlockOnly,
+  onResetDailyUsage,
   onDelete,
   isSyncing,
   isPromoting = false,
+  isResettingDaily = false,
 }: TokenCardProps) {
   const [expanded, setExpanded] = useState(false);
   const queryClient = useQueryClient();
@@ -119,6 +116,35 @@ export function TokenCard({
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
                     Hoạt động
                   </span>
+                )}
+                {token.used_today ? (
+                  <span
+                    title={`Token đã chạy lượt đăng hôm nay (${formatGmt7DateLabel(token.last_auto_post_date)} GMT+7${token.last_auto_post_campaign_id ? ` · Chiến dịch #${token.last_auto_post_campaign_id}` : ""}). Tự mở lại lúc 00:00 ngày mai (GMT+7).`}
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+                  >
+                    <CalendarClock className="h-3 w-3" />
+                    Đã dùng hôm nay
+                    {token.last_auto_post_campaign_id ? ` (#${token.last_auto_post_campaign_id})` : ""}
+                  </span>
+                ) : token.last_auto_post_date ? (
+                  <span
+                    title={`Lần đăng bài gần nhất: ${formatGmt7DateLabel(token.last_auto_post_date)} (GMT+7)`}
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[11px] text-zinc-300"
+                  >
+                    Nghỉ {token.days_rested ?? 1} ngày ({formatGmt7DateLabel(token.last_auto_post_date)})
+                  </span>
+                ) : null}
+                {token.used_today && onResetDailyUsage && (
+                  <button
+                    type="button"
+                    onClick={() => onResetDailyUsage(token.id)}
+                    disabled={isResettingDaily}
+                    title="Reset cờ 'Đã dùng hôm nay' để cho phép Token này đăng tiếp trong hôm nay (GMT+7)"
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-zinc-950/70 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    Reset lượt
+                  </button>
                 )}
               </div>
 

@@ -19,6 +19,7 @@ import {
 } from "../../analytics/api";
 import { DetachJobBanner } from "../../analytics/components/DetachJobBanner";
 import { PageDetachModal } from "../../analytics/components/PageDetachModal";
+import { formatGmt7DateTime } from "../../../shared/utils/datetime";
 import { fetchPagesOverview, updatePageTokenPriorities } from "../api";
 import type { PageMasterItem } from "../types";
 
@@ -347,7 +348,7 @@ export function PagesOverviewTab({
                               <span className="font-medium text-zinc-100">{page.name}</span>
                               {page.avatar_auto_set_at && (
                                 <span
-                                  title={`Đã tự đặt Avatar từ frame preview lúc ${new Date(page.avatar_auto_set_at).toLocaleString("vi-VN")}`}
+                                  title={`Đã tự đặt Avatar từ frame preview lúc ${formatGmt7DateTime(page.avatar_auto_set_at)} (GMT+7)`}
                                   className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
                                 >
                                   <ImageIcon className="h-2.5 w-2.5" />

@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 AutoPostMode = Literal["normal", "repost", "top_views"]
 CommentMode = Literal["after_all", "immediate"]
-TokenDistributionMode = Literal["round_robin", "priority_failover"]
+TokenDistributionMode = Literal["round_robin", "priority_failover", "daily_single_token"]
 CampaignStatus = Literal[
     "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
 ]
@@ -123,6 +123,10 @@ class AutoPostTokenOptionOut(BaseModel):
     group_name: str | None = None
     is_locked: bool = False
     page_count: int = 0
+    used_today: bool = False
+    last_auto_post_date: str | None = None
+    last_auto_post_campaign_id: int | None = None
+    days_rested: int | None = None
 
 
 class AutoPostPageGroupOut(BaseModel):

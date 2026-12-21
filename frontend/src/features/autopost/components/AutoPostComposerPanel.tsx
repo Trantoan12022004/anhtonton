@@ -20,6 +20,7 @@ import {
   Unlock,
   Zap,
 } from "lucide-react";
+import { parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
 import {
   CopyPageNameButton,
@@ -222,7 +223,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       if (readyRows.length === 0) {
         throw new Error("Không có cặp Page - Video nào sẵn sàng để đăng.");
       }
-      const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
+      const scheduledIso = parseGmt7LocalInputToIso(scheduledLocal);
       return createAutoPostCampaign({
         name: campaignName.trim() || null,
         preferred_token_id: selectedTokenId,
@@ -424,8 +425,11 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                 <option value="">Tất cả Token (tự động)</option>
                 {tokenOptions.map((tok) => (
                   <option key={tok.id} value={String(tok.id)}>
-                    {tok.is_locked ? "[Khóa] " : ""}
+                    {tok.is_locked ? "[Khóa] " : tok.used_today ? "[Đã dùng hôm nay] " : ""}
                     {tok.name} ({tok.page_count})
+                    {!tok.is_locked && !tok.used_today && tok.days_rested && tok.days_rested > 0
+                      ? ` · nghỉ ${tok.days_rested}n`
+                      : ""}
                   </option>
                 ))}
               </select>

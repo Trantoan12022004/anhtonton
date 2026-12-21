@@ -601,7 +601,26 @@ export function AutoPostSettingsPanel() {
               <Repeat className="h-3.5 w-3.5 text-emerald-400" />
               Chiến lược phân bổ khi nhiều Token cùng quản lý 1 nhóm Page
             </div>
-            <div className="grid gap-2.5 sm:grid-cols-2">
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => setTokenDistributionMode("daily_single_token")}
+                className={`rounded-lg border p-3 text-left transition ${
+                  tokenDistributionMode === "daily_single_token"
+                    ? "border-amber-500 bg-amber-500/15 text-white"
+                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-xs font-semibold">
+                  <span>1 Token / Ngày (Chỉ back khi lỗi)</span>
+                  <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                    Mới · GMT+7
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-400">
+                  Mỗi Token chỉ dùng <strong>1 lượt/ngày (GMT+7)</strong> cho cả đợt, tự xoay sang Token nghỉ lâu nhất ở đợt/ngày kế tiếp. Chỉ back sang Token sống khi lỗi (chạm giới hạn giờ sẽ tự chờ).
+                </p>
+              </button>
               <button
                 type="button"
                 onClick={() => setTokenDistributionMode("round_robin")}
@@ -614,11 +633,11 @@ export function AutoPostSettingsPanel() {
                 <div className="flex items-center justify-between text-xs font-semibold">
                   <span>Chia tải xen kẽ (Round-Robin)</span>
                   <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                    Khuyên dùng
+                    Đa luồng
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-zinc-400">
-                  Tự rải đều 50/50 giữa các Token sống (VD: 25/25 thay vì dồn 50 vào 1 Token) và tự nhảy sang Token rảnh khi 1 Token chạm giới hạn giờ.
+                  Tự rải đều giữa các Token sống trong cùng đợt và tự nhảy sang Token rảnh khi 1 Token chạm giới hạn giờ.
                 </p>
               </button>
               <button
