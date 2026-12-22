@@ -14,6 +14,11 @@ export interface InAppBrowserOptions {
   height?: number;
 }
 
+export interface SelectDialogOptions {
+  title?: string;
+  defaultPath?: string;
+}
+
 export type UpdaterPhase =
   | "idle"
   | "checking"
@@ -61,8 +66,8 @@ export interface ElectronBridgeInfo {
 
 export interface DesktopApi {
   getAppInfo: () => Promise<DesktopAppInfo>;
-  selectDirectory: () => Promise<string | null>;
-  selectVideoFiles: () => Promise<string[]>;
+  selectDirectory: (options?: SelectDialogOptions) => Promise<string | null>;
+  selectVideoFiles: (options?: SelectDialogOptions) => Promise<string[]>;
   openInAppBrowser: (url: string, options?: InAppBrowserOptions) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   revealInExplorer: (localPath: string) => Promise<boolean>;

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 from urllib.parse import quote
@@ -52,7 +53,8 @@ def _utcnow() -> datetime:
 
 
 def _normalize_dir(raw_path: str) -> Path:
-    p = Path(raw_path.strip())
+    cleaned = raw_path.strip().strip('"').strip("'")
+    p = Path(cleaned)
     if not p.is_absolute():
         p = (get_settings().resolved_media_dir / p).resolve()
     else:
@@ -263,6 +265,11 @@ def list_folders(db: Session) -> list[MediaFolderOut]:
 def create_folder_bookmark(db: Session, payload: MediaFolderCreate) -> MediaFolderOut:
     ensure_default_media_setup(db)
     target = _normalize_dir(payload.dir_path)
+    if target.exists() and not target.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Đường dẫn '{target}' là file, vui lòng chọn một thư mục.",
+        )
     try:
         target.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -271,17 +278,39 @@ def create_folder_bookmark(db: Session, payload: MediaFolderCreate) -> MediaFold
             detail=f"Không thể truy cập thư mục '{target}': {exc}",
         ) from exc
 
-    existing = db.execute(
-        select(MediaFolderBookmark).where(MediaFolderBookmark.dir_path == str(target))
-    ).scalar_one_or_none()
+    target_norm = os.path.normcase(str(target))
+    all_bookmarks = db.execute(select(MediaFolderBookmark)).scalars().all()
+    existing = next(
+        (
+            b
+            for b in all_bookmarks
+            if os.path.normcase(str(Path(b.dir_path).resolve())) == target_norm
+        ),
+        None,
+    )
     if existing is not None:
+        if payload.reuse_existing:
+            exists, count, total_size = _scan_folder_stats(Path(existing.dir_path))
+            return MediaFolderOut(
+                id=existing.id,
+                slug=existing.slug,
+                name=existing.name,
+                dir_path=existing.dir_path,
+                exists=exists,
+                is_system=existing.is_system,
+                video_count=count,
+                total_size_bytes=total_size,
+                created_at=existing.created_at,
+                updated_at=existing.updated_at,
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Thư mục này đã có trong thư viện với tên '{existing.name}'.",
         )
 
+    display_name = (payload.name or "").strip() or target.name or str(target)
     bookmark = MediaFolderBookmark(
-        name=payload.name.strip(),
+        name=display_name[:120],
         dir_path=str(target),
         is_system=False,
         sort_order=10,
@@ -363,6 +392,7 @@ def list_videos(
     dir_path: str | None = None,
     search: str | None = None,
     sort_by: str = "newest",
+    include_subfolders: bool = False,
 ) -> VideoListResponse:
     _, default_reels = ensure_default_media_setup(db)
     cfg = get_settings()
@@ -406,16 +436,34 @@ def list_videos(
         target_folder_id = default_reels.id
 
     videos: list[VideoFileOut] = []
+    search_q = search.strip().lower() if search and search.strip() else ""
     if target_dir.is_dir():
-        for entry in target_dir.iterdir():
-            if not is_video_file(entry):
-                continue
-            if search and search.strip().lower() not in entry.name.lower():
-                continue
-            try:
-                videos.append(_serialize_video(entry, ffprobe_path=cfg.ffprobe_path))
-            except OSError:
-                continue
+        if include_subfolders:
+            for root_str, dirnames, filenames in os.walk(target_dir, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames if not d.startswith(".") and d != "__pycache__"
+                ]
+                root_p = Path(root_str)
+                for fname in filenames:
+                    entry = root_p / fname
+                    if not is_video_file(entry):
+                        continue
+                    if search_q and search_q not in fname.lower():
+                        continue
+                    try:
+                        videos.append(_serialize_video(entry, ffprobe_path=cfg.ffprobe_path))
+                    except OSError:
+                        continue
+        else:
+            for entry in target_dir.iterdir():
+                if not is_video_file(entry):
+                    continue
+                if search_q and search_q not in entry.name.lower():
+                    continue
+                try:
+                    videos.append(_serialize_video(entry, ffprobe_path=cfg.ffprobe_path))
+                except OSError:
+                    continue
 
     if sort_by == "name":
         videos.sort(key=lambda v: natural_sort_key(v.name))

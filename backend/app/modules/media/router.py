@@ -85,6 +85,7 @@ def get_videos(
     dir_path: str | None = Query(default=None),
     search: str | None = Query(default=None),
     sort_by: str = Query(default="newest", pattern="^(newest|name|size|duration)$"),
+    include_subfolders: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> VideoListResponse:
     return service.list_videos(
@@ -94,6 +95,7 @@ def get_videos(
         dir_path=dir_path,
         search=search,
         sort_by=sort_by,
+        include_subfolders=include_subfolders,
     )
 
 
