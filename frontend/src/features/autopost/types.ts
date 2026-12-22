@@ -240,6 +240,7 @@ export interface AutoPostPairInput {
 export interface AutoPostPreviewPayload {
   token_group_id?: number | null;
   preferred_token_id?: number | null;
+  token_distribution_mode?: TokenDistributionMode | null;
   page_ids?: number[];
   page_group_ids?: number[];
   content_item_ids?: number[];
@@ -268,6 +269,7 @@ export interface AutoPostPreviewRow {
 export interface AutoPostPreviewResponse {
   token_group_id: number | null;
   token_group_name: string | null;
+  token_distribution_mode?: TokenDistributionMode;
   ready_count: number;
   blocked_count: number;
   unmatched_pages_count: number;
@@ -278,6 +280,7 @@ export interface AutoPostCampaignCreatePayload {
   name?: string | null;
   token_group_id?: number | null;
   preferred_token_id?: number | null;
+  token_distribution_mode?: TokenDistributionMode | null;
   pairs: AutoPostPairInput[];
   cooldown_hours?: number | null;
   comment_enabled?: boolean;
@@ -292,6 +295,7 @@ export interface AutoPostCampaignCreatePayload {
 export interface AutoPostSingleRepostPayload {
   page_id: number;
   token_group_id?: number | null;
+  token_distribution_mode?: TokenDistributionMode | null;
   content_item_id?: number | null;
   reel_id?: number | null;
   caption_override?: string | null;
@@ -306,6 +310,7 @@ export interface AutoPostSingleRepostPayload {
 
 export interface BulkTopViewRepostPayload {
   token_group_id?: number | null;
+  token_distribution_mode?: TokenDistributionMode | null;
   period?: "7d" | "30d" | "all";
   page_ids?: number[];
   page_group_id?: number | null;
@@ -323,6 +328,8 @@ export interface BulkTopViewPreviewRow {
   page_id: number;
   page_name: string;
   page_group_name: string | null;
+  token_id?: number | null;
+  token_name?: string | null;
   effective_status: string;
   effective_label: string;
   eligible: boolean;
@@ -340,6 +347,7 @@ export interface BulkTopViewPreviewRow {
 export interface BulkTopViewPreviewResponse {
   token_group_id: number | null;
   token_group_name: string | null;
+  token_distribution_mode?: TokenDistributionMode;
   period: string;
   total_pages: number;
   eligible_count: number;
@@ -400,6 +408,7 @@ export interface AutoPostCampaign {
   comment_prefix: string;
   comment_mode?: CommentMode;
   is_ai_generated: boolean;
+  token_distribution_mode?: TokenDistributionMode;
   delay_min_seconds: number;
   delay_max_seconds: number;
   scheduled_at: string | null;

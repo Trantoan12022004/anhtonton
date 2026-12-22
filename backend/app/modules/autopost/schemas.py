@@ -250,6 +250,7 @@ class AutoPostPairInput(BaseModel):
 class AutoPostPreviewRequest(BaseModel):
     token_group_id: int | None = None
     preferred_token_id: int | None = None
+    token_distribution_mode: TokenDistributionMode | None = None
     page_ids: list[int] = Field(default_factory=list)
     page_group_ids: list[int] = Field(default_factory=list)
     content_item_ids: list[int] = Field(default_factory=list)
@@ -278,6 +279,7 @@ class AutoPostPreviewRowOut(BaseModel):
 class AutoPostPreviewResponse(BaseModel):
     token_group_id: int | None = None
     token_group_name: str | None = None
+    token_distribution_mode: TokenDistributionMode = "round_robin"
     ready_count: int
     blocked_count: int
     unmatched_pages_count: int
@@ -288,6 +290,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     token_group_id: int | None = None
     preferred_token_id: int | None = None
+    token_distribution_mode: TokenDistributionMode | None = None
     pairs: list[AutoPostPairInput] = Field(..., min_length=1)
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     comment_enabled: bool = True
@@ -302,6 +305,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
 class AutoPostSingleRepostRequest(BaseModel):
     page_id: int
     token_group_id: int | None = None
+    token_distribution_mode: TokenDistributionMode | None = None
     content_item_id: int | None = None
     reel_id: int | None = None
     caption_override: str | None = None
@@ -316,6 +320,7 @@ class AutoPostSingleRepostRequest(BaseModel):
 
 class BulkTopViewRepostRequest(BaseModel):
     token_group_id: int | None = None
+    token_distribution_mode: TokenDistributionMode | None = None
     period: Literal["7d", "30d", "all"] = "all"
     page_ids: list[int] = Field(default_factory=list)
     page_group_id: int | None = None
@@ -333,6 +338,8 @@ class BulkTopViewPreviewRowOut(BaseModel):
     page_id: int
     page_name: str
     page_group_name: str | None = None
+    token_id: int | None = None
+    token_name: str | None = None
     effective_status: str
     effective_label: str
     eligible: bool
@@ -350,6 +357,7 @@ class BulkTopViewPreviewRowOut(BaseModel):
 class BulkTopViewPreviewResponse(BaseModel):
     token_group_id: int | None = None
     token_group_name: str | None = None
+    token_distribution_mode: TokenDistributionMode = "round_robin"
     period: str
     total_pages: int
     eligible_count: int
@@ -410,6 +418,7 @@ class AutoPostCampaignOut(BaseModel):
     comment_prefix: str
     comment_mode: CommentMode = "after_all"
     is_ai_generated: bool = False
+    token_distribution_mode: TokenDistributionMode = "round_robin"
     delay_min_seconds: int
     delay_max_seconds: int
     scheduled_at: datetime | None = None

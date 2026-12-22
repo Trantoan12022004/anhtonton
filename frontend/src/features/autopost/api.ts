@@ -16,6 +16,7 @@ import type {
   ImportTopViewLocalPayload,
   ImportTopViewLocalResponse,
   PageTopViewsResponse,
+  TokenDistributionMode,
 } from "./types";
 
 export function fetchAutoPostSettings(): Promise<AutoPostSettings> {
@@ -38,8 +39,12 @@ export function testAutoPostProxy(
 
 export function fetchAutoPostTargets(
   tokenGroupId?: number | null,
+  tokenDistributionMode?: TokenDistributionMode | null,
 ): Promise<AutoPostTargetsResponse> {
-  const qs = tokenGroupId ? `?token_group_id=${tokenGroupId}` : "";
+  const params = new URLSearchParams();
+  if (tokenGroupId) params.set("token_group_id", String(tokenGroupId));
+  if (tokenDistributionMode) params.set("token_distribution_mode", tokenDistributionMode);
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return apiGet<AutoPostTargetsResponse>(`/autopost/targets${qs}`);
 }
 

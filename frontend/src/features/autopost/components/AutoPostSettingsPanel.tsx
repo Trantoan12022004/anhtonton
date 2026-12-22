@@ -10,7 +10,6 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
-  Repeat,
   Save,
   ShieldAlert,
   ShieldCheck,
@@ -28,6 +27,7 @@ import type {
   CommentMode,
   TokenDistributionMode,
 } from "../types";
+import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
 export function AutoPostSettingsPanel() {
   const queryClient = useQueryClient();
@@ -596,66 +596,11 @@ export function AutoPostSettingsPanel() {
           </div>
 
           {/* Multi-Token Distribution Strategy */}
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
-              <Repeat className="h-3.5 w-3.5 text-emerald-400" />
-              Chiến lược phân bổ khi nhiều Token cùng quản lý 1 nhóm Page
-            </div>
-            <div className="grid gap-2.5 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={() => setTokenDistributionMode("daily_single_token")}
-                className={`rounded-lg border p-3 text-left transition ${
-                  tokenDistributionMode === "daily_single_token"
-                    ? "border-amber-500 bg-amber-500/15 text-white"
-                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1 text-xs font-semibold">
-                  <span>1 Token / Ngày (Chỉ back khi lỗi)</span>
-                  <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
-                    Mới · GMT+7
-                  </span>
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-400">
-                  Mỗi Token chỉ dùng <strong>1 lượt/ngày (GMT+7)</strong> cho cả đợt, tự xoay sang Token nghỉ lâu nhất ở đợt/ngày kế tiếp. Chỉ back sang Token sống khi lỗi (chạm giới hạn giờ sẽ tự chờ).
-                </p>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTokenDistributionMode("round_robin")}
-                className={`rounded-lg border p-3 text-left transition ${
-                  tokenDistributionMode === "round_robin"
-                    ? "border-emerald-500 bg-emerald-500/15 text-white"
-                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs font-semibold">
-                  <span>Chia tải xen kẽ (Round-Robin)</span>
-                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                    Đa luồng
-                  </span>
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-400">
-                  Tự rải đều giữa các Token sống trong cùng đợt và tự nhảy sang Token rảnh khi 1 Token chạm giới hạn giờ.
-                </p>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTokenDistributionMode("priority_failover")}
-                className={`rounded-lg border p-3 text-left transition ${
-                  tokenDistributionMode === "priority_failover"
-                    ? "border-indigo-500 bg-indigo-500/15 text-white"
-                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
-                }`}
-              >
-                <div className="text-xs font-semibold">Ưu tiên Chính → Dự phòng</div>
-                <p className="mt-1 text-[11px] text-zinc-400">
-                  Dùng Token ưu tiên #1 trước; chỉ chuyển sang Token #2/#3 khi Token chính lỗi hoặc chạm giới hạn giờ.
-                </p>
-              </button>
-            </div>
-          </div>
+          <TokenDistributionModePicker
+            value={tokenDistributionMode}
+            onChange={(mode) => setTokenDistributionMode(mode)}
+            label="Chế độ chọn Token mặc định khi đăng bài & đăng lại (có thể đổi riêng ở từng đợt đăng)"
+          />
 
           {/* #368 Page vs Token isolation threshold */}
           <div className="space-y-1.5">

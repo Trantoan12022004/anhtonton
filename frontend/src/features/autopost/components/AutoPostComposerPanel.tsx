@@ -34,7 +34,8 @@ import {
   fetchAutoPostTargets,
   previewAutoPostCampaign,
 } from "../api";
-import type { AutoPostPreviewResponse, CommentMode } from "../types";
+import type { AutoPostPreviewResponse, CommentMode, TokenDistributionMode } from "../types";
+import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
 interface AutoPostComposerPanelProps {
   onCampaignCreated: (campaignId: number) => void;
@@ -65,6 +66,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
+  const [tokenDistributionMode, setTokenDistributionMode] =
+    useState<TokenDistributionMode>("daily_single_token");
   const [cooldownHours, setCooldownHours] = useState("5");
   const [scheduledLocal, setScheduledLocal] = useState("");
 
@@ -78,12 +81,15 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
     setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
+    setTokenDistributionMode(
+      s.token_distribution_mode === "daily_single_token" ? "daily_single_token" : "round_robin",
+    );
     setCooldownHours(String(s.default_cooldown_hours));
   }, [settingsQuery.data]);
 
   const targetsQuery = useQuery({
-    queryKey: ["autopost-targets", null],
-    queryFn: () => fetchAutoPostTargets(null),
+    queryKey: ["autopost-targets", null, tokenDistributionMode],
+    queryFn: () => fetchAutoPostTargets(null, tokenDistributionMode),
   });
 
   const contentQuery = useQuery({
@@ -200,6 +206,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       if (selectedPageIds.length === 0) throw new Error("Hãy chọn ít nhất 1 Fanpage đích.");
       return previewAutoPostCampaign({
         preferred_token_id: selectedTokenId,
+        token_distribution_mode: tokenDistributionMode,
         page_ids: selectedPageIds,
         content_item_ids: selectedContentIds.length > 0 ? selectedContentIds : undefined,
         comment_enabled: commentEnabled,
@@ -227,6 +234,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       return createAutoPostCampaign({
         name: campaignName.trim() || null,
         preferred_token_id: selectedTokenId,
+        token_distribution_mode: tokenDistributionMode,
         pairs: readyRows.map((r) => ({
           page_id: r.page_id,
           content_item_id: r.content_item_id!,
@@ -769,8 +777,17 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
           <MessageSquareText className="h-4 w-4 text-amber-400" />
-          Bước 3. Cấu hình Comment Chương 1, Nghỉ 5h &amp; Xem trước ghép cặp 1-1
+          Bước 3. Chọn chế độ Token, Comment Chương 1, Nghỉ 5h &amp; Xem trước ghép cặp 1-1
         </div>
+
+        <TokenDistributionModePicker
+          compact
+          value={tokenDistributionMode}
+          onChange={(mode) => {
+            setTokenDistributionMode(mode);
+            setPreviewData(null);
+          }}
+        />
 
         <div className="grid gap-3 md:grid-cols-4">
           <div>

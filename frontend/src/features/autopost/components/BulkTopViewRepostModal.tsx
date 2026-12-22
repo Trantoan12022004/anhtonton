@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Download,
   Eye,
-  KeyRound,
   Loader2,
   Lock,
   MessageSquareText,
@@ -16,13 +15,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
 import { formatCompactNumber } from "../../analytics/components/StatusBadge";
 import {
   createBulkTopViewsRepost,
   fetchAutoPostSettings,
   previewBulkTopViewsRepost,
 } from "../api";
-import type { CommentMode } from "../types";
+import type { CommentMode, TokenDistributionMode } from "../types";
+import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
 export interface BulkTopViewRepostModalProps {
   initialPageIds?: number[];
@@ -52,6 +53,8 @@ export function BulkTopViewRepostModal({
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
+  const [tokenDistributionMode, setTokenDistributionMode] =
+    useState<TokenDistributionMode>("daily_single_token");
   const [scheduledLocal, setScheduledLocal] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -62,6 +65,9 @@ export function BulkTopViewRepostModal({
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
     setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
+    setTokenDistributionMode(
+      s.token_distribution_mode === "daily_single_token" ? "daily_single_token" : "round_robin",
+    );
   }, [settingsQuery.data]);
 
   const effectivePageIds = scopeMode === "selected" ? initialPageIds : [];
@@ -74,10 +80,12 @@ export function BulkTopViewRepostModal({
       scopeMode,
       effectivePageIds,
       effectiveGroupId,
+      tokenDistributionMode,
     ],
     queryFn: () =>
       previewBulkTopViewsRepost({
         period,
+        token_distribution_mode: tokenDistributionMode,
         page_ids: effectivePageIds,
         page_group_id: effectiveGroupId,
       }),
@@ -85,9 +93,10 @@ export function BulkTopViewRepostModal({
 
   const launchMutation = useMutation({
     mutationFn: () => {
-      const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
+      const scheduledIso = parseGmt7LocalInputToIso(scheduledLocal);
       return createBulkTopViewsRepost({
         period,
+        token_distribution_mode: tokenDistributionMode,
         page_ids: effectivePageIds,
         page_group_id: effectiveGroupId,
         comment_enabled: commentEnabled,
@@ -146,16 +155,14 @@ export function BulkTopViewRepostModal({
           )}
 
           {/* Config Grid */}
-          <div className="grid gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-3">
-            {/* Token Info */}
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                Chế độ chọn Token
-              </label>
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-emerald-300">
-                Tự động ưu tiên <strong>#1 Chính → #2, #3 Dự phòng</strong>
-              </div>
+          <div className="grid gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
+            {/* Explicit 2-option Token Distribution Picker */}
+            <div className="md:col-span-2">
+              <TokenDistributionModePicker
+                compact
+                value={tokenDistributionMode}
+                onChange={(mode) => setTokenDistributionMode(mode)}
+              />
             </div>
 
             {/* Period */}
@@ -189,7 +196,7 @@ export function BulkTopViewRepostModal({
             </div>
 
             {/* Scope + First Comment */}
-            <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-3 border-t border-zinc-800/80 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2 border-t border-zinc-800/80 pt-3">
               {initialPageIds.length > 0 ? (
                 <div className="flex items-center gap-3 text-xs">
                   <span className="text-zinc-400">Phạm vi:</span>
@@ -308,6 +315,7 @@ export function BulkTopViewRepostModal({
                   <thead className="sticky top-0 bg-zinc-900 text-[11px] text-zinc-400">
                     <tr>
                       <th className="px-3 py-2">Fanpage</th>
+                      <th className="px-3 py-2">Token đăng</th>
                       <th className="px-3 py-2">Bài Top View #1</th>
                       <th className="px-3 py-2 text-right">View</th>
                       <th className="px-3 py-2">Xử lý</th>
@@ -320,6 +328,15 @@ export function BulkTopViewRepostModal({
                           <div>{row.page_name}</div>
                           {row.page_group_name && (
                             <div className="text-[10px] text-zinc-500">{row.page_group_name}</div>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2">
+                          {row.eligible && row.token_name ? (
+                            <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
+                              {row.token_name}
+                            </span>
+                          ) : (
+                            <span className="text-zinc-500">—</span>
                           )}
                         </td>
                         <td className="max-w-xs truncate px-3 py-2 text-zinc-300">
