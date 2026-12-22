@@ -10,6 +10,7 @@ import {
   Download,
   Film,
   FlipHorizontal2,
+  FolderOpen,
   Image as ImageIcon,
   Italic,
   Layers,
@@ -46,6 +47,7 @@ import {
   fetchStudioPresets,
   fetchStudioSettings,
   fetchTestRenderJobStatus,
+  importStudioOutroFromPath,
   installRealesrganTool,
   startPresetTestRenderJob,
   updateStudioPreset,
@@ -291,6 +293,8 @@ export function VideoStudioEditorView() {
   // Outro upload state
   const [outroName, setOutroName] = useState("");
   const [outroFile, setOutroFile] = useState<File | null>(null);
+  const [outroNotice, setOutroNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const outroFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     void getBackendBaseUrl().then((url) => setBackendUrl(url.replace(/\/+$/, "")));
@@ -434,15 +438,65 @@ export function VideoStudioEditorView() {
     onSuccess: (created) => {
       setOutroName("");
       setOutroFile(null);
+      if (outroFileInputRef.current) outroFileInputRef.current.value = "";
       setDraft((prev) => ({ ...prev, outro_id: created.id }));
-      setBanner({
-        tone: "ok",
-        text: `Đã tải lên Video Outro '${created.name}' và gắn vào Preset hiện tại.`,
-      });
+      const msg = `Đã tải lên Video Outro '${created.name}' (${created.duration_seconds ? `${created.duration_seconds.toFixed(1)}s` : "đã sẵn sàng"}) và gắn vào Preset hiện tại.`;
+      setOutroNotice({ tone: "ok", text: msg });
+      setBanner({ tone: "ok", text: msg });
       void queryClient.invalidateQueries({ queryKey: ["studio-outros"] });
     },
-    onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
+    onError: (err: Error) => {
+      const msg = err.message || "Không tải được Video Outro lên hệ thống.";
+      setOutroNotice({ tone: "error", text: msg });
+      setBanner({ tone: "error", text: msg });
+    },
   });
+
+  const importOutroFromPathMutation = useMutation({
+    mutationFn: importStudioOutroFromPath,
+    onSuccess: (created) => {
+      setOutroName("");
+      setOutroFile(null);
+      if (outroFileInputRef.current) outroFileInputRef.current.value = "";
+      setDraft((prev) => ({ ...prev, outro_id: created.id }));
+      const msg = `Đã thêm Video Outro '${created.name}' (${created.duration_seconds ? `${created.duration_seconds.toFixed(1)}s` : "đã sẵn sàng"}) và gắn vào Preset hiện tại.`;
+      setOutroNotice({ tone: "ok", text: msg });
+      setBanner({ tone: "ok", text: msg });
+      void queryClient.invalidateQueries({ queryKey: ["studio-outros"] });
+    },
+    onError: (err: Error) => {
+      const msg = err.message || "Không đọc được file Video Outro đã chọn.";
+      setOutroNotice({ tone: "error", text: msg });
+      setBanner({ tone: "error", text: msg });
+    },
+  });
+
+  const isOutroBusy = uploadOutroMutation.isPending || importOutroFromPathMutation.isPending;
+
+  const handlePickOutroFromComputer = async () => {
+    if (!window.desktopApi?.selectVideoFiles || isOutroBusy) return;
+    try {
+      const picked = await window.desktopApi.selectVideoFiles({
+        title: "Chọn file Video Outro (mp4, mov, mkv, webm, avi, m4v)...",
+      });
+      if (!picked || picked.length === 0) return;
+      const firstPath = picked[0];
+      const baseName =
+        firstPath
+          .split(/[\\/]/)
+          .pop()
+          ?.replace(/\.[^.]+$/, "") || "Video Outro";
+      setOutroNotice(null);
+      importOutroFromPathMutation.mutate({
+        name: outroName.trim() || baseName,
+        filePath: firstPath,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Không mở được hộp thoại chọn video.";
+      setOutroNotice({ tone: "error", text: msg });
+      setBanner({ tone: "error", text: msg });
+    }
+  };
 
   const deleteOutroMutation = useMutation({
     mutationFn: deleteStudioOutro,
@@ -2405,41 +2459,81 @@ export function VideoStudioEditorView() {
 
                   {/* Upload new Outro */}
                   <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
+                    {outroNotice && (
+                      <div
+                        className={`rounded-md border px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                          outroNotice.tone === "ok"
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                            : "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                        }`}
+                      >
+                        {outroNotice.text}
+                      </div>
+                    )}
+
                     <input
-                      type="file"
-                      accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.mkv,.webm"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0] ?? null;
-                        setOutroFile(f);
-                        if (f && !outroName.trim()) {
-                          setOutroName(f.name.replace(/\.[^.]+$/, ""));
-                        }
-                      }}
-                      className="block w-full text-[11px] text-zinc-300 file:mr-2 file:rounded file:border-0 file:bg-zinc-800 file:px-2.5 file:py-1 file:text-[11px] file:text-white"
+                      type="text"
+                      value={outroName}
+                      onChange={(e) => setOutroName(e.target.value)}
+                      placeholder="Tên đoạn Outro (để trống sẽ tự lấy theo tên file)..."
+                      className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-white"
                     />
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={outroName}
-                        onChange={(e) => setOutroName(e.target.value)}
-                        placeholder="Tên đoạn Outro..."
-                        className="flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-white"
-                      />
+
+                    {typeof window !== "undefined" && window.desktopApi?.selectVideoFiles && (
                       <button
                         type="button"
-                        disabled={!outroFile || uploadOutroMutation.isPending}
-                        onClick={() => {
-                          if (!outroFile) return;
-                          uploadOutroMutation.mutate({
-                            name: outroName.trim() || outroFile.name.replace(/\.[^.]+$/, ""),
-                            file: outroFile,
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 rounded bg-fuchsia-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                        disabled={isOutroBusy}
+                        onClick={() => void handlePickOutroFromComputer()}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-fuchsia-500/50 bg-fuchsia-600/90 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-fuchsia-500 disabled:opacity-50"
                       >
-                        <Upload className="h-3 w-3" />
-                        {uploadOutroMutation.isPending ? "Đang tải..." : "Tải Outro"}
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {importOutroFromPathMutation.isPending
+                          ? "Đang nhập Video Outro..."
+                          : "Chọn & Tải Video Outro từ máy..."}
                       </button>
+                    )}
+
+                    <div className="space-y-1.5 pt-0.5">
+                      <input
+                        ref={outroFileInputRef}
+                        type="file"
+                        accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v"
+                        onClick={(e) => {
+                          e.currentTarget.value = "";
+                        }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] ?? null;
+                          setOutroFile(f);
+                          setOutroNotice(null);
+                          if (f && !outroName.trim()) {
+                            setOutroName(f.name.replace(/\.[^.]+$/, ""));
+                          }
+                        }}
+                        className="block w-full text-[11px] text-zinc-300 file:mr-2 file:rounded file:border-0 file:bg-zinc-800 file:px-2.5 file:py-1 file:text-[11px] file:text-white"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[10px] text-zinc-400">
+                          {outroFile
+                            ? `Đã chọn: ${outroFile.name} (${(outroFile.size / (1024 * 1024)).toFixed(1)} MB)`
+                            : "Hoặc chọn file thủ công ở trên rồi bấm Tải Outro"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!outroFile || isOutroBusy}
+                          onClick={() => {
+                            if (!outroFile) return;
+                            setOutroNotice(null);
+                            uploadOutroMutation.mutate({
+                              name: outroName.trim() || outroFile.name.replace(/\.[^.]+$/, ""),
+                              file: outroFile,
+                            });
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-zinc-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-fuchsia-600 disabled:opacity-40"
+                        >
+                          <Upload className="h-3 w-3" />
+                          {uploadOutroMutation.isPending ? "Đang tải..." : "Tải Outro"}
+                        </button>
+                      </div>
                     </div>
                   </div>
 

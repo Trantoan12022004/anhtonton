@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import time
 from urllib.parse import quote
 import uuid
 from fastapi import HTTPException, status
@@ -863,38 +864,34 @@ def get_outro_or_404(db: Session, outro_id: int) -> StudioOutroAsset:
     return row
 
 
-def upload_outro_asset(
+ALLOWED_OUTRO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+
+
+def _probe_and_register_outro(
     db: Session,
     *,
-    name: str,
-    original_filename: str,
-    raw_bytes: bytes,
+    cleaned_name: str,
+    dest: Path,
 ) -> OutroAssetOut:
-    cleaned = name.strip() or Path(original_filename or "Outro").stem or "Outro"
-    ext = Path(original_filename or ".mp4").suffix.lower()
-    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Video Outro phải có định dạng .mp4, .mov, .mkv, .webm hoặc .m4v.",
-        )
-    if len(raw_bytes) < 512:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File video Outro rỗng hoặc hỏng.")
-
     cfg = get_settings()
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    dest = (cfg.resolved_studio_outros_dir / f"{slugify_filter(cleaned, 40)}_{stamp}{ext}").resolve()
-    dest.write_bytes(raw_bytes)
-
-    meta = probe_video_metadata(dest, cfg.ffprobe_path)
+    meta = probe_video_metadata(dest, cfg.ffprobe_path, ffmpeg_path=cfg.ffmpeg_path)
+    if meta.duration_seconds is None and meta.width is None:
+        # Retry once after a short pause in case Windows Defender / Antivirus temporarily locked the new file
+        time.sleep(0.35)
+        meta = probe_video_metadata(dest, cfg.ffprobe_path, ffmpeg_path=cfg.ffmpeg_path)
     if meta.duration_seconds is None and meta.width is None:
         dest.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Không đọc được thông tin video từ file Outro vừa tải lên.",
+            detail=(
+                "Không đọc được thông tin video từ file Outro vừa tải lên. "
+                "Kiểm tra lại file có bị hỏng/thiếu luồng video không (thử chuyển sang .mp4 H.264) "
+                "hoặc kiểm tra trình diệt virus có đang chặn ffmpeg/ffprobe."
+            ),
         )
 
     row = StudioOutroAsset(
-        name=cleaned,
+        name=cleaned_name,
         file_path=str(dest),
         duration_seconds=meta.duration_seconds,
         width=meta.width,
@@ -905,6 +902,87 @@ def upload_outro_asset(
     db.commit()
     db.refresh(row)
     return _serialize_outro(row)
+
+
+def upload_outro_asset(
+    db: Session,
+    *,
+    name: str,
+    original_filename: str,
+    raw_bytes: bytes,
+) -> OutroAssetOut:
+    cleaned = name.strip() or Path(original_filename or "Outro").stem or "Outro"
+    ext = Path(original_filename or ".mp4").suffix.lower()
+    if ext not in ALLOWED_OUTRO_EXTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Video Outro phải có định dạng .mp4, .mov, .mkv, .webm, .avi hoặc .m4v.",
+        )
+    if len(raw_bytes) < 512:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File video Outro rỗng hoặc hỏng.")
+
+    cfg = get_settings()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    dest = (cfg.resolved_studio_outros_dir / f"{slugify_filter(cleaned, 40)}_{stamp}{ext}").resolve()
+    dest.write_bytes(raw_bytes)
+    return _probe_and_register_outro(db, cleaned_name=cleaned, dest=dest)
+
+
+def import_outro_from_path(
+    db: Session,
+    *,
+    name: str,
+    file_path: str,
+) -> OutroAssetOut:
+    """Import a local video file directly into the Outro library (avoids Chromium FormData limits/quirks)."""
+    raw_clean = (file_path or "").strip().strip('"').strip("'")
+    if not raw_clean:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Vui lòng chọn file video Outro hợp lệ.",
+        )
+    src = Path(raw_clean)
+    if not src.is_absolute():
+        src = (get_settings().resolved_media_dir / src).resolve()
+    else:
+        src = src.resolve()
+    if not src.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Không tìm thấy file video Outro tại: '{src}'.",
+        )
+    ext = src.suffix.lower()
+    if ext not in ALLOWED_OUTRO_EXTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Video Outro phải có định dạng .mp4, .mov, .mkv, .webm, .avi hoặc .m4v.",
+        )
+    try:
+        size = src.stat().st_size
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Không đọc được file video Outro: {exc}",
+        ) from exc
+    if size < 512:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File video Outro rỗng hoặc hỏng (kích thước quá nhỏ).",
+        )
+
+    cleaned = (name or "").strip() or src.stem or "Outro"
+    cfg = get_settings()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    dest = (cfg.resolved_studio_outros_dir / f"{slugify_filter(cleaned, 40)}_{stamp}{ext}").resolve()
+    try:
+        shutil.copy2(src, dest)
+    except OSError as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Không sao chép được file Outro vào kho Studio: {exc}",
+        ) from exc
+    return _probe_and_register_outro(db, cleaned_name=cleaned, dest=dest)
 
 
 def delete_outro_asset(db: Session, outro_id: int) -> None:

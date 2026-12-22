@@ -89,6 +89,11 @@ class OutroAssetOut(BaseModel):
     created_at: datetime
 
 
+class OutroFromPathRequest(BaseModel):
+    name: str = Field(default="", max_length=120)
+    file_path: str = Field(..., min_length=1)
+
+
 # --- Subtitle & Canvas Overlays ---
 
 

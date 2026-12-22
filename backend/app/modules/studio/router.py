@@ -27,6 +27,7 @@ from app.modules.studio.schemas import (
     ElectronBridgeRegisterRequest,
     IconAssetOut,
     OutroAssetOut,
+    OutroFromPathRequest,
     PresetTestRenderOut,
     PresetTestRenderRequest,
     RealesrganInstallOut,
@@ -215,6 +216,18 @@ async def post_upload_outro(
         name=name,
         original_filename=file.filename or "outro.mp4",
         raw_bytes=raw,
+    )
+
+
+@router.post("/outros/from-path", response_model=OutroAssetOut, status_code=status.HTTP_201_CREATED)
+def post_import_outro_from_path(
+    payload: OutroFromPathRequest,
+    db: Session = Depends(get_db),
+) -> OutroAssetOut:
+    return service.import_outro_from_path(
+        db,
+        name=payload.name,
+        file_path=payload.file_path,
     )
 
 
