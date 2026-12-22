@@ -70,6 +70,7 @@ import {
 import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./types";
 
 interface AutoPipelineRunnerProps {
+  hasFullFeatures?: boolean;
   onOpenContentTab?: () => void;
   onOpenPresetEditor?: () => void;
   onOpenSiteIssues?: () => void;
@@ -96,10 +97,8 @@ function shortenUrl(url: string, maxLen = 46): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
-// Bản Lite: chỉ ẩn UI Kiểu 2, giữ nguyên toàn bộ logic để mở lại khi cần.
-const SHOW_PIPELINE_TYPE2: boolean = false;
-
 export function AutoPipelineRunner({
+  hasFullFeatures: hasFullFeaturesProp,
   onOpenContentTab,
   onOpenPresetEditor,
   onOpenSiteIssues,
@@ -233,7 +232,21 @@ export function AutoPipelineRunner({
   const licEnt = licenseQuery.data?.entitlements ?? null;
   const licUsage = licenseQuery.data?.usage_today ?? null;
   const licTier = (licenseQuery.data?.tier as LicenseTier) || "studio";
+  const showPipelineType2 =
+    hasFullFeaturesProp ??
+    Boolean(
+      licenseQuery.data?.is_unlocked &&
+        (licenseQuery.data?.full_features_enabled ??
+          (licenseQuery.data?.tier === "studio" &&
+            Boolean(licenseQuery.data?.entitlements?.allow_full_features))),
+    );
   const maxAllowedConcurrency = licEnt?.max_concurrency ?? 8;
+
+  useEffect(() => {
+    if (!showPipelineType2 && pipelineMode === "caption_only_wait_video") {
+      setPipelineMode("render_with_presets");
+    }
+  }, [showPipelineType2, pipelineMode]);
   const configuredConcurrency = Math.min(
     studioSettingsQuery.data?.max_concurrent_video_jobs ?? 2,
     maxAllowedConcurrency,
@@ -371,7 +384,7 @@ export function AutoPipelineRunner({
         text:
           pipelineMode === "caption_only_wait_video"
             ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (${created.max_concurrency} luồng)!`
-            : SHOW_PIPELINE_TYPE2
+            : showPipelineType2
               ? `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`
               : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`,
       });
@@ -527,9 +540,12 @@ export function AutoPipelineRunner({
         story_url: url,
         translate_to_en: translateToEn,
       });
+      const isType2ActiveJob = (activeJob?.preset_ids.length ?? 0) === 0;
       setBanner({
         tone: "ok",
-        text: `Đã gửi Link Truyện cho Reels #${item.index_number} — đang cào & render tiếp...`,
+        text: isType2ActiveJob
+          ? `Đã gửi Link Truyện cho Reels #${item.index_number} — đang cào & tạo Gói Nguồn Kiểu 2...`
+          : `Đã gửi Link Truyện cho Reels #${item.index_number} — đang cào & render tiếp...`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
@@ -555,9 +571,12 @@ export function AutoPipelineRunner({
         first_chapter_url: chUrl,
         skip_scrape: true,
       });
+      const isType2ActiveJob = (activeJob?.preset_ids.length ?? 0) === 0;
       setBanner({
         tone: "ok",
-        text: `Đã áp dụng Link Chương 1 thủ công cho Reels #${item.index_number} — đang render Preset...`,
+        text: isType2ActiveJob
+          ? `Đã áp dụng Link Chương 1 thủ công cho Reels #${item.index_number} — đang lưu Gói Nguồn vào Tab Content...`
+          : `Đã áp dụng Link Chương 1 thủ công cho Reels #${item.index_number} — đang render Preset...`,
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
       void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
@@ -638,7 +657,8 @@ export function AutoPipelineRunner({
     window.setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const isType2 = pipelineMode === "caption_only_wait_video";
+  const isType2 = showPipelineType2 && pipelineMode === "caption_only_wait_video";
+  const activeJobIsType2 = activeJob !== null && activeJob.preset_ids.length === 0;
   const hasHeavyAiSelected = useMemo(() => {
     if (isType2) return false;
     const selectedSet = new Set(selectedPresetIds);
@@ -659,14 +679,14 @@ export function AutoPipelineRunner({
         <div>
           <div className="flex items-center gap-2">
             <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
-              {SHOW_PIPELINE_TYPE2 ? "Auto Pipeline · Kiểu 1 & Kiểu 2" : "Auto Pipeline"}
+              {showPipelineType2 ? "Auto Pipeline · Kiểu 1 & Kiểu 2" : "Auto Pipeline"}
             </span>
             <h2 className="text-lg font-semibold text-white">
               Tự động hóa từ Link Reels → Video mẫu đối chiếu → Cào Truyện → Tab Content
             </h2>
           </div>
           <p className="mt-1 text-xs text-zinc-400">
-            {SHOW_PIPELINE_TYPE2 ? (
+            {showPipelineType2 ? (
               <>
                 Chọn <strong>Kiểu 1</strong> để render ngay qua 1..N Preset, hoặc <strong>Kiểu 2</strong> để chỉ tải Video mẫu đối chiếu + cào truyện + tạo Caption rồi lưu Gói Nguồn chờ bạn gắn nhiều video vào sau.
               </>
@@ -790,7 +810,7 @@ export function AutoPipelineRunner({
       )}
 
       {/* Mode Switcher: Kiểu 1 vs Kiểu 2 */}
-      <div className={SHOW_PIPELINE_TYPE2 ? "grid gap-3 md:grid-cols-2" : "grid grid-cols-1 gap-3"}>
+      <div className={showPipelineType2 ? "grid gap-3 md:grid-cols-2" : "grid grid-cols-1 gap-3"}>
         <button
           type="button"
           onClick={() => setPipelineMode("render_with_presets")}
@@ -801,11 +821,11 @@ export function AutoPipelineRunner({
           }`}
         >
           <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-xs font-bold text-amber-300">
-            {SHOW_PIPELINE_TYPE2 ? "1" : <Wand2 className="h-4 w-4" />}
+            {showPipelineType2 ? "1" : <Wand2 className="h-4 w-4" />}
           </div>
           <div>
             <div className="text-xs font-semibold text-white">
-              {SHOW_PIPELINE_TYPE2
+              {showPipelineType2
                 ? "Kiểu 1 · Chọn 1 hoặc nhiều Preset (Trả ra Video luôn)"
                 : "Auto Render Video theo Preset (Trả ra Video luôn)"}
             </div>
@@ -815,7 +835,7 @@ export function AutoPipelineRunner({
           </div>
         </button>
 
-        {SHOW_PIPELINE_TYPE2 && (
+        {showPipelineType2 && (
           <button
             type="button"
             onClick={() => setPipelineMode("caption_only_wait_video")}
@@ -829,8 +849,11 @@ export function AutoPipelineRunner({
               2
             </div>
             <div>
-              <div className="text-xs font-semibold text-white">
-                Kiểu 2 · Chỉ Cào truyện &amp; Tạo Caption (Chờ gắn nhiều Video sau)
+              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-white">
+                <span>Kiểu 2 · Chỉ Cào truyện &amp; Tạo Caption (Chờ gắn nhiều Video sau)</span>
+                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  Bản Full
+                </span>
               </div>
               <div className="mt-0.5 text-[11px] text-zinc-400">
                 Không cần chọn Preset. Tải kèm Video mẫu đối chiếu + cào truyện + ghép Caption &amp; Link Ch1 → lưu vào <strong>Tab Content → Gói Nguồn</strong> để bạn gắn 1 hoặc nhiều video tự dựng.
@@ -1102,7 +1125,9 @@ export function AutoPipelineRunner({
             </span>
           </div>
           <p className="text-xs text-zinc-400">
-            Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1.
+            {isType2
+              ? "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption Reels ghép Link Chap 1) vào Tab Content → chờ bạn gắn nhiều video sau."
+              : "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1."}
             {hasHeavyAiSelected && (
               <span className="ml-1.5 text-amber-300">
                 (Model AI Upscale / phụ đề tự xếp hàng 1 luồng để chạy mượt; các bước khác vẫn chạy {configuredConcurrency} luồng)
@@ -1228,6 +1253,11 @@ export function AutoPipelineRunner({
                           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                         )}
                         <span className="truncate font-medium text-zinc-100">{job.batch_slug}</span>
+                        {job.preset_ids.length === 0 && (
+                          <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                            Kiểu 2
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-400">
                         <span>
@@ -1275,14 +1305,20 @@ export function AutoPipelineRunner({
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-sm font-semibold text-white">{activeJob.batch_slug}</h3>
                     <AutoJobBadge status={activeJob.status} />
-                    {activeJob.preset_names.map((pn) => (
-                      <span
-                        key={pn}
-                        className="rounded-full border border-fuchsia-500/35 bg-fuchsia-500/10 px-2 py-0.5 text-[10px] text-fuchsia-300"
-                      >
-                        {pn}
+                    {activeJobIsType2 ? (
+                      <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Kiểu 2 · Chờ gắn Video
                       </span>
-                    ))}
+                    ) : (
+                      activeJob.preset_names.map((pn) => (
+                        <span
+                          key={pn}
+                          className="rounded-full border border-fuchsia-500/35 bg-fuchsia-500/10 px-2 py-0.5 text-[10px] text-fuchsia-300"
+                        >
+                          {pn}
+                        </span>
+                      ))
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-400">
                     <span>
@@ -1863,7 +1899,9 @@ export function AutoPipelineRunner({
                                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-500/45 bg-indigo-600/20 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-600/35 disabled:opacity-45"
                                 >
                                   <Play className="h-3 w-3 fill-current" />
-                                  Dùng Link Chap 1 &amp; Render
+                                  {activeJobIsType2
+                                    ? "Dùng Link Chap 1 & Lưu Gói Nguồn"
+                                    : "Dùng Link Chap 1 & Render"}
                                 </button>
                               </div>
                             ) : item.first_chapter_url ? (
@@ -1898,46 +1936,75 @@ export function AutoPipelineRunner({
                         </div>
                       )}
 
-                      {/* Rendered Outputs + Composed Caption Preview */}
-                      {item.rendered_outputs.length > 0 && (
+                      {/* Rendered Outputs / Type 2 ContentSource + Composed Caption Preview */}
+                      {(item.rendered_outputs.length > 0 ||
+                        item.content_source_id != null ||
+                        Boolean(item.final_caption)) && (
                         <div className="mt-3 space-y-2 border-t border-zinc-800/80 pt-3">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {item.rendered_outputs.map((out, oIdx) => (
-                              <div
-                                key={`${out.preset_id}-${oIdx}`}
-                                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
-                                  out.status === "completed"
-                                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                                    : "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                                }`}
-                              >
-                                <span className="font-medium">{out.preset_name}</span>
-                                {out.content_item_id && (
-                                  <span className="rounded bg-black/40 px-1.5 py-0.5 text-[10px]">
-                                    Content #{out.content_item_id}
-                                  </span>
-                                )}
-                                {out.stream_url && out.thumbnail_url && out.output_video_path && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      openSingleVideo(
-                                        out.output_video_path!,
-                                        out.output_filename || out.preset_name,
-                                        out.thumbnail_url!,
-                                        out.stream_url!,
-                                        item.updated_at,
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] text-white hover:bg-indigo-500"
-                                  >
-                                    <Play className="h-2.5 w-2.5 fill-current" />
-                                    Xem
-                                  </button>
-                                )}
+                          {activeJobIsType2 && item.status === "completed" && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                <span className="font-semibold">
+                                  Kiểu 2 · Đã lưu Gói Nguồn
+                                  {item.content_source_id ? ` #${item.content_source_id}` : ""} (kèm Video mẫu đối chiếu)
+                                </span>
+                                <span className="text-emerald-300/80">
+                                  · Sẵn sàng gắn 1 hoặc nhiều video trong Tab Content
+                                </span>
                               </div>
-                            ))}
-                          </div>
+                              {onOpenContentTab && (
+                                <button
+                                  type="button"
+                                  onClick={onOpenContentTab}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  <Clapperboard className="h-3 w-3" />
+                                  Gắn Video trong Tab Content
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {item.rendered_outputs.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {item.rendered_outputs.map((out, oIdx) => (
+                                <div
+                                  key={`${out.preset_id}-${oIdx}`}
+                                  className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                                    out.status === "completed"
+                                      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                                      : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                                  }`}
+                                >
+                                  <span className="font-medium">{out.preset_name}</span>
+                                  {out.content_item_id && (
+                                    <span className="rounded bg-black/40 px-1.5 py-0.5 text-[10px]">
+                                      Content #{out.content_item_id}
+                                    </span>
+                                  )}
+                                  {out.stream_url && out.thumbnail_url && out.output_video_path && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openSingleVideo(
+                                          out.output_video_path!,
+                                          out.output_filename || out.preset_name,
+                                          out.thumbnail_url!,
+                                          out.stream_url!,
+                                          item.updated_at,
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] text-white hover:bg-indigo-500"
+                                    >
+                                      <Play className="h-2.5 w-2.5 fill-current" />
+                                      Xem
+                                    </button>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
 
                           {item.final_caption && (
                             <div className="flex items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-[11px]">
@@ -1945,7 +2012,7 @@ export function AutoPipelineRunner({
                                 <span className="text-[10px] font-semibold uppercase text-zinc-500">
                                   Caption đã lưu vào Tab Content:
                                 </span>
-                                <p className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-words text-zinc-200">
+                                <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap break-words text-zinc-200">
                                   {item.final_caption}
                                 </p>
                               </div>

@@ -263,7 +263,8 @@ function buildTierFeatures(tier: LicenseTier, ent: LicenseEntitlements): Compari
       highlight: isStudio,
     },
     {
-      label: "Mở khóa Bản Full (Fanpage Analytics, Token/BM, Auto Post, Proxy, Cài đặt)",
+      label:
+        "Mở khóa Bản Full (Option 1, Kiểu 2, Fanpage Analytics, Token/BM, Auto Post, Proxy, Cài đặt)",
       unlocked: isStudio && Boolean(ent.allow_full_features ?? isStudio),
       highlight: isStudio && Boolean(ent.allow_full_features ?? isStudio),
     },

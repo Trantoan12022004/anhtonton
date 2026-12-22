@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -23,6 +23,7 @@ import {
   formatFileSize,
   updateMediaSettings,
 } from "../../shared/components/media";
+import { useLicenseGate } from "../license/useLicenseGate";
 import { MediaApiDocsView } from "./components/MediaApiDocsView";
 import { ReelsDownloaderView } from "./components/ReelsDownloaderView";
 import { StoryScraperView } from "./components/story/StoryScraperView";
@@ -42,16 +43,11 @@ type StudioSection =
   | { kind: "auto_option2" }
   | { kind: "api_docs" };
 
-// Bản Lite: bật Option 1 · Render Hàng Loạt, vẫn ẩn tab API Media.
-const MEDIA_TOOL_VISIBILITY: {
-  batchOption1: boolean;
-  apiDocs: boolean;
-} = {
-  batchOption1: true,
-  apiDocs: false,
-};
+// Ẩn tab API Media trên UI chuẩn. Option 1 · Render Hàng Loạt chỉ mở ở Bản Full (hasFullFeatures).
+const SHOW_API_DOCS = false;
 
 interface MediaStudioModuleProps {
+  hasFullFeatures?: boolean;
   onOpenContentTab?: () => void;
   onOpenSettingsTab?: () => void;
   onOpenIssuesTab?: () => void;
@@ -59,14 +55,23 @@ interface MediaStudioModuleProps {
 }
 
 export function MediaStudioModule({
+  hasFullFeatures: hasFullFeaturesProp,
   onOpenContentTab,
   onOpenSettingsTab,
   onOpenIssuesTab,
   onOpenLicenseTab,
 }: MediaStudioModuleProps = {}) {
   const queryClient = useQueryClient();
+  const licenseGate = useLicenseGate();
+  const hasFullFeatures = hasFullFeaturesProp ?? licenseGate.hasFullFeatures;
   const [section, setSection] = useState<StudioSection>({ kind: "auto_option2" });
   const [banner, setBanner] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!hasFullFeatures && section.kind === "batch_option1") {
+      setSection({ kind: "auto_option2" });
+    }
+  }, [hasFullFeatures, section.kind]);
 
   const foldersQuery = useQuery({
     queryKey: ["media-folders"],
@@ -199,7 +204,7 @@ export function MediaStudioModule({
             <Sliders className="h-4 w-4" />
             Canvas &amp; Preset
           </button>
-          {MEDIA_TOOL_VISIBILITY.batchOption1 && (
+          {hasFullFeatures && (
             <button
               type="button"
               onClick={() => setSection({ kind: "batch_option1" })}
@@ -241,7 +246,7 @@ export function MediaStudioModule({
             <Download className="h-4 w-4" />
             Tải Reels Facebook
           </button>
-          {MEDIA_TOOL_VISIBILITY.apiDocs && (
+          {SHOW_API_DOCS && (
             <button
               type="button"
               onClick={() => setSection({ kind: "api_docs" })}
@@ -400,7 +405,7 @@ export function MediaStudioModule({
                   <span>Canvas &amp; Preset Editor</span>
                 </span>
               </button>
-              {MEDIA_TOOL_VISIBILITY.batchOption1 && (
+              {hasFullFeatures && (
                 <button
                   type="button"
                   onClick={() => setSection({ kind: "batch_option1" })}
@@ -444,7 +449,7 @@ export function MediaStudioModule({
                   <span>Kho Filter Màu CapCut</span>
                 </span>
               </button>
-              {MEDIA_TOOL_VISIBILITY.apiDocs && (
+              {SHOW_API_DOCS && (
                 <button
                   type="button"
                   onClick={() => setSection({ kind: "api_docs" })}
@@ -468,13 +473,14 @@ export function MediaStudioModule({
         <div>
           {section?.kind === "auto_option2" ? (
             <AutoPipelineRunner
+              hasFullFeatures={hasFullFeatures}
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}
               onOpenSiteIssues={onOpenIssuesTab}
               onOpenSettingsTab={onOpenSettingsTab}
               onOpenLicenseTab={onOpenLicenseTab}
             />
-          ) : section?.kind === "batch_option1" ? (
+          ) : section?.kind === "batch_option1" && hasFullFeatures ? (
             <BatchPresetRunner
               onOpenContentTab={onOpenContentTab}
               onOpenPresetEditor={() => setSection({ kind: "studio_editor" })}

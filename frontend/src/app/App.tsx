@@ -275,6 +275,7 @@ export function App() {
           <IssuesCenterModule />
         ) : (
           <MediaStudioModule
+            hasFullFeatures={license.hasFullFeatures}
             onOpenContentTab={isTabVisible("content") ? () => setActiveNav("content") : undefined}
             onOpenSettingsTab={isTabVisible("system") ? () => setActiveNav("system") : undefined}
             onOpenIssuesTab={isTabVisible("issues") ? () => setActiveNav("issues") : undefined}
