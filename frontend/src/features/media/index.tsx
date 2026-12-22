@@ -42,12 +42,12 @@ type StudioSection =
   | { kind: "auto_option2" }
   | { kind: "api_docs" };
 
-// Bản Lite: chỉ ẩn UI tab Option 1 và API Media, giữ nguyên toàn bộ logic để mở lại khi cần.
+// Bản Lite: bật Option 1 · Render Hàng Loạt, vẫn ẩn tab API Media.
 const MEDIA_TOOL_VISIBILITY: {
   batchOption1: boolean;
   apiDocs: boolean;
 } = {
-  batchOption1: false,
+  batchOption1: true,
   apiDocs: false,
 };
 
@@ -100,10 +100,13 @@ export function MediaStudioModule({
 
   const addFolderMutation = useMutation({
     mutationFn: ({ name, dirPath }: { name: string; dirPath: string }) =>
-      createMediaFolder(name, dirPath),
+      createMediaFolder(name, dirPath, { reuseExisting: true }),
     onSuccess: (created) => {
       setSection({ kind: "folder", folderId: created.id });
-      setBanner({ tone: "ok", text: `Đã gắn thư mục '${created.name}' vào Media Studio.` });
+      setBanner({
+        tone: "ok",
+        text: `Đã mở thư mục '${created.name}' (${created.dir_path}) trong Media Studio.`,
+      });
       invalidate();
     },
     onError: (err: Error) => setBanner({ tone: "error", text: err.message }),
@@ -127,7 +130,10 @@ export function MediaStudioModule({
       if (manual?.trim()) changeReelsDirMutation.mutate(manual.trim());
       return;
     }
-    const picked = await window.desktopApi.selectDirectory();
+    const picked = await window.desktopApi.selectDirectory({
+      title: "Chọn thư mục lưu reels_download",
+      defaultPath: settingsQuery.data?.reels_download_dir,
+    });
     if (picked) {
       changeReelsDirMutation.mutate(picked);
     }
@@ -136,15 +142,22 @@ export function MediaStudioModule({
   const handleAddCustomFolder = async () => {
     let picked: string | null = null;
     if (window.desktopApi) {
-      picked = await window.desktopApi.selectDirectory();
+      picked = await window.desktopApi.selectDirectory({
+        title: "Chọn thư mục chứa video trên máy",
+        defaultPath: activeFolder?.dir_path ?? settingsQuery.data?.reels_download_dir,
+      });
     } else {
       picked = window.prompt("Nhập đường dẫn thư mục video trên máy:");
     }
     if (!picked?.trim()) return;
-    const defaultName = picked.split(/[\\/]/).filter(Boolean).pop() ?? "Video Folder";
-    const name = window.prompt("Đặt tên hiển thị cho thư mục trong Media Studio:", defaultName);
-    if (!name?.trim()) return;
-    addFolderMutation.mutate({ name: name.trim(), dirPath: picked.trim() });
+    const cleaned = picked.trim();
+    const defaultName = cleaned.split(/[\\/]/).filter(Boolean).pop() ?? cleaned;
+    // Note: Electron does NOT support window.prompt(); derive display name directly on Desktop.
+    const finalName = window.desktopApi
+      ? defaultName
+      : (window.prompt("Đặt tên hiển thị cho thư mục trong Media Studio:", defaultName) ?? "").trim();
+    if (!finalName) return;
+    addFolderMutation.mutate({ name: finalName, dirPath: cleaned });
   };
 
   const handleOpenFolderFromDownloader = (dirPath?: string) => {

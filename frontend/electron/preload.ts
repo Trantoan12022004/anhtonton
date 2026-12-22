@@ -17,12 +17,17 @@ export interface InAppBrowserOptions {
   height?: number;
 }
 
+export interface SelectDialogOptions {
+  title?: string;
+  defaultPath?: string;
+}
+
 contextBridge.exposeInMainWorld("desktopApi", {
   getAppInfo: (): Promise<DesktopAppInfo> => ipcRenderer.invoke("app:get-info"),
-  selectDirectory: (): Promise<string | null> =>
-    ipcRenderer.invoke("dialog:select-directory"),
-  selectVideoFiles: (): Promise<string[]> =>
-    ipcRenderer.invoke("dialog:select-video-files"),
+  selectDirectory: (options?: SelectDialogOptions): Promise<string | null> =>
+    ipcRenderer.invoke("dialog:select-directory", options),
+  selectVideoFiles: (options?: SelectDialogOptions): Promise<string[]> =>
+    ipcRenderer.invoke("dialog:select-video-files", options),
   openInAppBrowser: (url: string, options?: InAppBrowserOptions): Promise<boolean> =>
     ipcRenderer.invoke("browser:open-in-app", url, options),
   openExternal: (url: string): Promise<boolean> =>

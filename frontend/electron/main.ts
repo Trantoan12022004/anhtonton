@@ -375,33 +375,63 @@ function registerIpcHandlers(): void {
     backendUrl: activeBackendUrl,
   }));
 
-  ipcMain.handle("dialog:select-directory", async () => {
-    if (!mainWindow) return null;
-    const result = await dialog.showOpenDialog(mainWindow, {
-      properties: ["openDirectory", "createDirectory"],
-      title: "Chọn thư mục lưu trữ cục bộ",
-    });
-    if (result.canceled || result.filePaths.length === 0) {
-      return null;
-    }
-    return result.filePaths[0];
-  });
+  ipcMain.handle(
+    "dialog:select-directory",
+    async (_event, options?: { title?: string; defaultPath?: string }) => {
+      if (!mainWindow) return null;
+      let safeDefaultPath: string | undefined;
+      if (options?.defaultPath && options.defaultPath.trim()) {
+        try {
+          const candidate = path.resolve(options.defaultPath.trim());
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+            safeDefaultPath = candidate;
+          }
+        } catch {
+          safeDefaultPath = undefined;
+        }
+      }
+      const result = await dialog.showOpenDialog(mainWindow, {
+        properties: ["openDirectory", "createDirectory"],
+        title: options?.title?.trim() || "Chọn thư mục lưu trữ cục bộ",
+        ...(safeDefaultPath ? { defaultPath: safeDefaultPath } : {}),
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+      return result.filePaths[0];
+    },
+  );
 
-  ipcMain.handle("dialog:select-video-files", async () => {
-    if (!mainWindow) return [];
-    const result = await dialog.showOpenDialog(mainWindow, {
-      properties: ["openFile", "multiSelections"],
-      title: "Chọn 1 hoặc nhiều file video",
-      filters: [
-        { name: "Video Files", extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"] },
-        { name: "All Files", extensions: ["*"] },
-      ],
-    });
-    if (result.canceled || result.filePaths.length === 0) {
-      return [];
-    }
-    return result.filePaths;
-  });
+  ipcMain.handle(
+    "dialog:select-video-files",
+    async (_event, options?: { title?: string; defaultPath?: string }) => {
+      if (!mainWindow) return [];
+      let safeDefaultPath: string | undefined;
+      if (options?.defaultPath && options.defaultPath.trim()) {
+        try {
+          const candidate = path.resolve(options.defaultPath.trim());
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+            safeDefaultPath = candidate;
+          }
+        } catch {
+          safeDefaultPath = undefined;
+        }
+      }
+      const result = await dialog.showOpenDialog(mainWindow, {
+        properties: ["openFile", "multiSelections"],
+        title: options?.title?.trim() || "Chọn 1 hoặc nhiều file video",
+        ...(safeDefaultPath ? { defaultPath: safeDefaultPath } : {}),
+        filters: [
+          { name: "Video Files", extensions: ["mp4", "mov", "mkv", "webm", "avi", "m4v"] },
+          { name: "All Files", extensions: ["*"] },
+        ],
+      });
+      if (result.canceled || result.filePaths.length === 0) {
+        return [];
+      }
+      return result.filePaths;
+    },
+  );
 
   ipcMain.handle(
     "browser:open-in-app",

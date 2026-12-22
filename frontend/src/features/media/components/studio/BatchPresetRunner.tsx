@@ -8,6 +8,7 @@ import {
   Film,
   FolderKanban,
   FolderOpen,
+  FolderPlus,
   Layers,
   Loader2,
   Play,
@@ -25,6 +26,7 @@ import { getBackendBaseUrl } from "../../../../shared/api/client";
 import { fetchContentProjects } from "../../../content/api";
 import {
   VideoPreviewModal,
+  createMediaFolder,
   fetchMediaFolders,
   fetchVideos,
   formatDuration,
@@ -58,6 +60,7 @@ export function BatchPresetRunner({
   const [backendBaseUrl, setBackendBaseUrl] = useState("http://127.0.0.1:8765");
 
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
+  const [includeSubfolders, setIncludeSubfolders] = useState(false);
   const [videoSearch, setVideoSearch] = useState("");
   const [selectedVideos, setSelectedVideos] = useState<
     { path: string; name: string; thumbnailUrl?: string; duration?: number | null }[]
@@ -86,19 +89,109 @@ export function BatchPresetRunner({
   const folders = foldersQuery.data ?? [];
 
   useEffect(() => {
-    if (selectedFolderId === null && folders.length > 0) {
+    if (folders.length === 0) {
+      if (selectedFolderId !== null) setSelectedFolderId(null);
+      return;
+    }
+    const exists = selectedFolderId !== null && folders.some((f) => f.id === selectedFolderId);
+    if (!exists) {
       const reels = folders.find((f) => f.slug === "reels_download") ?? folders[0];
       setSelectedFolderId(reels.id);
     }
   }, [folders, selectedFolderId]);
 
+  const activeFolder = useMemo(
+    () => (selectedFolderId !== null ? folders.find((f) => f.id === selectedFolderId) ?? null : null),
+    [folders, selectedFolderId],
+  );
+
+  const attachFolderMutation = useMutation({
+    mutationFn: ({ name, dirPath }: { name: string; dirPath: string }) =>
+      createMediaFolder(name, dirPath, { reuseExisting: true }),
+    onSuccess: (folder) => {
+      setSelectedFolderId(folder.id);
+      setBanner({
+        tone: "ok",
+        text: `Đã chọn thư mục '${folder.name}' (${folder.dir_path}) — tìm thấy ${folder.video_count} video ở cấp ngoài.`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["media-folders"] });
+      void queryClient.invalidateQueries({ queryKey: ["batch-picker-videos"] });
+    },
+    onError: (err: Error) => {
+      setBanner({ tone: "error", text: `Không mở được thư mục: ${err.message}` });
+    },
+  });
+
+  const handlePickFolderFromDisk = async () => {
+    try {
+      let picked: string | null = null;
+      if (window.desktopApi?.selectDirectory) {
+        picked = await window.desktopApi.selectDirectory({
+          title: "Chọn thư mục chứa video nguồn cho Option 1",
+          defaultPath: activeFolder?.dir_path,
+        });
+      } else {
+        picked = window.prompt(
+          "Nhập đường dẫn thư mục chứa video trên máy:",
+          activeFolder?.dir_path ?? "",
+        );
+      }
+      if (!picked?.trim()) return;
+      const cleaned = picked.trim();
+      const folderName = cleaned.split(/[\\/]/).filter(Boolean).pop() ?? cleaned;
+      attachFolderMutation.mutate({ name: folderName, dirPath: cleaned });
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: `Không mở được hộp thoại chọn thư mục: ${(err as Error).message}`,
+      });
+    }
+  };
+
+  const handlePickVideoFilesFromDisk = async () => {
+    try {
+      if (!window.desktopApi?.selectVideoFiles) {
+        setShowManualInput(true);
+        return;
+      }
+      const pickedFiles = await window.desktopApi.selectVideoFiles({
+        title: "Chọn 1 hoặc nhiều file video nguồn",
+        defaultPath: activeFolder?.dir_path,
+      });
+      if (!pickedFiles || pickedFiles.length === 0) return;
+      setSelectedVideos((prev) => {
+        const map = new Map(prev.map((item) => [item.path.toLowerCase(), item]));
+        for (const p of pickedFiles) {
+          const cleaned = p.trim();
+          if (!cleaned) continue;
+          const key = cleaned.toLowerCase();
+          if (!map.has(key)) {
+            const name = cleaned.split(/[\\/]/).filter(Boolean).pop() ?? cleaned;
+            map.set(key, { path: cleaned, name });
+          }
+        }
+        return Array.from(map.values());
+      });
+      setBanner({
+        tone: "ok",
+        text: `Đã thêm ${pickedFiles.length} file video từ máy tính vào danh sách render.`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: "error",
+        text: `Không mở được hộp thoại chọn file video: ${(err as Error).message}`,
+      });
+    }
+  };
+
   const videosQuery = useQuery({
-    queryKey: ["batch-picker-videos", selectedFolderId, videoSearch],
+    queryKey: ["batch-picker-videos", selectedFolderId, videoSearch, includeSubfolders],
     queryFn: () =>
       fetchVideos({
         folderId: selectedFolderId ?? undefined,
         search: videoSearch.trim() || undefined,
         sortBy: "newest",
+        includeSubfolders,
       }),
     enabled: selectedFolderId !== null,
   });
@@ -232,7 +325,7 @@ export function BatchPresetRunner({
   const presets = presetsQuery.data ?? [];
   const folderVideos = videosQuery.data?.videos ?? [];
   const selectedVideoPathSet = useMemo(
-    () => new Set(selectedVideos.map((v) => v.path)),
+    () => new Set(selectedVideos.map((v) => v.path.toLowerCase())),
     [selectedVideos],
   );
 
@@ -247,9 +340,10 @@ export function BatchPresetRunner({
   const expectedOutputs = selectedVideos.length * selectedPresetIds.length;
 
   const toggleVideo = (v: VideoFileItem) => {
+    const key = v.path.toLowerCase();
     setSelectedVideos((prev) => {
-      if (prev.some((item) => item.path === v.path)) {
-        return prev.filter((item) => item.path !== v.path);
+      if (prev.some((item) => item.path.toLowerCase() === key)) {
+        return prev.filter((item) => item.path.toLowerCase() !== key);
       }
       return [
         ...prev,
@@ -265,9 +359,9 @@ export function BatchPresetRunner({
 
   const selectAllVisibleVideos = () => {
     setSelectedVideos((prev) => {
-      const map = new Map(prev.map((item) => [item.path, item]));
+      const map = new Map(prev.map((item) => [item.path.toLowerCase(), item]));
       for (const v of folderVideos) {
-        map.set(v.path, {
+        map.set(v.path.toLowerCase(), {
           path: v.path,
           name: v.name,
           thumbnailUrl: v.thumbnail_url,
@@ -419,7 +513,30 @@ export function BatchPresetRunner({
                 Chọn Video gốc ({selectedVideos.length} đã chọn)
               </h3>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={attachFolderMutation.isPending}
+                onClick={() => void handlePickFolderFromDisk()}
+                title="Mở hộp thoại Windows chọn thư mục video bất kỳ trên máy"
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                {attachFolderMutation.isPending ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <FolderPlus className="h-3 w-3" />
+                )}
+                Chọn thư mục...
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePickVideoFilesFromDisk()}
+                title="Chọn trực tiếp 1 hoặc nhiều file video từ máy tính"
+                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
+              >
+                <Film className="h-3 w-3" />
+                Chọn file...
+              </button>
               <button
                 type="button"
                 onClick={selectAllVisibleVideos}
@@ -476,28 +593,83 @@ export function BatchPresetRunner({
           )}
 
           {/* Folder selector & search */}
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={selectedFolderId ?? ""}
-              onChange={(e) => setSelectedFolderId(Number(e.target.value))}
-              className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-            >
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name} ({f.video_count} video)
-                </option>
-              ))}
-            </select>
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-              <input
-                type="text"
-                value={videoSearch}
-                onChange={(e) => setVideoSearch(e.target.value)}
-                placeholder="Lọc tên video..."
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-              />
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={selectedFolderId ?? ""}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  if (!Number.isNaN(next) && next > 0) {
+                    setSelectedFolderId(next);
+                  }
+                }}
+                className="max-w-[230px] rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+              >
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} ({f.video_count} video)
+                  </option>
+                ))}
+              </select>
+              <div className="relative min-w-[140px] flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                <input
+                  type="text"
+                  value={videoSearch}
+                  onChange={(e) => setVideoSearch(e.target.value)}
+                  placeholder="Lọc tên video..."
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <label
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:border-zinc-700"
+                title="Quét thêm video nằm trong các thư mục con (VD: batch_...)"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeSubfolders}
+                  onChange={(e) => setIncludeSubfolders(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-indigo-500"
+                />
+                Thư mục con
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  void queryClient.invalidateQueries({ queryKey: ["media-folders"] });
+                  void queryClient.invalidateQueries({ queryKey: ["batch-picker-videos"] });
+                }}
+                title="Quét lại danh sách video trong thư mục này"
+                className="rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-white"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${videosQuery.isFetching || foldersQuery.isFetching ? "animate-spin" : ""}`}
+                />
+              </button>
             </div>
+
+            {activeFolder && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-[11px] text-zinc-400">
+                <span className="truncate font-mono text-zinc-300" title={activeFolder.dir_path}>
+                  {activeFolder.dir_path}
+                </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="text-zinc-500">
+                    {videosQuery.data?.total_count ?? activeFolder.video_count} video
+                  </span>
+                  {window.desktopApi && (
+                    <button
+                      type="button"
+                      onClick={() => void window.desktopApi?.openLocalFolder(activeFolder.dir_path)}
+                      className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      Mở
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Video Grid Picker */}
@@ -506,13 +678,26 @@ export function BatchPresetRunner({
               <div className="col-span-full py-10 text-center text-xs text-zinc-500">
                 Đang tải danh sách video...
               </div>
+            ) : videosQuery.isError ? (
+              <div className="col-span-full rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-center text-xs text-rose-200">
+                Không đọc được thư mục này: {(videosQuery.error as Error).message}
+              </div>
             ) : folderVideos.length === 0 ? (
-              <div className="col-span-full py-10 text-center text-xs text-zinc-500">
-                Không có video nào trong thư mục này.
+              <div className="col-span-full space-y-2 py-8 text-center text-xs text-zinc-500">
+                <div>Không có video nào trong thư mục này.</div>
+                {!includeSubfolders && (
+                  <button
+                    type="button"
+                    onClick={() => setIncludeSubfolders(true)}
+                    className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-indigo-500/20"
+                  >
+                    Bật quét cả thư mục con
+                  </button>
+                )}
               </div>
             ) : (
               folderVideos.map((v) => {
-                const checked = selectedVideoPathSet.has(v.path);
+                const checked = selectedVideoPathSet.has(v.path.toLowerCase());
                 return (
                   <button
                     key={v.path}

@@ -22,8 +22,16 @@ export function fetchMediaFolders(): Promise<MediaFolder[]> {
   return apiGet<MediaFolder[]>("/media/folders");
 }
 
-export function createMediaFolder(name: string, dirPath: string): Promise<MediaFolder> {
-  return apiPost<MediaFolder>("/media/folders", { name, dir_path: dirPath });
+export function createMediaFolder(
+  name: string,
+  dirPath: string,
+  options?: { reuseExisting?: boolean },
+): Promise<MediaFolder> {
+  return apiPost<MediaFolder>("/media/folders", {
+    name,
+    dir_path: dirPath,
+    reuse_existing: Boolean(options?.reuseExisting),
+  });
 }
 
 export function deleteMediaFolder(folderId: number): Promise<void> {
@@ -36,6 +44,7 @@ export function fetchVideos(params: {
   dirPath?: string | null;
   search?: string;
   sortBy?: "newest" | "name" | "size" | "duration";
+  includeSubfolders?: boolean;
 }): Promise<VideoListResponse> {
   const q = new URLSearchParams();
   if (params.folderId !== undefined && params.folderId !== null) {
@@ -47,6 +56,7 @@ export function fetchVideos(params: {
   }
   if (params.search?.trim()) q.set("search", params.search.trim());
   if (params.sortBy) q.set("sort_by", params.sortBy);
+  if (params.includeSubfolders) q.set("include_subfolders", "true");
   const qs = q.toString();
   return apiGet<VideoListResponse>(`/media/videos${qs ? `?${qs}` : ""}`);
 }

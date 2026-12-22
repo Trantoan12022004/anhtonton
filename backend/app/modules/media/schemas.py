@@ -20,8 +20,9 @@ class MediaSettingsUpdate(BaseModel):
 
 
 class MediaFolderCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=120)
+    name: str = Field(default="", max_length=120)
     dir_path: str = Field(..., min_length=1)
+    reuse_existing: bool = False
 
 
 class MediaFolderOut(BaseModel):
