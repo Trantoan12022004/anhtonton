@@ -37,6 +37,7 @@ from app.modules.license.service import (
     enforce_auto_pipeline_entitlements,
     get_effective_entitlements,
     record_usage_delta,
+    require_full_features_license,
     schedule_autoreels_usage_report,
 )
 from app.modules.media.downloader import (
@@ -1105,7 +1106,9 @@ async def _run_item_from_stage(
                     it.checkpoint_stage = "render"
                     it.progress_percent = 55.0
                     it.progress_message = (
-                        f"Đã cào xong {sp_res.total_chapters} chương — chuẩn bị render Preset..."
+                        f"Đã cào xong {sp_res.total_chapters} chương — đang tạo Gói Nguồn & ghép Caption..."
+                        if len(preset_ids) == 0
+                        else f"Đã cào xong {sp_res.total_chapters} chương — chuẩn bị render Preset..."
                     )
                     it.error_message = None
                     it.updated_at = _utcnow()
@@ -1206,6 +1209,13 @@ async def _run_item_from_stage(
                     existing_src.title = story_title[:255]
                     existing_src.caption = final_cap
                     existing_src.first_chapter_url = first_ch_url
+                    existing_src.sample_video_path = str(src_video.resolve())
+                    if source_story_url:
+                        existing_src.source_story_url = source_story_url
+                    if total_chapters is not None:
+                        existing_src.total_chapters = total_chapters
+                    if cover_image_url:
+                        existing_src.cover_image_url = cover_image_url
                     if job_project_id is not None and existing_src.project_id is None:
                         existing_src.project_id = job_project_id
                 else:
@@ -1751,6 +1761,7 @@ async def start_auto_pipeline_job(
 
     preset_objs = []
     if payload.pipeline_mode == "caption_only_wait_video":
+        require_full_features_license(db)
         unique_preset_ids: list[int] = []
     else:
         unique_preset_ids = list(dict.fromkeys(payload.preset_ids))
@@ -1904,6 +1915,16 @@ async def resume_auto_pipeline_job(
                 detail="Tiến trình này đang chạy hoặc đang hoàn tất bước tạm dừng.",
             )
 
+        try:
+            job_preset_ids = [
+                int(x) for x in json.loads(job.preset_ids_json or "[]") if str(x).isdigit()
+            ]
+        except Exception:
+            job_preset_ids = []
+        is_type2_job = len(job_preset_ids) == 0
+        if is_type2_job:
+            require_full_features_license(db)
+
         req = payload or AutoPipelineJobResumeRequest()
         _, ent = get_effective_entitlements(db)
         if req.max_concurrency is not None:
@@ -1940,7 +1961,11 @@ async def resume_auto_pipeline_job(
                     if stage == "download"
                     else "Đang chờ chạy tiếp từ bước cào truyện..."
                     if stage == "scrape"
-                    else "Đang chờ chạy tiếp từ bước render Preset..."
+                    else (
+                        "Đang chờ chạy tiếp bước tạo Gói Nguồn..."
+                        if is_type2_job
+                        else "Đang chờ chạy tiếp từ bước render Preset..."
+                    )
                 )
                 it.updated_at = now
 
@@ -1998,6 +2023,19 @@ async def resume_auto_pipeline_item(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Không tìm thấy dòng Reels trong tiến trình Auto.",
         )
+    parent_job = db.get(StudioAutoJob, item.job_id)
+    try:
+        parent_preset_ids = (
+            [int(x) for x in json.loads(parent_job.preset_ids_json or "[]") if str(x).isdigit()]
+            if parent_job is not None
+            else []
+        )
+    except Exception:
+        parent_preset_ids = []
+    is_type2_parent = parent_job is not None and len(parent_preset_ids) == 0
+    if is_type2_parent:
+        require_full_features_license(db)
+
     ensure_no_other_studio_job_running(db, exclude_auto_job_id=item.job_id)
     if item.status in ("downloading", "scraping_story", "rendering"):
         raise HTTPException(
@@ -2036,7 +2074,11 @@ async def resume_auto_pipeline_item(
     item.progress_message = (
         "Đang cào & đăng truyện từ link bạn nhập..."
         if start_stage == "scrape"
-        else "Đang render Preset & lưu vào Tab Content..."
+        else (
+            "Đang tạo Gói Nguồn & lưu vào Tab Content..."
+            if is_type2_parent
+            else "Đang render Preset & lưu vào Tab Content..."
+        )
     )
     item.updated_at = _utcnow()
     db.commit()

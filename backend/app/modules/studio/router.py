@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.config import set_electron_bridge_credentials
 from app.core.database import get_db
 from app.modules.content.schemas import ContentBundleExportResponse
+from app.modules.license.service import require_full_features_license
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
@@ -303,10 +304,12 @@ def get_test_render_job(job_id: str) -> TestRenderJobOut:
     return service.get_test_render_job(job_id)
 
 
-# --- Option 1: Batch Preset Production Jobs ---
+# --- Option 1: Batch Preset Production Jobs (Full Mode Only) ---
+
+_FULL_FEATURE_DEPS = [Depends(require_full_features_license)]
 
 
-@router.get("/jobs/batch", response_model=list[BatchRenderJobOut])
+@router.get("/jobs/batch", response_model=list[BatchRenderJobOut], dependencies=_FULL_FEATURE_DEPS)
 def get_batch_jobs(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -318,6 +321,7 @@ def get_batch_jobs(
     "/jobs/batch",
     response_model=BatchRenderJobOut,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=_FULL_FEATURE_DEPS,
 )
 async def post_start_batch_job(
     payload: BatchRenderCreateRequest,
@@ -327,7 +331,11 @@ async def post_start_batch_job(
     return await pipeline.start_batch_render_job(db, payload, inline=inline)
 
 
-@router.get("/jobs/batch/{job_id}", response_model=BatchRenderJobOut)
+@router.get(
+    "/jobs/batch/{job_id}",
+    response_model=BatchRenderJobOut,
+    dependencies=_FULL_FEATURE_DEPS,
+)
 def get_batch_job_detail(
     job_id: int,
     db: Session = Depends(get_db),
@@ -335,7 +343,11 @@ def get_batch_job_detail(
     return pipeline.get_batch_job(db, job_id)
 
 
-@router.post("/jobs/batch/{job_id}/cancel", response_model=BatchRenderJobOut)
+@router.post(
+    "/jobs/batch/{job_id}/cancel",
+    response_model=BatchRenderJobOut,
+    dependencies=_FULL_FEATURE_DEPS,
+)
 def post_cancel_batch_job(
     job_id: int,
     db: Session = Depends(get_db),
@@ -343,7 +355,11 @@ def post_cancel_batch_job(
     return pipeline.cancel_batch_render_job(db, job_id)
 
 
-@router.delete("/jobs/batch/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/jobs/batch/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=_FULL_FEATURE_DEPS,
+)
 def remove_batch_job(
     job_id: int,
     db: Session = Depends(get_db),
