@@ -854,6 +854,7 @@ def get_autopost_targets(
     *,
     token_group_id: int | None = None,
     reference_hour: int | None = None,
+    token_distribution_mode: str | None = None,
 ) -> AutoPostTargetsResponse:
     groups = (
         db.execute(
@@ -895,7 +896,9 @@ def get_autopost_targets(
     daily_used_ids = _get_daily_used_token_ids(db, today_str=today_gmt7)
     target_settings = get_or_create_settings(db)
     target_dist_mode = _normalize_token_distribution_mode(
-        getattr(target_settings, "token_distribution_mode", None)
+        token_distribution_mode
+        if token_distribution_mode is not None
+        else getattr(target_settings, "token_distribution_mode", None)
     )
     token_outs = [
         AutoPostTokenOptionOut(
@@ -1353,7 +1356,9 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
     # Build pairs: either explicit_pairs OR Smart 1-to-1 pairing of eligible Pages x unassigned ContentItems
     settings_prev = get_or_create_settings(db)
     prev_dist_mode = _normalize_token_distribution_mode(
-        getattr(settings_prev, "token_distribution_mode", None)
+        payload.token_distribution_mode
+        if payload.token_distribution_mode is not None
+        else getattr(settings_prev, "token_distribution_mode", None)
     )
     all_prev_tok_ids = {
         lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
@@ -1559,6 +1564,7 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
     return AutoPostPreviewResponse(
         token_group_id=tg_id,
         token_group_name=tg.name if tg is not None else "Tự động (Chính → Dự phòng)",
+        token_distribution_mode=prev_dist_mode,  # type: ignore[arg-type]
         ready_count=ready_c,
         blocked_count=blocked_c,
         unmatched_pages_count=unmatched_c,
@@ -1761,6 +1767,10 @@ def _serialize_campaign(
             )
         )
 
+    camp_dist_mode = _normalize_token_distribution_mode(
+        getattr(camp, "token_distribution_mode", None)
+        or getattr(get_or_create_settings(db), "token_distribution_mode", None)
+    )
     return AutoPostCampaignOut(
         id=camp.id,
         name=camp.name,
@@ -1772,6 +1782,7 @@ def _serialize_campaign(
         comment_prefix=camp.comment_prefix,
         comment_mode=_normalize_comment_mode(camp.comment_mode),  # type: ignore[arg-type]
         is_ai_generated=bool(camp.is_ai_generated),
+        token_distribution_mode=camp_dist_mode,  # type: ignore[arg-type]
         delay_min_seconds=camp.delay_min_seconds,
         delay_max_seconds=camp.delay_max_seconds,
         scheduled_at=_ensure_utc(camp.scheduled_at),
@@ -2059,7 +2070,8 @@ async def run_campaign_by_id(
             comment_delay_max = max(comment_delay_min, int(settings.comment_delay_max_seconds))
             max_posts_per_hour = max(0, int(settings.max_posts_per_token_per_hour))
             token_distribution_mode = _normalize_token_distribution_mode(
-                getattr(settings, "token_distribution_mode", None)
+                getattr(camp, "token_distribution_mode", None)
+                or getattr(settings, "token_distribution_mode", None)
             )
             error_368_threshold = _clamp_368_threshold(
                 getattr(settings, "error_368_token_lock_threshold", 2)
@@ -3759,6 +3771,11 @@ async def create_campaign(
     comment_mode_val = _normalize_comment_mode(
         payload.comment_mode if payload.comment_mode is not None else settings.default_comment_mode
     )
+    dist_mode = _normalize_token_distribution_mode(
+        payload.token_distribution_mode
+        if payload.token_distribution_mode is not None
+        else getattr(settings, "token_distribution_mode", None)
+    )
     camp = AutoPostCampaign(
         name=camp_name[:200],
         mode="normal",
@@ -3768,6 +3785,7 @@ async def create_campaign(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        token_distribution_mode=dist_mode,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
         scheduled_at=sched if is_scheduled else None,
@@ -3778,7 +3796,6 @@ async def create_campaign(
     db.add(camp)
     db.flush()
 
-    dist_mode = _normalize_token_distribution_mode(getattr(settings, "token_distribution_mode", None))
     all_create_tok_ids = {
         lnk.token_id
         for page, _, _, _, _ in resolved_items
@@ -3998,7 +4015,9 @@ async def create_single_repost(
     )
     comment_text = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
     repost_dist_mode = _normalize_token_distribution_mode(
-        getattr(settings, "token_distribution_mode", None)
+        payload.token_distribution_mode
+        if payload.token_distribution_mode is not None
+        else getattr(settings, "token_distribution_mode", None)
     )
     repost_daily_used = (
         _get_daily_used_token_ids(db) if repost_dist_mode == "daily_single_token" else set()
@@ -4040,6 +4059,7 @@ async def create_single_repost(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        token_distribution_mode=repost_dist_mode,
         delay_min_seconds=0,
         delay_max_seconds=0,
         scheduled_at=sched if is_scheduled else None,
@@ -4129,7 +4149,9 @@ def _collect_bulk_top_views_plan(
     now = _utcnow()
     tv_settings = get_or_create_settings(db)
     tv_dist_mode = _normalize_token_distribution_mode(
-        getattr(tv_settings, "token_distribution_mode", None)
+        payload.token_distribution_mode
+        if payload.token_distribution_mode is not None
+        else getattr(tv_settings, "token_distribution_mode", None)
     )
     tv_tok_ids = {
         lnk.token_id for p in pages for lnk in (p.token_links or []) if lnk.is_enabled and lnk.token is not None
@@ -4252,6 +4274,8 @@ def _collect_bulk_top_views_plan(
                 page_id=p.id,
                 page_name=p.name,
                 page_group_name=pg_name,
+                token_id=lnk.token.id if (lnk and lnk.token) else None,
+                token_name=lnk.token.name if (lnk and lnk.token) else None,
                 effective_status=eff.status,
                 effective_label=eff.label,
                 eligible=True,
@@ -4277,6 +4301,7 @@ def _collect_bulk_top_views_plan(
     preview = BulkTopViewPreviewResponse(
         token_group_id=tg_id,
         token_group_name=tg.name if tg is not None else "Tự động (Chính → Dự phòng)",
+        token_distribution_mode=tv_dist_mode,  # type: ignore[arg-type]
         period=payload.period,
         total_pages=len(pages),
         eligible_count=len(executable_items),
@@ -4306,7 +4331,7 @@ async def create_bulk_top_views_repost(
     downloader: VideoDownloader | None = None,
 ) -> AutoPostCampaignOut:
     """Repost each unlocked Page's #1 Top View Reel; missing local videos are auto-downloaded via Reels API."""
-    tg, _, executable_items = _collect_bulk_top_views_plan(db, payload)
+    tg, tv_preview, executable_items = _collect_bulk_top_views_plan(db, payload)
     if not executable_items:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -4356,6 +4381,7 @@ async def create_bulk_top_views_repost(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        token_distribution_mode=tv_preview.token_distribution_mode,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
         scheduled_at=sched if is_scheduled else None,
@@ -4635,7 +4661,8 @@ async def retry_failed_items(
 
     retry_settings = get_or_create_settings(db)
     retry_dist_mode = _normalize_token_distribution_mode(
-        getattr(retry_settings, "token_distribution_mode", None)
+        getattr(camp, "token_distribution_mode", None)
+        or getattr(retry_settings, "token_distribution_mode", None)
     )
     retry_pages_by_id = {
         p.id: p for p in _load_pages_with_links(db, list({it.page_id for it in failed_items}))

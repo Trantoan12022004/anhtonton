@@ -53,9 +53,14 @@ async def post_test_proxy(
 @router.get("/targets", response_model=AutoPostTargetsResponse)
 def get_targets(
     token_group_id: int | None = Query(default=None),
+    token_distribution_mode: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> AutoPostTargetsResponse:
-    return service.get_autopost_targets(db, token_group_id=token_group_id)
+    return service.get_autopost_targets(
+        db,
+        token_group_id=token_group_id,
+        token_distribution_mode=token_distribution_mode,
+    )
 
 
 @router.get("/pages/{page_id}/top-views", response_model=PageTopViewsResponse)

@@ -20,6 +20,7 @@ import {
   Unlock,
   X,
 } from "lucide-react";
+import { parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
 import { formatCompactNumber, openUrlInApp } from "../../analytics/components/StatusBadge";
 import {
@@ -29,7 +30,8 @@ import {
   fetchPageTopViews,
   importTopViewToLocal,
 } from "../api";
-import type { CommentMode, PageTopViewItem } from "../types";
+import type { CommentMode, PageTopViewItem, TokenDistributionMode } from "../types";
+import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
 export interface TopViewRepostModalProps {
   pageId: number;
@@ -70,6 +72,8 @@ export function TopViewRepostModal({
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState<boolean>(true);
+  const [tokenDistributionMode, setTokenDistributionMode] =
+    useState<TokenDistributionMode>("daily_single_token");
   const [captionOverride, setCaptionOverride] = useState<string>("");
   const [chapterUrlOverride, setChapterUrlOverride] = useState<string>("");
   const [scheduledLocal, setScheduledLocal] = useState<string>("");
@@ -84,12 +88,17 @@ export function TopViewRepostModal({
       setCommentPrefix(settingsQuery.data.default_comment_prefix || "FULL STORY");
       setCommentMode(settingsQuery.data.default_comment_mode ?? "after_all");
       setIsAiGenerated(settingsQuery.data.default_is_ai_generated ?? true);
+      setTokenDistributionMode(
+        settingsQuery.data.token_distribution_mode === "daily_single_token"
+          ? "daily_single_token"
+          : "round_robin",
+      );
     }
   }, [settingsQuery.data, initialReelId]);
 
   const targetsQuery = useQuery({
-    queryKey: ["autopost-targets", null],
-    queryFn: () => fetchAutoPostTargets(null),
+    queryKey: ["autopost-targets", null, tokenDistributionMode],
+    queryFn: () => fetchAutoPostTargets(null, tokenDistributionMode),
   });
 
   const topViewsQuery = useQuery({
@@ -172,9 +181,10 @@ export function TopViewRepostModal({
 
   const repostMutation = useMutation({
     mutationFn: () => {
-      const scheduledIso = scheduledLocal ? new Date(scheduledLocal).toISOString() : null;
+      const scheduledIso = parseGmt7LocalInputToIso(scheduledLocal);
       return createSingleRepost({
         page_id: pageId,
+        token_distribution_mode: tokenDistributionMode,
         content_item_id: isDirectContentMode
           ? initialContentItem?.id ?? null
           : selectedReel?.content_item_id ?? null,
@@ -496,21 +506,30 @@ export function TopViewRepostModal({
 
           {/* Repost Configuration */}
           <div className="grid gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
-            {/* Auto Token Info (Primary -> Backup) */}
+            {/* Explicit 2-option Token Distribution Mode Picker */}
+            <div className="md:col-span-2">
+              <TokenDistributionModePicker
+                compact
+                value={tokenDistributionMode}
+                onChange={(mode) => setTokenDistributionMode(mode)}
+              />
+            </div>
+
+            {/* Auto Token Info */}
             <div className="space-y-1.5">
               <label className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
                 <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
-                Token thực hiện đăng (Tự động Chính → Dự phòng)
+                Token dự kiến thực hiện đăng
               </label>
               <div className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs">
-                {pageTarget?.primary_token_name && !pageTarget.token_locked_for_group ? (
+                {pageTarget?.primary_token_name && !pageTarget.token_locked_for_group && !pageTarget.ineligible_reason ? (
                   <div className="space-y-0.5">
                     <div className="text-emerald-400">
-                      Chính (#1): <strong>{pageTarget.primary_token_name}</strong>
+                      Sẽ dùng: <strong>{pageTarget.primary_token_name}</strong>
                     </div>
                     {pageTarget.backup_token_names && pageTarget.backup_token_names.length > 0 ? (
                       <div className="text-[11px] text-sky-400">
-                        Dự phòng: {pageTarget.backup_token_names.join(" → ")}
+                        Dự phòng khi lỗi: {pageTarget.backup_token_names.join(" → ")}
                       </div>
                     ) : (
                       <div className="text-[11px] text-zinc-500">Không có Token dự phòng</div>

@@ -65,6 +65,8 @@ class AutoPostCampaign(Base):
     # after_all | immediate
     comment_mode: Mapped[str] = mapped_column(String(24), default="after_all", nullable=False)
     is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # "daily_single_token" | "round_robin" | "priority_failover" (NULL -> fallback to AutoPostSettings)
+    token_distribution_mode: Mapped[str | None] = mapped_column(String(24), nullable=True)
     delay_min_seconds: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     delay_max_seconds: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
 

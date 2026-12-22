@@ -394,6 +394,15 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                         <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
                           {MODE_LABELS[c.mode]}
                         </span>
+                        {c.token_distribution_mode === "daily_single_token" ? (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            1 Token/ngày (GMT+7)
+                          </span>
+                        ) : (
+                          <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                            Chia đều Token
+                          </span>
+                        )}
                         {c.is_ai_generated && (
                           <span className="inline-flex items-center gap-1 rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-300">
                             <Sparkles className="h-2.5 w-2.5" /> AI info

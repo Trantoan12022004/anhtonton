@@ -9,7 +9,7 @@ from app.core.meta_rate_guard import reset_guard_state
 from app.core.security import encrypt_secret
 from app.core.time_utils import gmt7_today_str, to_gmt7_date_str
 from app.main import app
-from app.modules.analytics.models import FbPageState
+from app.modules.analytics.models import FbPageState, FbReel
 from app.modules.autopost.models import AutoPostItem
 from app.modules.autopost.publisher import PublishedReelResult, get_reels_publisher
 from app.modules.content.models import ContentItem
@@ -461,6 +461,146 @@ def test_daily_single_token_does_not_switch_token_on_hourly_quota_and_supports_t
             c2["token_ids"][0],
             c2["token_ids"][0],
         ]
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_per_campaign_token_mode_override_for_new_post_and_bulk_top_views(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+
+    class RecordingPublisher:
+        async def publish_reel(
+            self,
+            page_access_token: str,
+            fb_page_id: str,
+            video_path: Path,
+            description: str,
+            *,
+            is_ai_generated: bool = False,
+            defer_368_breaker: bool = False,
+            on_progress=None,
+        ) -> PublishedReelResult:
+            calls.append((page_access_token, fb_page_id))
+            return PublishedReelResult(
+                fb_reel_id=f"reel_{len(calls)}",
+                fb_post_id=f"post_{len(calls)}",
+                permalink_url=f"https://www.facebook.com/reel/reel_{len(calls)}",
+            )
+
+        async def post_first_comment(self, *args, **kwargs) -> str:
+            return "cmt_ok"
+
+        async def aclose(self) -> None:
+            return None
+
+    client, TestingSession, engine = _setup_env(tmp_path)
+    app.dependency_overrides[get_reels_publisher] = lambda: RecordingPublisher()
+    try:
+        seeded = _seed_cluster(TestingSession, tmp_path, prefix="OV", num_tokens=3, num_pages=3, num_contents=6)
+
+        # Keep global settings at default "round_robin" (just like existing user DB!)
+        client.put(
+            "/api/v1/autopost/settings",
+            json={
+                "token_distribution_mode": "round_robin",
+                "default_cooldown_hours": 0,
+                "auto_set_avatar_on_first_post": False,
+                "max_posts_per_token_per_hour": 0,
+            },
+        )
+
+        # 1) New Post with explicit per-campaign token_distribution_mode="daily_single_token"
+        prev_daily = client.post(
+            "/api/v1/autopost/campaigns/preview",
+            json={
+                "token_distribution_mode": "daily_single_token",
+                "page_ids": seeded["page_ids"],
+                "content_item_ids": seeded["content_ids"][:3],
+                "comment_enabled": False,
+            },
+        )
+        assert prev_daily.status_code == 200
+        assert prev_daily.json()["token_distribution_mode"] == "daily_single_token"
+        assert {r["token_id"] for r in prev_daily.json()["rows"]} == {seeded["token_ids"][0]}
+
+        camp_daily = client.post(
+            "/api/v1/autopost/campaigns?inline=true",
+            json={
+                "name": "Override Daily",
+                "token_distribution_mode": "daily_single_token",
+                "pairs": [
+                    {"page_id": seeded["page_ids"][i], "content_item_id": seeded["content_ids"][i]}
+                    for i in range(3)
+                ],
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+            },
+        )
+        assert camp_daily.status_code == 201, camp_daily.text
+        assert camp_daily.json()["token_distribution_mode"] == "daily_single_token"
+        assert {it["token_id"] for it in camp_daily.json()["items"]} == {seeded["token_ids"][0]}
+
+        # Seed FbReel for all 3 pages so Bulk Top View preview & create work with local videos
+        with TestingSession() as db:
+            for i, pid in enumerate(seeded["page_ids"]):
+                ci = db.get(ContentItem, seeded["content_ids"][i])
+                assert ci is not None
+                ci.owner_page_id = pid
+                ci.source_reels_url = f"https://www.facebook.com/reel/top_ov_{i}"
+                db.add(
+                    FbReel(
+                        page_id=pid,
+                        fb_reel_id=f"top_ov_{i}",
+                        description=f"Top Reel {i}",
+                        permalink_url=f"https://www.facebook.com/reel/top_ov_{i}",
+                        views=10000 + i * 500,
+                    )
+                )
+            db.commit()
+
+        # 2) Bulk Top View preview with "daily_single_token" MUST skip Token #1 (used today) and pick ONLY Token #2!
+        tv_prev_daily = client.post(
+            "/api/v1/autopost/repost/bulk-top-views/preview",
+            json={
+                "token_distribution_mode": "daily_single_token",
+                "period": "all",
+            },
+        )
+        assert tv_prev_daily.status_code == 200
+        assert tv_prev_daily.json()["token_distribution_mode"] == "daily_single_token"
+        assert {r["token_id"] for r in tv_prev_daily.json()["rows"]} == {seeded["token_ids"][1]}
+        assert all(r["token_name"] == "OV_Tok_2" for r in tv_prev_daily.json()["rows"])
+
+        # 3) Bulk Top View preview with "round_robin" spreads across multiple tokens
+        tv_prev_rr = client.post(
+            "/api/v1/autopost/repost/bulk-top-views/preview",
+            json={
+                "token_distribution_mode": "round_robin",
+                "period": "all",
+            },
+        )
+        assert tv_prev_rr.status_code == 200
+        assert len({r["token_id"] for r in tv_prev_rr.json()["rows"]}) >= 2
+
+        # 4) Execute Bulk Top View with "daily_single_token" -> ALL 3 pages publish with ONLY Token #2!
+        tv_run = client.post(
+            "/api/v1/autopost/repost/bulk-top-views?inline=true",
+            json={
+                "token_distribution_mode": "daily_single_token",
+                "period": "all",
+                "cooldown_hours": 0,
+                "comment_enabled": False,
+            },
+        )
+        assert tv_run.status_code == 201, tv_run.text
+        assert tv_run.json()["token_distribution_mode"] == "daily_single_token"
+        assert {it["token_id"] for it in tv_run.json()["items"]} == {seeded["token_ids"][1]}
+
+        # 5) GET /targets?token_distribution_mode=daily_single_token shows Token #3 next
+        tgt_daily = client.get("/api/v1/autopost/targets?token_distribution_mode=daily_single_token")
+        assert tgt_daily.status_code == 200
+        assert {p["primary_token_id"] for p in tgt_daily.json()["pages"]} == {seeded["token_ids"][2]}
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
