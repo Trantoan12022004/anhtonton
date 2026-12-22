@@ -35,6 +35,13 @@ class VideoMetadata:
 
 
 _probe_cache: dict[tuple[str, int, int], VideoMetadata] = {}
+_WIN_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_DURATION_HMS_RE = re.compile(r"(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)")
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+:\d{1,2}:\d{1,2}(?:\.\d+)?)")
+_FFMPEG_VIDEO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+[^\n]*?:\s*Video:\s*([^\n]+)")
+_FFMPEG_RES_RE = re.compile(r"(?:^|,\s*)(\d{2,5})x(\d{2,5})(?:\s|\[|,|$)")
+_FFMPEG_FPS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*fps")
+_FFMPEG_ROTATE_RE = re.compile(r"(?:rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees|rotate\s*:\s*(-?\d+))", re.IGNORECASE)
 
 
 def is_video_file(path: Path) -> bool:
@@ -102,7 +109,93 @@ def _parse_fps(raw: str | None) -> float | None:
         return None
 
 
-def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> VideoMetadata:
+def _parse_duration_hms(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = _DURATION_HMS_RE.search(str(raw).strip())
+    if not m:
+        return None
+    try:
+        hours = int(m.group(1))
+        minutes = int(m.group(2))
+        seconds = float(m.group(3))
+        total = hours * 3600.0 + minutes * 60.0 + seconds
+        return round(total, 2) if total > 0 else None
+    except ValueError:
+        return None
+
+
+def _derive_sibling_ffmpeg(ffprobe_path: str) -> str:
+    raw = (ffprobe_path or "").strip()
+    if raw and ("/" in raw or "\\" in raw):
+        p = Path(raw)
+        cand_name = "ffmpeg.exe" if p.suffix.lower() == ".exe" else "ffmpeg"
+        sibling = p.with_name(cand_name)
+        if sibling.is_file():
+            return str(sibling)
+    return "ffmpeg"
+
+
+def _probe_via_ffmpeg_fallback(video_path: Path, ffmpeg_path: str, meta: VideoMetadata) -> None:
+    """Fallback metadata probe using `ffmpeg -i` when ffprobe fails, is blocked, or lacks container fields."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-i", str(video_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            check=False,
+            creationflags=_WIN_NO_WINDOW,
+        )
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return
+
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if meta.duration_seconds is None:
+        dm = _FFMPEG_DURATION_RE.search(text)
+        if dm:
+            meta.duration_seconds = _parse_duration_hms(dm.group(1))
+
+    vm = _FFMPEG_VIDEO_STREAM_RE.search(text)
+    if vm:
+        line = vm.group(1)
+        codec_token = line.split(",", 1)[0].strip().split(" ", 1)[0].strip()
+        if codec_token and not meta.codec:
+            meta.codec = codec_token
+        rm = _FFMPEG_RES_RE.search(line)
+        if rm:
+            w = int(rm.group(1))
+            h = int(rm.group(2))
+            rot_m = _FFMPEG_ROTATE_RE.search(text)
+            rotation = 0
+            if rot_m:
+                rot_val = rot_m.group(1) or rot_m.group(2)
+                try:
+                    rotation = abs(int(round(float(rot_val)))) % 360
+                except (TypeError, ValueError):
+                    rotation = 0
+            if rotation in (90, 270) and w and h:
+                w, h = h, w
+            meta.width = w
+            meta.height = h
+            meta.aspect_ratio = format_aspect_ratio(w, h)
+        if meta.fps is None:
+            fm = _FFMPEG_FPS_RE.search(line)
+            if fm:
+                try:
+                    meta.fps = round(float(fm.group(1)), 2)
+                except ValueError:
+                    pass
+
+
+def probe_video_metadata(
+    video_path: Path,
+    ffprobe_path: str = "ffprobe",
+    *,
+    ffmpeg_path: str | None = None,
+) -> VideoMetadata:
     try:
         st = video_path.stat()
     except OSError:
@@ -128,8 +221,11 @@ def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> Vid
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
             check=False,
+            creationflags=_WIN_NO_WINDOW,
         )
         if proc.returncode == 0 and proc.stdout:
             data = json.loads(proc.stdout)
@@ -139,6 +235,12 @@ def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> Vid
                     meta.duration_seconds = round(float(fmt["duration"]), 2)
                 except (TypeError, ValueError):
                     pass
+            if meta.duration_seconds is None:
+                fmt_tags = fmt.get("tags") or {}
+                if isinstance(fmt_tags, dict):
+                    meta.duration_seconds = _parse_duration_hms(
+                        fmt_tags.get("DURATION") or fmt_tags.get("duration")
+                    )
 
             streams = data.get("streams") or []
             video_stream = next(
@@ -146,15 +248,22 @@ def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> Vid
                 None,
             )
             if video_stream:
-                w = video_stream.get("width")
-                h = video_stream.get("height")
+                w = video_stream.get("width") or video_stream.get("coded_width")
+                h = video_stream.get("height") or video_stream.get("coded_height")
                 # Respect display rotation metadata (e.g., 90/270 deg vertical phone video)
                 side_data = video_stream.get("side_data_list") or []
                 rotation = 0
                 for sd in side_data:
                     if isinstance(sd, dict) and "rotation" in sd:
                         try:
-                            rotation = abs(int(sd["rotation"]))
+                            rotation = abs(int(round(float(sd["rotation"])))) % 360
+                        except (TypeError, ValueError):
+                            pass
+                if rotation == 0:
+                    st_tags = video_stream.get("tags") or {}
+                    if isinstance(st_tags, dict) and st_tags.get("rotate") is not None:
+                        try:
+                            rotation = abs(int(round(float(st_tags["rotate"])))) % 360
                         except (TypeError, ValueError):
                             pass
                 if rotation in (90, 270) and w and h:
@@ -172,10 +281,23 @@ def probe_video_metadata(video_path: Path, ffprobe_path: str = "ffprobe") -> Vid
                         meta.duration_seconds = round(float(video_stream["duration"]), 2)
                     except (TypeError, ValueError):
                         pass
-    except (FileNotFoundError, subprocess.SubprocessError, json.JSONDecodeError):
+                if meta.duration_seconds is None:
+                    st_tags = video_stream.get("tags") or {}
+                    if isinstance(st_tags, dict):
+                        meta.duration_seconds = _parse_duration_hms(
+                            st_tags.get("DURATION") or st_tags.get("duration")
+                        )
+    except (FileNotFoundError, OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
         pass
 
-    _probe_cache[cache_key] = meta
+    # Fallback to `ffmpeg -i` whenever ffprobe couldn't read video info (missing/blocked/unusual container)
+    if meta.duration_seconds is None and meta.width is None:
+        fallback_ffmpeg = (ffmpeg_path or "").strip() or _derive_sibling_ffmpeg(ffprobe_path)
+        _probe_via_ffmpeg_fallback(video_path, fallback_ffmpeg, meta)
+
+    # Only cache valid probe results so transient locks/timeouts never poison the cache
+    if meta.duration_seconds is not None or meta.width is not None:
+        _probe_cache[cache_key] = meta
     return meta
 
 
@@ -219,12 +341,15 @@ def ensure_first_frame_thumbnail(
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
             check=False,
+            creationflags=_WIN_NO_WINDOW,
         )
         if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
             return out_path
-    except (FileNotFoundError, subprocess.SubprocessError):
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
         pass
 
     return None
@@ -274,8 +399,11 @@ def extract_video_avatar_frame(
         ],
         capture_output=True,
         text=True,
-        timeout=20,
+        encoding="utf-8",
+        errors="replace",
+        timeout=25,
         check=False,
+        creationflags=_WIN_NO_WINDOW,
     )
     if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size <= 0:
         err = (proc.stderr or "").strip() or f"FFmpeg exit code {proc.returncode}"

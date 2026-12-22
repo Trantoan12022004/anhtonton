@@ -78,6 +78,9 @@ class RenderVideoResult:
     encoder_used: str
 
 
+_WIN_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 @lru_cache(maxsize=1)
 def is_nvenc_available(ffmpeg_path: str = "ffmpeg") -> bool:
     try:
@@ -85,7 +88,10 @@ def is_nvenc_available(ffmpeg_path: str = "ffmpeg") -> bool:
             [ffmpeg_path, "-hide_banner", "-encoders"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
+            creationflags=_WIN_NO_WINDOW,
         )
         return "h264_nvenc" in (res.stdout or "")
     except Exception:
@@ -109,7 +115,10 @@ def _has_audio_stream(ffprobe_path: str, video_path: Path) -> bool:
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=_WIN_NO_WINDOW,
         )
         return "audio" in (res.stdout or "").lower()
     except Exception:
@@ -165,7 +174,15 @@ def extract_video_frame_at_percent(
                 "2",
                 str(out_path),
             ]
-            subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=25,
+                creationflags=_WIN_NO_WINDOW,
+            )
             if out_path.is_file() and out_path.stat().st_size > 200:
                 return out_path
         except Exception:

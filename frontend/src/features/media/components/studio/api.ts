@@ -141,14 +141,40 @@ export async function uploadStudioOutro(params: {
   if (!resp.ok) {
     let detail = resp.statusText;
     try {
-      const parsed = (await resp.json()) as { detail?: string };
-      if (parsed.detail) detail = parsed.detail;
+      const parsed = (await resp.json()) as {
+        detail?: string | Array<{ msg?: string }> | Record<string, unknown>;
+      };
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        detail = parsed.detail;
+      } else if (Array.isArray(parsed.detail)) {
+        const msgs = parsed.detail
+          .map((item) => (typeof item?.msg === "string" ? item.msg : ""))
+          .filter(Boolean);
+        if (msgs.length > 0) detail = msgs.join("; ");
+      } else if (parsed.detail && typeof parsed.detail === "object") {
+        detail = JSON.stringify(parsed.detail);
+      }
     } catch {
-      // ignore
+      try {
+        const rawText = await resp.text();
+        if (rawText.trim()) detail = rawText.slice(0, 300);
+      } catch {
+        // ignore
+      }
     }
     throw new Error(detail || `Upload outro failed (${resp.status})`);
   }
   return (await resp.json()) as OutroAssetItem;
+}
+
+export function importStudioOutroFromPath(params: {
+  name?: string;
+  filePath: string;
+}): Promise<OutroAssetItem> {
+  return apiPost<OutroAssetItem>("/studio/outros/from-path", {
+    name: params.name?.trim() || "",
+    file_path: params.filePath,
+  });
 }
 
 export function deleteStudioOutro(outroId: number): Promise<void> {
