@@ -117,9 +117,11 @@ export function App() {
   const [globalRepostModal, setGlobalRepostModal] = useState<{
     pageId: number;
     pageName: string;
+    sortMode?: "top_views" | "latest";
     initialReelId?: number | null;
   } | null>(null);
   const [bulkTopViewModal, setBulkTopViewModal] = useState<{
+    selectionMode?: "top_views" | "latest";
     pageIds?: number[];
     pageGroupId?: number | null;
   } | null>(null);
@@ -255,8 +257,8 @@ export function App() {
         ) : effectiveNav === "analytics" ? (
           <FanpageAnalyticsModule
             onNavigateToTokens={() => setActiveNav("facebook")}
-            onOpenTopViewRepost={(pageId, pageName) =>
-              setGlobalRepostModal({ pageId, pageName, initialReelId: null })
+            onOpenTopViewRepost={(pageId, pageName, sortMode) =>
+              setGlobalRepostModal({ pageId, pageName, sortMode, initialReelId: null })
             }
             onRepostReel={(pageId, pageName, reelId) =>
               setGlobalRepostModal({ pageId, pageName, initialReelId: reelId })
@@ -295,6 +297,7 @@ export function App() {
         <TopViewRepostModal
           pageId={globalRepostModal.pageId}
           pageName={globalRepostModal.pageName}
+          initialSortMode={globalRepostModal.sortMode}
           initialReelId={globalRepostModal.initialReelId}
           onClose={() => setGlobalRepostModal(null)}
           onPublished={(campaignId) => {
@@ -308,6 +311,7 @@ export function App() {
 
       {bulkTopViewModal && (
         <BulkTopViewRepostModal
+          initialSelectionMode={bulkTopViewModal.selectionMode}
           initialPageIds={bulkTopViewModal.pageIds}
           initialPageGroupId={bulkTopViewModal.pageGroupId}
           onClose={() => setBulkTopViewModal(null)}

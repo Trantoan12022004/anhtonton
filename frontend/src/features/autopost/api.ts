@@ -16,6 +16,7 @@ import type {
   ImportTopViewLocalPayload,
   ImportTopViewLocalResponse,
   PageTopViewsResponse,
+  RepostSortMode,
   TokenDistributionMode,
 } from "./types";
 
@@ -50,11 +51,12 @@ export function fetchAutoPostTargets(
 
 export function fetchPageTopViews(
   pageId: number,
-  params?: { limit?: number; period?: "7d" | "30d" | "all" },
+  params?: { limit?: number; period?: "7d" | "30d" | "all"; sort_by?: RepostSortMode },
 ): Promise<PageTopViewsResponse> {
   const qs = new URLSearchParams();
   if (params?.limit) qs.set("limit", String(params.limit));
   if (params?.period) qs.set("period", params.period);
+  if (params?.sort_by) qs.set("sort_by", params.sort_by);
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return apiGet<PageTopViewsResponse>(`/autopost/pages/${pageId}/top-views${suffix}`);
 }

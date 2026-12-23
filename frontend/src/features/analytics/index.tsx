@@ -67,9 +67,14 @@ import type { PageGroup } from "./types";
 
 interface FanpageAnalyticsModuleProps {
   onNavigateToTokens: () => void;
-  onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
+  onOpenTopViewRepost?: (
+    pageId: number,
+    pageName: string,
+    sortMode?: "top_views" | "latest",
+  ) => void;
   onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
   onOpenBulkTopViewRepost?: (opts?: {
+    selectionMode?: "top_views" | "latest";
     pageIds?: number[];
     pageGroupId?: number | null;
   }) => void;
@@ -637,19 +642,36 @@ export function FanpageAnalyticsModule({
           </button>
 
           {onOpenBulkTopViewRepost && (
-            <button
-              type="button"
-              onClick={() =>
-                onOpenBulkTopViewRepost({
-                  pageIds: checkedPageIds.length > 0 ? checkedPageIds : undefined,
-                  pageGroupId: groupFilter.kind === "group" ? groupFilter.groupId : null,
-                })
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-500"
-            >
-              <Trophy className="h-4 w-4" />
-              Đăng lại Top View toàn bộ Page
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenBulkTopViewRepost({
+                    selectionMode: "latest",
+                    pageIds: checkedPageIds.length > 0 ? checkedPageIds : undefined,
+                    pageGroupId: groupFilter.kind === "group" ? groupFilter.groupId : null,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-500"
+              >
+                <Clock className="h-4 w-4" />
+                Đăng lại bài mới nhất
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenBulkTopViewRepost({
+                    selectionMode: "top_views",
+                    pageIds: checkedPageIds.length > 0 ? checkedPageIds : undefined,
+                    pageGroupId: groupFilter.kind === "group" ? groupFilter.groupId : null,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-amber-500"
+              >
+                <Trophy className="h-4 w-4" />
+                Đăng lại Top View toàn bộ Page
+              </button>
+            </>
           )}
 
           <button
@@ -1408,14 +1430,26 @@ export function FanpageAnalyticsModule({
                                   </button>
 
                                   {onOpenTopViewRepost && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenTopViewRepost(p.id, p.name)}
-                                      title="Đăng lại bài Top View của Page này"
-                                      className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-1.5 text-amber-300 hover:bg-amber-500/20"
-                                    >
-                                      <Trophy className="h-3.5 w-3.5" />
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenTopViewRepost(p.id, p.name, "latest")}
+                                        title="Đăng lại bài mới nhất của Page này"
+                                        className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-1.5 text-sky-300 hover:bg-sky-500/20"
+                                      >
+                                        <Clock className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenTopViewRepost(p.id, p.name, "top_views")
+                                        }
+                                        title="Đăng lại bài Top View của Page này"
+                                        className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-1.5 text-amber-300 hover:bg-amber-500/20"
+                                      >
+                                        <Trophy className="h-3.5 w-3.5" />
+                                      </button>
+                                    </>
                                   )}
 
                                   {eff.status === "locked_post_error" && (

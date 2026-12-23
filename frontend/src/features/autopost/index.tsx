@@ -4,9 +4,11 @@ import { CalendarClock, Globe, ListChecks, Send, Sliders, Trophy } from "lucide-
 import { fetchAutoPostSettings } from "./api";
 import { AutoPostComposerPanel } from "./components/AutoPostComposerPanel";
 import { AutoPostSettingsPanel } from "./components/AutoPostSettingsPanel";
+import { BulkTopViewRepostModal } from "./components/BulkTopViewRepostModal";
 import { CampaignsPanel } from "./components/CampaignsPanel";
 import { RepostPagesPanel } from "./components/RepostPagesPanel";
 import { TopViewRepostModal } from "./components/TopViewRepostModal";
+import type { RepostSortMode } from "./types";
 
 type AutoPostSubTab = "compose" | "repost" | "campaigns" | "settings";
 
@@ -32,6 +34,7 @@ export function AutoPostModule({
   const [repostModal, setRepostModal] = useState<{
     pageId: number;
     pageName: string;
+    sortMode?: RepostSortMode;
     initialReelId?: number | null;
     initialContentItem?: {
       id: number;
@@ -41,6 +44,11 @@ export function AutoPostModule({
       video_path: string;
       posted_count: number;
     } | null;
+  } | null>(null);
+
+  const [bulkRepostModal, setBulkRepostModal] = useState<{
+    selectionMode: RepostSortMode;
+    pageGroupId?: number | null;
   } | null>(null);
 
   const handlePublished = (campaignId: number) => {
@@ -117,7 +125,10 @@ export function AutoPostModule({
         <AutoPostComposerPanel onCampaignCreated={handlePublished} />
       ) : subTab === "repost" ? (
         <RepostPagesPanel
-          onOpenTopViewModal={(pageId, pageName) => setRepostModal({ pageId, pageName })}
+          onOpenTopViewModal={(pageId, pageName, sortMode) =>
+            setRepostModal({ pageId, pageName, sortMode })
+          }
+          onOpenBulkRepostModal={(opts) => setBulkRepostModal(opts)}
           onOpenDirectContentRepost={(pageId, pageName, item) =>
             setRepostModal({ pageId, pageName, initialContentItem: item })
           }
@@ -133,9 +144,19 @@ export function AutoPostModule({
         <TopViewRepostModal
           pageId={repostModal.pageId}
           pageName={repostModal.pageName}
+          initialSortMode={repostModal.sortMode}
           initialReelId={repostModal.initialReelId}
           initialContentItem={repostModal.initialContentItem}
           onClose={() => setRepostModal(null)}
+          onPublished={handlePublished}
+        />
+      )}
+
+      {bulkRepostModal && (
+        <BulkTopViewRepostModal
+          initialSelectionMode={bulkRepostModal.selectionMode}
+          initialPageGroupId={bulkRepostModal.pageGroupId}
+          onClose={() => setBulkRepostModal(null)}
           onPublished={handlePublished}
         />
       )}

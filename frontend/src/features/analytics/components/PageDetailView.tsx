@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   BarChart3,
+  Clock,
   ExternalLink,
   Eye,
   Flame,
@@ -54,7 +55,7 @@ interface PageDetailViewProps {
   onUnlockPage: (pageId: number) => void;
   onVerifyUnlockPage?: (pageId: number) => void;
   onOpenDetach?: (pageId: number) => void;
-  onOpenTopViewRepost?: (pageId: number, pageName: string) => void;
+  onOpenTopViewRepost?: (pageId: number, pageName: string, sortMode?: "top_views" | "latest") => void;
   onRepostReel?: (pageId: number, pageName: string, reelId: number) => void;
   isSyncing: boolean;
   isVerifyingUnlock?: boolean;
@@ -245,14 +246,24 @@ export function PageDetailView({
           </button>
 
           {onOpenTopViewRepost && (
-            <button
-              type="button"
-              onClick={() => onOpenTopViewRepost(page.id, page.name)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
-            >
-              <Trophy className="h-3.5 w-3.5" />
-              Đăng lại Top View
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenTopViewRepost(page.id, page.name, "latest")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                Đăng lại bài mới nhất
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenTopViewRepost(page.id, page.name, "top_views")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+              >
+                <Trophy className="h-3.5 w-3.5" />
+                Đăng lại Top View
+              </button>
+            </>
           )}
 
           {eff.status === "locked_post_error" && onVerifyUnlockPage && (

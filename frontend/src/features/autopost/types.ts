@@ -1,4 +1,6 @@
-export type AutoPostMode = "normal" | "repost" | "top_views";
+export type AutoPostMode = "normal" | "repost" | "top_views" | "latest_posts";
+export type RepostSortMode = "top_views" | "latest";
+export type RepostSourceKind = "fb_reel" | "autopost_history" | "content_warehouse";
 export type CommentMode = "after_all" | "immediate";
 export type TokenDistributionMode = "round_robin" | "priority_failover" | "daily_single_token";
 export type AvatarCropMode = "square_center" | "original_frame";
@@ -179,10 +181,13 @@ export interface AutoPostTargetsResponse {
 }
 
 export interface PageTopViewItem {
-  reel_id: number;
-  fb_reel_id: string;
+  reel_id: number | null;
+  fb_reel_id: string | null;
   page_id: number;
   page_name: string;
+  source_kind: RepostSourceKind;
+  source_item_id: number | null;
+  title: string | null;
   description: string | null;
   permalink_url: string | null;
   thumbnail_url: string | null;
@@ -197,6 +202,7 @@ export interface PageTopViewItem {
   content_item_id: number | null;
   video_path: string | null;
   video_exists: boolean;
+  can_auto_download: boolean;
   caption: string;
   first_chapter_url: string;
   posted_count: number;
@@ -212,6 +218,7 @@ export interface PageTopViewsResponse {
   remaining_minutes: number | null;
   limit: number;
   period: "7d" | "30d" | "all";
+  sort_by: RepostSortMode;
   items: PageTopViewItem[];
 }
 
@@ -298,6 +305,8 @@ export interface AutoPostSingleRepostPayload {
   token_distribution_mode?: TokenDistributionMode | null;
   content_item_id?: number | null;
   reel_id?: number | null;
+  source_item_id?: number | null;
+  mode_hint?: "repost" | "top_views" | "latest_posts" | null;
   caption_override?: string | null;
   first_chapter_url_override?: string | null;
   comment_enabled?: boolean;
@@ -311,6 +320,7 @@ export interface AutoPostSingleRepostPayload {
 export interface BulkTopViewRepostPayload {
   token_group_id?: number | null;
   token_distribution_mode?: TokenDistributionMode | null;
+  selection_mode?: RepostSortMode;
   period?: "7d" | "30d" | "all";
   page_ids?: number[];
   page_group_id?: number | null;
@@ -334,8 +344,11 @@ export interface BulkTopViewPreviewRow {
   effective_label: string;
   eligible: boolean;
   skip_reason: string | null;
+  source_kind?: RepostSourceKind | null;
   reel_id: number | null;
   fb_reel_id: string | null;
+  content_item_id?: number | null;
+  published_at?: string | null;
   views: number;
   has_local_video: boolean;
   will_auto_download: boolean;
@@ -348,6 +361,7 @@ export interface BulkTopViewPreviewResponse {
   token_group_id: number | null;
   token_group_name: string | null;
   token_distribution_mode?: TokenDistributionMode;
+  selection_mode?: RepostSortMode;
   period: string;
   total_pages: number;
   eligible_count: number;
