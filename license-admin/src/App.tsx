@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ClipboardList,
   Film,
+  Globe,
   LogOut,
   Package,
   RefreshCw,
@@ -15,6 +16,7 @@ import { DashboardStats, type StatFilterKey } from "./components/DashboardStats"
 import { LicenseTable } from "./components/LicenseTable";
 import { LoginScreen } from "./components/LoginScreen";
 import { PlansManager } from "./components/PlansManager";
+import { PostingConfigsView } from "./components/PostingConfigsView";
 import { DEFAULT_LICENSE_SHEET_URL } from "./config";
 import type {
   AdminCredentials,
@@ -41,7 +43,9 @@ function loadSavedCreds(): AdminCredentials | null {
 
 export function App() {
   const [creds, setCreds] = useState<AdminCredentials | null>(() => loadSavedCreds());
-  const [tab, setTab] = useState<"licenses" | "autoreels" | "plans" | "logs">("licenses");
+  const [tab, setTab] = useState<
+    "licenses" | "autoreels" | "posting_configs" | "plans" | "logs"
+  >("licenses");
   const [filterKey, setFilterKey] = useState<StatFilterKey>("all");
   const [licenses, setLicenses] = useState<AdminLicenseRecord[]>([]);
   const [plans, setPlans] = useState<AdminPlanItem[]>([]);
@@ -198,6 +202,18 @@ export function App() {
           </button>
           <button
             type="button"
+            onClick={() => setTab("posting_configs")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+              tab === "posting_configs"
+                ? "bg-sky-600/20 text-sky-200"
+                : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+            }`}
+          >
+            <Globe className="h-4 w-4" />
+            Cấu hình đăng bài
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("plans")}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium transition ${
               tab === "plans"
@@ -233,6 +249,11 @@ export function App() {
           />
         ) : tab === "autoreels" ? (
           <AutoReelsLogsView
+            creds={creds}
+            onBanner={(tone, text) => setBanner({ tone, text })}
+          />
+        ) : tab === "posting_configs" ? (
+          <PostingConfigsView
             creds={creds}
             onBanner={(tone, text) => setBanner({ tone, text })}
           />
