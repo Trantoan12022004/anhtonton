@@ -76,6 +76,7 @@ const MODE_LABELS: Record<AutoPostCampaign["mode"], string> = {
   normal: "Đăng mới (1-1)",
   repost: "Đăng lại bài",
   top_views: "Đăng lại Top View",
+  latest_posts: "Đăng lại bài mới nhất",
 };
 
 function formatCountdown(seconds: number): string {

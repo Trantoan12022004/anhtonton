@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
+  Clock,
   ExternalLink,
   Eye,
   Film,
@@ -25,10 +26,14 @@ import {
 } from "../../analytics/components/StatusBadge";
 import { fetchContentItems } from "../../content/api";
 import { fetchAutoPostTargets, fetchPagePostedHistory } from "../api";
-import type { AutoPostTargetPage } from "../types";
+import type { AutoPostTargetPage, RepostSortMode } from "../types";
 
 interface RepostPagesPanelProps {
-  onOpenTopViewModal: (pageId: number, pageName: string) => void;
+  onOpenTopViewModal: (pageId: number, pageName: string, sortMode?: RepostSortMode) => void;
+  onOpenBulkRepostModal?: (opts: {
+    selectionMode: RepostSortMode;
+    pageGroupId?: number | null;
+  }) => void;
   onOpenDirectContentRepost: (
     pageId: number,
     pageName: string,
@@ -147,6 +152,7 @@ function PageOwnedPostsDrawer({
 
 export function RepostPagesPanel({
   onOpenTopViewModal,
+  onOpenBulkRepostModal,
   onOpenDirectContentRepost,
 }: RepostPagesPanelProps) {
   const queryClient = useQueryClient();
@@ -288,10 +294,47 @@ export function RepostPagesPanel({
           </select>
         </div>
 
-        <p className="text-xs text-zinc-400">
-          Mỗi video chỉ được đăng lại trên <strong className="text-zinc-200">chính Fanpage sở hữu</strong>.
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenBulkRepostModal && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenBulkRepostModal({
+                    selectionMode: "latest",
+                    pageGroupId:
+                      groupFilter !== "all" && groupFilter !== "ungrouped"
+                        ? Number(groupFilter)
+                        : null,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                <Clock className="h-3.5 w-3.5" /> Đăng lại bài mới nhất (Hàng loạt)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenBulkRepostModal({
+                    selectionMode: "top_views",
+                    pageGroupId:
+                      groupFilter !== "all" && groupFilter !== "ungrouped"
+                        ? Number(groupFilter)
+                        : null,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-500"
+              >
+                <Trophy className="h-3.5 w-3.5" /> Đăng lại Top View (Hàng loạt)
+              </button>
+            </>
+          )}
+        </div>
       </div>
+
+      <p className="text-xs text-zinc-400">
+        Mỗi video chỉ được đăng lại trên <strong className="text-zinc-200">chính Fanpage sở hữu</strong>.
+      </p>
 
       {notice && (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
@@ -395,8 +438,15 @@ export function RepostPagesPanel({
                     )}
                     <button
                       type="button"
-                      onClick={() => onOpenTopViewModal(p.id, p.name)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/30 hover:bg-amber-500/25"
+                      onClick={() => onOpenTopViewModal(p.id, p.name, "latest")}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-300 ring-1 ring-sky-500/30 hover:bg-sky-500/25"
+                    >
+                      <Clock className="h-3.5 w-3.5" /> Đăng lại mới nhất
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenTopViewModal(p.id, p.name, "top_views")}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-300 ring-1 ring-amber-500/30 hover:bg-amber-500/25"
                     >
                       <Trophy className="h-3.5 w-3.5" /> Đăng lại Top View
                     </button>

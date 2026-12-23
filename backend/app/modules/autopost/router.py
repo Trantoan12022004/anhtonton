@@ -68,9 +68,24 @@ def get_page_top_views(
     page_id: int,
     limit: int | None = Query(default=None, ge=1, le=50),
     period: str = Query(default="all", pattern="^(7d|30d|all)$"),
+    sort_by: str = Query(default="top_views", pattern="^(top_views|latest)$"),
     db: Session = Depends(get_db),
 ) -> PageTopViewsResponse:
-    return service.get_page_top_views(db, page_id, limit=limit, period=period)
+    return service.get_page_top_views(
+        db, page_id, limit=limit, period=period, sort_by=sort_by
+    )
+
+
+@router.get("/pages/{page_id}/latest-posts", response_model=PageTopViewsResponse)
+def get_page_latest_posts(
+    page_id: int,
+    limit: int | None = Query(default=None, ge=1, le=50),
+    period: str = Query(default="all", pattern="^(7d|30d|all)$"),
+    db: Session = Depends(get_db),
+) -> PageTopViewsResponse:
+    return service.get_page_top_views(
+        db, page_id, limit=limit, period=period, sort_by="latest"
+    )
 
 
 @router.get("/pages/{page_id}/history", response_model=list[AutoPostItemOut])
@@ -140,6 +155,29 @@ async def post_bulk_top_views_repost(
 ) -> AutoPostCampaignOut:
     return await service.create_bulk_top_views_repost(
         db, payload, inline=inline, publisher=publisher, downloader=downloader
+    )
+
+
+@router.post("/repost/bulk-latest/preview", response_model=BulkTopViewPreviewResponse)
+def post_preview_bulk_latest_repost(
+    payload: BulkTopViewRepostRequest,
+    db: Session = Depends(get_db),
+) -> BulkTopViewPreviewResponse:
+    forced = payload.model_copy(update={"selection_mode": "latest"})
+    return service.preview_bulk_top_views_repost(db, forced)
+
+
+@router.post("/repost/bulk-latest", response_model=AutoPostCampaignOut, status_code=status.HTTP_201_CREATED)
+async def post_bulk_latest_repost(
+    payload: BulkTopViewRepostRequest,
+    inline: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    publisher: MetaReelsPublisher = Depends(get_reels_publisher),
+    downloader: VideoDownloader = Depends(get_video_downloader),
+) -> AutoPostCampaignOut:
+    forced = payload.model_copy(update={"selection_mode": "latest"})
+    return await service.create_bulk_top_views_repost(
+        db, forced, inline=inline, publisher=publisher, downloader=downloader
     )
 
 

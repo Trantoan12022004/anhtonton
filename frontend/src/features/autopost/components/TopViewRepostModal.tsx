@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Clock,
   Download,
   ExternalLink,
   Eye,
@@ -20,7 +21,7 @@ import {
   Unlock,
   X,
 } from "lucide-react";
-import { parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
+import { formatGmt7DateTime, parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
 import { unlockPage, verifyUnlockPage } from "../../analytics/api";
 import { formatCompactNumber, openUrlInApp } from "../../analytics/components/StatusBadge";
 import {
@@ -30,12 +31,32 @@ import {
   fetchPageTopViews,
   importTopViewToLocal,
 } from "../api";
-import type { CommentMode, PageTopViewItem, TokenDistributionMode } from "../types";
+import type {
+  CommentMode,
+  PageTopViewItem,
+  RepostSortMode,
+  RepostSourceKind,
+  TokenDistributionMode,
+} from "../types";
 import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
+
+const SOURCE_KIND_LABELS: Record<RepostSourceKind, string> = {
+  fb_reel: "FB Reel",
+  autopost_history: "Auto Post",
+  content_warehouse: "Kho Content",
+};
+
+function getRepostItemKey(item: PageTopViewItem): string {
+  if (item.reel_id !== null) return `reel:${item.reel_id}`;
+  if (item.source_item_id !== null) return `ap:${item.source_item_id}`;
+  if (item.content_item_id !== null) return `ci:${item.content_item_id}`;
+  return `fb:${item.fb_reel_id ?? item.published_at ?? item.caption.slice(0, 24)}`;
+}
 
 export interface TopViewRepostModalProps {
   pageId: number;
   pageName: string;
+  initialSortMode?: RepostSortMode;
   initialReelId?: number | null;
   initialContentItem?: {
     id: number;
@@ -52,6 +73,7 @@ export interface TopViewRepostModalProps {
 export function TopViewRepostModal({
   pageId,
   pageName,
+  initialSortMode = "top_views",
   initialReelId = null,
   initialContentItem = null,
   onClose,
@@ -65,9 +87,14 @@ export function TopViewRepostModal({
     queryFn: fetchAutoPostSettings,
   });
 
+  const [sortMode, setSortMode] = useState<RepostSortMode>(
+    initialReelId ? "top_views" : initialSortMode,
+  );
   const [limit, setLimit] = useState<number>(initialReelId ? 50 : 3);
   const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
-  const [selectedReelId, setSelectedReelId] = useState<number | null>(initialReelId);
+  const [selectedItemKey, setSelectedItemKey] = useState<string | null>(
+    initialReelId !== null ? `reel:${initialReelId}` : null,
+  );
   const [commentEnabled, setCommentEnabled] = useState<boolean>(true);
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
@@ -102,8 +129,8 @@ export function TopViewRepostModal({
   });
 
   const topViewsQuery = useQuery({
-    queryKey: ["autopost-page-top-views", pageId, limit, period],
-    queryFn: () => fetchPageTopViews(pageId, { limit, period }),
+    queryKey: ["autopost-page-top-views", pageId, limit, period, sortMode],
+    queryFn: () => fetchPageTopViews(pageId, { limit, period, sort_by: sortMode }),
     enabled: !isDirectContentMode,
   });
 
@@ -115,23 +142,30 @@ export function TopViewRepostModal({
   const selectedReel: PageTopViewItem | null = useMemo(() => {
     if (isDirectContentMode) return null;
     const items = topViewsQuery.data?.items ?? [];
-    if (selectedReelId !== null) {
-      const exact = items.find((i) => i.reel_id === selectedReelId);
+    if (selectedItemKey !== null) {
+      const exact = items.find((i) => getRepostItemKey(i) === selectedItemKey);
       if (exact) return exact;
     }
     return items[0] ?? null;
-  }, [isDirectContentMode, topViewsQuery.data, selectedReelId]);
+  }, [isDirectContentMode, topViewsQuery.data, selectedItemKey]);
+
+  const selectedResolvedKey = selectedReel ? getRepostItemKey(selectedReel) : null;
 
   useEffect(() => {
     if (isDirectContentMode && initialContentItem) {
       setCaptionOverride(initialContentItem.caption || "");
       setChapterUrlOverride(initialContentItem.first_chapter_url || "");
     } else if (selectedReel) {
-      setSelectedReelId(selectedReel.reel_id);
+      setSelectedItemKey(getRepostItemKey(selectedReel));
       setCaptionOverride(selectedReel.caption || selectedReel.description || "");
       setChapterUrlOverride(selectedReel.first_chapter_url || "");
     }
-  }, [isDirectContentMode, initialContentItem, selectedReel?.reel_id, selectedReel?.has_local_content]);
+  }, [
+    isDirectContentMode,
+    initialContentItem,
+    selectedResolvedKey,
+    selectedReel?.has_local_content,
+  ]);
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["autopost-page-top-views", pageId] });
@@ -189,6 +223,12 @@ export function TopViewRepostModal({
           ? initialContentItem?.id ?? null
           : selectedReel?.content_item_id ?? null,
         reel_id: isDirectContentMode ? null : selectedReel?.reel_id ?? null,
+        source_item_id: isDirectContentMode ? null : selectedReel?.source_item_id ?? null,
+        mode_hint: isDirectContentMode
+          ? "repost"
+          : sortMode === "latest"
+            ? "latest_posts"
+            : "top_views",
         caption_override: captionOverride,
         first_chapter_url_override: chapterUrlOverride,
         comment_enabled: commentEnabled,
@@ -237,8 +277,16 @@ export function TopViewRepostModal({
       pageTarget.effective_status === "locked_post_cooldown" ||
       pageTarget.effective_status === "locked_post_error");
 
+  const selectedCannotDownload = Boolean(
+    !isDirectContentMode &&
+      selectedReel &&
+      (!selectedReel.has_local_content || !selectedReel.video_exists) &&
+      !selectedReel.can_auto_download,
+  );
+
   const canSubmit =
     hasSourceSelected &&
+    !selectedCannotDownload &&
     !pageBlocked &&
     !(pageTarget && pageTarget.ineligible_reason) &&
     !repostMutation.isPending;
@@ -249,9 +297,19 @@ export function TopViewRepostModal({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-5 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+            <div
+              className={`flex h-10 w-10 items-center justify-center rounded-xl ${
+                isDirectContentMode
+                  ? "bg-indigo-500/15 text-indigo-400"
+                  : sortMode === "latest"
+                    ? "bg-sky-500/15 text-sky-400"
+                    : "bg-amber-500/15 text-amber-400"
+              }`}
+            >
               {isDirectContentMode ? (
                 <RefreshCw className="h-5 w-5" />
+              ) : sortMode === "latest" ? (
+                <Clock className="h-5 w-5" />
               ) : (
                 <Trophy className="h-5 w-5" />
               )}
@@ -260,7 +318,9 @@ export function TopViewRepostModal({
               <h2 className="text-base font-semibold text-white">
                 {isDirectContentMode
                   ? `Đăng lại bài viết lên ${pageName}`
-                  : `Đăng lại bài Top View — ${pageName}`}
+                  : sortMode === "latest"
+                    ? `Đăng lại bài mới nhất — ${pageName}`
+                    : `Đăng lại bài Top View — ${pageName}`}
               </h2>
               <p className="text-xs text-zinc-400">
                 Đăng lại trực tiếp dưới dạng Facebook Reels trên chính Fanpage này (Quy tắc 1 Video = 1 Page).
@@ -344,12 +404,44 @@ export function TopViewRepostModal({
             </div>
           )}
 
-          {/* Top Views Selector (when not Direct Content Mode) */}
+          {/* Top Views / Latest Selector (when not Direct Content Mode) */}
           {!isDirectContentMode && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
-                  1. Chọn bài Top View của Fanpage ({topViewsQuery.data?.items.length ?? 0} bài)
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                    1. Chọn bài ({topViewsQuery.data?.items.length ?? 0} bài)
+                  </div>
+                  <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortMode("top_views");
+                        setSelectedItemKey(null);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                        sortMode === "top_views"
+                          ? "bg-amber-600 font-medium text-white"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      <Trophy className="h-3 w-3" /> Top View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortMode("latest");
+                        setSelectedItemKey(null);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                        sortMode === "latest"
+                          ? "bg-sky-600 font-medium text-white"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      <Clock className="h-3 w-3" /> Bài mới nhất
+                    </button>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
@@ -364,7 +456,7 @@ export function TopViewRepostModal({
                             : "text-zinc-400 hover:text-zinc-200"
                         }`}
                       >
-                        Top {n}
+                        {sortMode === "latest" ? `${n} bài` : `Top ${n}`}
                       </button>
                     ))}
                   </div>
@@ -382,21 +474,34 @@ export function TopViewRepostModal({
 
               {topViewsQuery.isLoading ? (
                 <div className="flex items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/40 py-10 text-sm text-zinc-400">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Đang tải Top View của Fanpage...
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />{" "}
+                  {sortMode === "latest"
+                    ? "Đang tải bài mới nhất của Fanpage..."
+                    : "Đang tải Top View của Fanpage..."}
                 </div>
               ) : (topViewsQuery.data?.items.length ?? 0) === 0 ? (
                 <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-6 text-center text-sm text-zinc-400">
-                  Fanpage này chưa có dữ liệu Reels. Hãy đồng bộ ở tab{" "}
-                  <strong className="text-zinc-200">Fanpage Analytics</strong> trước.
+                  {sortMode === "latest" ? (
+                    <>
+                      Fanpage này chưa có bài đăng nào trong lịch sử Auto Post hoặc Reels đã đồng bộ. Hãy đăng bài mới hoặc đồng bộ ở tab{" "}
+                      <strong className="text-zinc-200">Fanpage Analytics</strong> trước.
+                    </>
+                  ) : (
+                    <>
+                      Fanpage này chưa có dữ liệu Reels. Hãy đồng bộ ở tab{" "}
+                      <strong className="text-zinc-200">Fanpage Analytics</strong> trước.
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-3">
                   {topViewsQuery.data!.items.map((item, idx) => {
-                    const isSelected = selectedReel?.reel_id === item.reel_id;
+                    const itemKey = getRepostItemKey(item);
+                    const isSelected = selectedResolvedKey === itemKey;
                     return (
                       <div
-                        key={item.reel_id}
-                        onClick={() => setSelectedReelId(item.reel_id)}
+                        key={itemKey}
+                        onClick={() => setSelectedItemKey(itemKey)}
                         className={`cursor-pointer rounded-xl border p-3.5 transition ${
                           isSelected
                             ? "border-indigo-500 bg-indigo-500/10 ring-1 ring-indigo-500/40"
@@ -404,22 +509,45 @@ export function TopViewRepostModal({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-300">
-                            <Trophy className="h-3 w-3" /> #{idx + 1}
-                          </span>
+                          {sortMode === "latest" ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-300">
+                              <Clock className="h-3 w-3" /> {idx === 0 ? "Mới nhất" : `#${idx + 1}`}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-300">
+                              <Trophy className="h-3 w-3" /> #{idx + 1}
+                            </span>
+                          )}
                           <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                            <Eye className="h-3.5 w-3.5 text-sky-400" />
-                            {formatCompactNumber(item.views)}
-                            {item.views_delta_24h > 0 && (
-                              <span className="text-[10px] text-emerald-400">
-                                +{formatCompactNumber(item.views_delta_24h)}
+                            {item.source_kind === "fb_reel" || item.views > 0 ? (
+                              <>
+                                <Eye className="h-3.5 w-3.5 text-sky-400" />
+                                {formatCompactNumber(item.views)}
+                                {item.views_delta_24h > 0 && (
+                                  <span className="text-[10px] text-emerald-400">
+                                    +{formatCompactNumber(item.views_delta_24h)}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                                {SOURCE_KIND_LABELS[item.source_kind]}
                               </span>
                             )}
                           </div>
                         </div>
 
+                        {sortMode === "latest" && (
+                          <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px] text-zinc-400">
+                            <span>{formatGmt7DateTime(item.published_at, false)}</span>
+                            <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                              {SOURCE_KIND_LABELS[item.source_kind]}
+                            </span>
+                          </div>
+                        )}
+
                         <p className="mt-2 line-clamp-3 min-h-[3.25rem] text-xs text-zinc-300">
-                          {item.caption || item.description || "(Không có caption)"}
+                          {item.caption || item.description || item.title || "(Không có caption)"}
                         </p>
 
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/80 pt-2.5 text-[11px]">
@@ -427,9 +555,13 @@ export function TopViewRepostModal({
                             <span className="inline-flex items-center gap-1 text-emerald-400">
                               <CheckCircle2 className="h-3.5 w-3.5" /> Đã có video trên máy
                             </span>
-                          ) : (
+                          ) : item.can_auto_download ? (
                             <span className="inline-flex items-center gap-1 text-sky-400">
                               <Download className="h-3.5 w-3.5" /> Tự tải khi bấm Đăng lại
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-rose-400">
+                              <AlertTriangle className="h-3.5 w-3.5" /> Thiếu file &amp; link Reel
                             </span>
                           )}
                           {item.permalink_url && (
@@ -446,38 +578,40 @@ export function TopViewRepostModal({
                           )}
                         </div>
 
-                        {(!item.has_local_content || !item.video_exists) && isSelected && (
-                          <div className="mt-2.5 flex flex-wrap gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                importMutation.mutate({ reelId: item.reel_id });
-                              }}
-                              disabled={importMutation.isPending}
-                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-                            >
-                              {importMutation.isPending ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Download className="h-3 w-3" />
-                              )}
-                              Tải video về máy
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleAttachManualVideo(item.reel_id);
-                              }}
-                              disabled={importMutation.isPending}
-                              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
-                              title="Chọn file MP4 có sẵn trên ổ đĩa"
-                            >
-                              <FolderOpen className="h-3 w-3" /> File
-                            </button>
-                          </div>
-                        )}
+                        {(!item.has_local_content || !item.video_exists) &&
+                          item.reel_id !== null &&
+                          isSelected && (
+                            <div className="mt-2.5 flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  importMutation.mutate({ reelId: item.reel_id! });
+                                }}
+                                disabled={importMutation.isPending}
+                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                              >
+                                {importMutation.isPending ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Download className="h-3 w-3" />
+                                )}
+                                Tải video về máy
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleAttachManualVideo(item.reel_id!);
+                                }}
+                                disabled={importMutation.isPending}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-700"
+                                title="Chọn file MP4 có sẵn trên ổ đĩa"
+                              >
+                                <FolderOpen className="h-3 w-3" /> File
+                              </button>
+                            </div>
+                          )}
                       </div>
                     );
                   })}

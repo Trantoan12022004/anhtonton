@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   Loader2,
@@ -15,17 +16,29 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
+import { formatGmt7DateTime, parseGmt7LocalInputToIso } from "../../../shared/utils/datetime";
 import { formatCompactNumber } from "../../analytics/components/StatusBadge";
 import {
   createBulkTopViewsRepost,
   fetchAutoPostSettings,
   previewBulkTopViewsRepost,
 } from "../api";
-import type { CommentMode, TokenDistributionMode } from "../types";
+import type {
+  CommentMode,
+  RepostSortMode,
+  RepostSourceKind,
+  TokenDistributionMode,
+} from "../types";
 import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
+const SOURCE_KIND_LABELS: Record<RepostSourceKind, string> = {
+  fb_reel: "FB Reel",
+  autopost_history: "Auto Post",
+  content_warehouse: "Kho Content",
+};
+
 export interface BulkTopViewRepostModalProps {
+  initialSelectionMode?: RepostSortMode;
   initialPageIds?: number[];
   initialPageGroupId?: number | null;
   onClose: () => void;
@@ -33,6 +46,7 @@ export interface BulkTopViewRepostModalProps {
 }
 
 export function BulkTopViewRepostModal({
+  initialSelectionMode = "top_views",
   initialPageIds = [],
   initialPageGroupId = null,
   onClose,
@@ -45,6 +59,7 @@ export function BulkTopViewRepostModal({
     queryFn: fetchAutoPostSettings,
   });
 
+  const [selectionMode, setSelectionMode] = useState<RepostSortMode>(initialSelectionMode);
   const [period, setPeriod] = useState<"all" | "30d" | "7d">("all");
   const [scopeMode, setScopeMode] = useState<"all" | "selected">(
     initialPageIds.length > 0 ? "selected" : "all",
@@ -76,6 +91,7 @@ export function BulkTopViewRepostModal({
   const previewQuery = useQuery({
     queryKey: [
       "autopost-bulk-top-views-preview",
+      selectionMode,
       period,
       scopeMode,
       effectivePageIds,
@@ -84,6 +100,7 @@ export function BulkTopViewRepostModal({
     ],
     queryFn: () =>
       previewBulkTopViewsRepost({
+        selection_mode: selectionMode,
         period,
         token_distribution_mode: tokenDistributionMode,
         page_ids: effectivePageIds,
@@ -95,6 +112,7 @@ export function BulkTopViewRepostModal({
     mutationFn: () => {
       const scheduledIso = parseGmt7LocalInputToIso(scheduledLocal);
       return createBulkTopViewsRepost({
+        selection_mode: selectionMode,
         period,
         token_distribution_mode: tokenDistributionMode,
         page_ids: effectivePageIds,
@@ -117,6 +135,7 @@ export function BulkTopViewRepostModal({
   });
 
   const preview = previewQuery.data;
+  const isLatestMode = selectionMode === "latest";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
@@ -124,15 +143,25 @@ export function BulkTopViewRepostModal({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-900/70 px-5 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
-              <Trophy className="h-5 w-5" />
+            <div
+              className={`flex h-10 w-10 items-center justify-center rounded-xl ${
+                isLatestMode
+                  ? "bg-sky-500/15 text-sky-400"
+                  : "bg-amber-500/15 text-amber-400"
+              }`}
+            >
+              {isLatestMode ? <Clock className="h-5 w-5" /> : <Trophy className="h-5 w-5" />}
             </div>
             <div>
               <h2 className="text-base font-semibold text-white">
-                Đăng lại bài Top View cho toàn bộ Fanpage đang quản lý
+                {isLatestMode
+                  ? "Đăng lại bài mới nhất cho toàn bộ Fanpage đang quản lý"
+                  : "Đăng lại bài Top View cho toàn bộ Fanpage đang quản lý"}
               </h2>
               <p className="text-xs text-zinc-400">
-                Chỉ đăng trên các Page chưa bị khóa: Page có sẵn video sẽ đăng luôn, Page chưa có video sẽ tự tải bằng API Tải Reels.
+                {isLatestMode
+                  ? "Tự chọn bài đăng mới nhất mỗi Page (kết hợp Lịch sử Auto Post / Kho Content & Reels FB). Chưa có video trên máy sẽ tự tải bằng API Tải Reels."
+                  : "Chỉ đăng trên các Page chưa bị khóa: Page có sẵn video sẽ đăng luôn, Page chưa có video sẽ tự tải bằng API Tải Reels."}
               </p>
             </div>
           </div>
@@ -156,6 +185,35 @@ export function BulkTopViewRepostModal({
 
           {/* Config Grid */}
           <div className="grid gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 md:grid-cols-2">
+            {/* Selection Mode Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-3 md:col-span-2">
+              <span className="text-xs font-medium text-zinc-300">Chế độ chọn bài mỗi Page</span>
+              <div className="flex rounded-xl border border-zinc-800 bg-zinc-950 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setSelectionMode("latest")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    isLatestMode
+                      ? "bg-sky-600 text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Clock className="h-3.5 w-3.5" /> Bài mới nhất
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectionMode("top_views")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    !isLatestMode
+                      ? "bg-amber-600 text-white shadow-sm"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Trophy className="h-3.5 w-3.5" /> Bài Top View #1
+                </button>
+              </div>
+            </div>
+
             {/* Explicit 2-option Token Distribution Picker */}
             <div className="md:col-span-2">
               <TokenDistributionModePicker
@@ -168,7 +226,9 @@ export function BulkTopViewRepostModal({
             {/* Period */}
             <div className="space-y-1.5">
               <label className="block text-xs font-medium text-zinc-300">
-                Khoảng xét Top View (#1 mỗi Page)
+                {isLatestMode
+                  ? "Khoảng thời gian xét bài mới nhất"
+                  : "Khoảng xét Top View (#1 mỗi Page)"}
               </label>
               <select
                 value={period}
@@ -279,7 +339,10 @@ export function BulkTopViewRepostModal({
           {/* Preview Summary & Rows */}
           {previewQuery.isLoading ? (
             <div className="flex items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/40 py-10 text-xs text-zinc-400">
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Đang quét Top View &amp; trạng thái khóa từng Page...
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />{" "}
+              {isLatestMode
+                ? "Đang quét bài mới nhất & trạng thái khóa từng Page..."
+                : "Đang quét Top View & trạng thái khóa từng Page..."}
             </div>
           ) : preview ? (
             <div className="space-y-3">
@@ -303,7 +366,9 @@ export function BulkTopViewRepostModal({
                   </div>
                 </div>
                 <div className="rounded-xl border border-zinc-700 bg-zinc-900/60 p-3 text-xs">
-                  <div className="text-[11px] text-zinc-400">Chưa có bài Reel</div>
+                  <div className="text-[11px] text-zinc-400">
+                    {isLatestMode ? "Chưa có bài đăng" : "Chưa có bài Reel"}
+                  </div>
                   <div className="mt-1 text-lg font-bold text-zinc-200">
                     {preview.skipped_no_reel_count} Page
                   </div>
@@ -316,8 +381,12 @@ export function BulkTopViewRepostModal({
                     <tr>
                       <th className="px-3 py-2">Fanpage</th>
                       <th className="px-3 py-2">Token đăng</th>
-                      <th className="px-3 py-2">Bài Top View #1</th>
-                      <th className="px-3 py-2 text-right">View</th>
+                      <th className="px-3 py-2">
+                        {isLatestMode ? "Bài mới nhất" : "Bài Top View #1"}
+                      </th>
+                      <th className="px-3 py-2 text-right">
+                        {isLatestMode ? "Thời gian đăng" : "View"}
+                      </th>
                       <th className="px-3 py-2">Xử lý</th>
                     </tr>
                   </thead>
@@ -339,17 +408,39 @@ export function BulkTopViewRepostModal({
                             <span className="text-zinc-500">—</span>
                           )}
                         </td>
-                        <td className="max-w-xs truncate px-3 py-2 text-zinc-300">
-                          {row.eligible
-                            ? row.caption_preview || `Reel #${row.fb_reel_id}`
-                            : row.skip_reason}
+                        <td className="max-w-xs px-3 py-2 text-zinc-300">
+                          <div className="truncate">
+                            {row.eligible
+                              ? row.caption_preview ||
+                                (row.fb_reel_id ? `Reel #${row.fb_reel_id}` : "Bài đã đăng")
+                              : row.skip_reason}
+                          </div>
+                          {row.eligible && isLatestMode && row.source_kind && (
+                            <div className="mt-0.5 flex items-center gap-2 text-[10px] text-zinc-500">
+                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300">
+                                {SOURCE_KIND_LABELS[row.source_kind]}
+                              </span>
+                              {row.views > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-sky-400">
+                                  <Eye className="h-2.5 w-2.5" />
+                                  {formatCompactNumber(row.views)}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
-                        <td className="px-3 py-2 text-right font-mono text-zinc-300">
+                        <td className="whitespace-nowrap px-3 py-2 text-right font-mono text-zinc-300">
                           {row.eligible ? (
-                            <span className="inline-flex items-center gap-1">
-                              <Eye className="h-3 w-3 text-sky-400" />
-                              {formatCompactNumber(row.views)}
-                            </span>
+                            isLatestMode ? (
+                              <span className="text-[11px] text-zinc-300">
+                                {formatGmt7DateTime(row.published_at, false)}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1">
+                                <Eye className="h-3 w-3 text-sky-400" />
+                                {formatCompactNumber(row.views)}
+                              </span>
+                            )
                           ) : (
                             "—"
                           )}
@@ -407,7 +498,11 @@ export function BulkTopViewRepostModal({
                 launchMutation.isPending
               }
               onClick={() => launchMutation.mutate()}
-              className="inline-flex items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40 ${
+                isLatestMode
+                  ? "bg-sky-600 hover:bg-sky-500"
+                  : "bg-amber-600 hover:bg-amber-500"
+              }`}
             >
               {launchMutation.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -416,7 +511,9 @@ export function BulkTopViewRepostModal({
               )}
               {launchMutation.isPending
                 ? "Đang khởi tạo chiến dịch..."
-                : `Đăng lại Top View (${preview?.eligible_count ?? 0} Page)`}
+                : isLatestMode
+                  ? `Đăng lại bài mới nhất (${preview?.eligible_count ?? 0} Page)`
+                  : `Đăng lại Top View (${preview?.eligible_count ?? 0} Page)`}
             </button>
           </div>
         </div>

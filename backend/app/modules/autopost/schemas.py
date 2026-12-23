@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field
 
-AutoPostMode = Literal["normal", "repost", "top_views"]
+AutoPostMode = Literal["normal", "repost", "top_views", "latest_posts"]
+RepostSortMode = Literal["top_views", "latest"]
+RepostSourceKind = Literal["fb_reel", "autopost_history", "content_warehouse"]
 CommentMode = Literal["after_all", "immediate"]
 TokenDistributionMode = Literal["round_robin", "priority_failover", "daily_single_token"]
 CampaignStatus = Literal[
@@ -184,10 +186,13 @@ class AutoPostTargetsResponse(BaseModel):
 
 
 class PageTopViewItemOut(BaseModel):
-    reel_id: int
-    fb_reel_id: str
+    reel_id: int | None = None
+    fb_reel_id: str | None = None
     page_id: int
     page_name: str
+    source_kind: RepostSourceKind = "fb_reel"
+    source_item_id: int | None = None
+    title: str | None = None
     description: str | None = None
     permalink_url: str | None = None
     thumbnail_url: str | None = None
@@ -204,6 +209,7 @@ class PageTopViewItemOut(BaseModel):
     content_item_id: int | None = None
     video_path: str | None = None
     video_exists: bool = False
+    can_auto_download: bool = False
     caption: str = ""
     first_chapter_url: str = ""
     posted_count: int = 0
@@ -219,6 +225,7 @@ class PageTopViewsResponse(BaseModel):
     remaining_minutes: int | None = None
     limit: int
     period: str
+    sort_by: RepostSortMode = "top_views"
     items: list[PageTopViewItemOut] = Field(default_factory=list)
 
 
@@ -308,6 +315,8 @@ class AutoPostSingleRepostRequest(BaseModel):
     token_distribution_mode: TokenDistributionMode | None = None
     content_item_id: int | None = None
     reel_id: int | None = None
+    source_item_id: int | None = None
+    mode_hint: Literal["repost", "top_views", "latest_posts"] | None = None
     caption_override: str | None = None
     first_chapter_url_override: str | None = None
     comment_enabled: bool = True
@@ -321,6 +330,7 @@ class AutoPostSingleRepostRequest(BaseModel):
 class BulkTopViewRepostRequest(BaseModel):
     token_group_id: int | None = None
     token_distribution_mode: TokenDistributionMode | None = None
+    selection_mode: RepostSortMode = "top_views"
     period: Literal["7d", "30d", "all"] = "all"
     page_ids: list[int] = Field(default_factory=list)
     page_group_id: int | None = None
@@ -344,8 +354,11 @@ class BulkTopViewPreviewRowOut(BaseModel):
     effective_label: str
     eligible: bool
     skip_reason: str | None = None
+    source_kind: RepostSourceKind | None = None
     reel_id: int | None = None
     fb_reel_id: str | None = None
+    content_item_id: int | None = None
+    published_at: datetime | None = None
     views: int = 0
     has_local_video: bool = False
     will_auto_download: bool = False
@@ -358,6 +371,7 @@ class BulkTopViewPreviewResponse(BaseModel):
     token_group_id: int | None = None
     token_group_name: str | None = None
     token_distribution_mode: TokenDistributionMode = "round_robin"
+    selection_mode: RepostSortMode = "top_views"
     period: str
     total_pages: int
     eligible_count: int
