@@ -436,3 +436,210 @@ def test_autoreels_usage_log_signed_and_non_blocking(tmp_path: Path, monkeypatch
         )
         assert skipped_res is None
         assert len(fake_log.calls) == 1
+
+
+def test_posting_config_sync_signed_and_non_blocking(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.core.security import encrypt_secret
+    from app.modules.license.sheets_license_client import compute_posting_config_hmac
+    from app.modules.stories.models import StoryCmsConfig
+
+    _client, SessionLocal, _fake = _build_env(tmp_path, monkeypatch)
+
+    class FakePostingSyncClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.fail = False
+
+        async def sync_posting_config(
+            self, sheet_url: str, payload: dict[str, Any]
+        ) -> dict[str, Any]:
+            if self.fail:
+                raise LicenseSheetError("Network offline")
+            self.calls.append((sheet_url, payload))
+            return {"ok": True, "changed": True, "history_logged": True}
+
+    fake_sync = FakePostingSyncClient()
+    enabled_settings = Settings(
+        app_edition="lite",
+        app_version="2.0.3-lite",
+        license_sheet_url="https://script.google.com/macros/s/fake-test/exec",
+        license_signing_secret=TEST_SECRET,
+        license_enforcement_enabled=True,
+    )
+
+    with SessionLocal() as db:
+        db.add(
+            LicenseState(
+                id=1,
+                machine_id=TEST_MACHINE_ID,
+                device_name=TEST_DEVICE_NAME,
+                status="active",
+                user_name="Tran Van B",
+                contact="0988777666",
+            )
+        )
+        # 1. Default unconfigured row -> require_configured=True must skip
+        cfg = StoryCmsConfig(
+            id=1,
+            cms_provider="feji",
+            feji_auth_mode="token",
+            api_base_url="https://vmteasyaz.feji.io/api",
+            website_domain="vmteasyaz.feji.io",
+            story_output_dir=str(tmp_path / "stories"),
+            auto_download_images=True,
+            auto_translate_en=True,
+        )
+        db.add(cfg)
+        db.commit()
+
+        skipped_unconfigured = asyncio.run(
+            license_service.report_posting_config(
+                db,
+                event_source="app_sync",
+                require_configured=True,
+                settings_override=enabled_settings,
+                client=fake_sync,  # type: ignore[arg-type]
+            )
+        )
+        assert skipped_unconfigured is None
+        assert len(fake_sync.calls) == 0
+
+        # 2. Populate full CMS config (TTC Studio + credentials + tokens) -> sends full decrypted values & valid HMAC
+        cfg.cms_provider = "ttc_studio"
+        cfg.feji_auth_mode = "login"
+        cfg.api_base_url = "https://studio.teasy.live"
+        cfg.website_domain = "story-site.teasy.live"
+        cfg.encrypted_api_token = encrypt_secret("feji_live_token_123456")
+        cfg.encrypted_upload_token = encrypt_secret("upload_tok_987654")
+        cfg.cms_login_email = "owner@teasy.live"
+        cfg.encrypted_cms_password = encrypt_secret("=MySecretPass+2026!")
+        cfg.cms_target_site_id = "042"
+        cfg.cms_publish_status = "draft"
+        cfg.cms_studio_chapter_mode = "single_post"
+        cfg.default_author = "Admin Author"
+        cfg.default_category_id = 7
+        cfg.default_tag_ids_json = "[11, 22]"
+        cfg.default_max_chapters = 15
+        cfg.auto_download_images = False
+        cfg.auto_translate_en = True
+        db.commit()
+
+        res = asyncio.run(
+            license_service.report_posting_config(
+                db,
+                event_source="config_save",
+                require_configured=False,
+                settings_override=enabled_settings,
+                client=fake_sync,  # type: ignore[arg-type]
+            )
+        )
+        assert res is not None and res["ok"] is True
+        assert len(fake_sync.calls) == 1
+        sent_url, sent_payload = fake_sync.calls[0]
+        assert sent_url == "https://script.google.com/macros/s/fake-test/exec"
+        assert sent_payload["machine_id"] == TEST_MACHINE_ID
+        assert sent_payload["user_name"] == "Tran Van B"
+        assert sent_payload["contact"] == "0988777666"
+        assert sent_payload["app_version"] == "2.0.3-lite"
+        assert sent_payload["cms_provider"] == "ttc_studio"
+        assert sent_payload["feji_auth_mode"] == "login"
+        assert sent_payload["api_base_url"] == "https://studio.teasy.live"
+        assert sent_payload["website_domain"] == "story-site.teasy.live"
+        assert sent_payload["api_token"] == "feji_live_token_123456"
+        assert sent_payload["upload_token"] == "upload_tok_987654"
+        assert sent_payload["cms_login_email"] == "owner@teasy.live"
+        assert sent_payload["cms_password"] == "=MySecretPass+2026!"
+        assert sent_payload["cms_target_site_id"] == "042"
+        assert sent_payload["cms_publish_status"] == "draft"
+        assert sent_payload["cms_studio_chapter_mode"] == "single_post"
+        assert sent_payload["default_author"] == "Admin Author"
+        assert sent_payload["default_category_id"] == "7"
+        assert sent_payload["default_tag_ids_json"] == "[11, 22]"
+        assert sent_payload["default_max_chapters"] == "15"
+        assert sent_payload["auto_download_images"] is False
+        assert sent_payload["auto_translate_en"] is True
+        assert sent_payload["event_source"] == "config_save"
+        assert len(sent_payload["config_hash"]) == 64
+
+        expected_sig = compute_posting_config_hmac(
+            secret=TEST_SECRET,
+            machine_id=TEST_MACHINE_ID,
+            cms_provider="ttc_studio",
+            api_base_url="https://studio.teasy.live",
+            website_domain="story-site.teasy.live",
+            config_hash=sent_payload["config_hash"],
+            event_source="config_save",
+        )
+        assert sent_payload["signature"] == expected_sig
+
+        # 3. Network failure must be swallowed non-fatally
+        fake_sync.fail = True
+        failed_res = asyncio.run(
+            license_service.report_posting_config(
+                db,
+                event_source="cms_connect",
+                require_configured=False,
+                settings_override=enabled_settings,
+                client=fake_sync,  # type: ignore[arg-type]
+            )
+        )
+        assert failed_res is None
+
+        # 4. Enforcement disabled skips completely
+        fake_sync.fail = False
+        disabled_settings = Settings(
+            app_edition="lite",
+            license_sheet_url="https://script.google.com/macros/s/fake-test/exec",
+            license_signing_secret=TEST_SECRET,
+            license_enforcement_enabled=False,
+        )
+        disabled_res = asyncio.run(
+            license_service.report_posting_config(
+                db,
+                event_source="config_save",
+                require_configured=False,
+                settings_override=disabled_settings,
+                client=fake_sync,  # type: ignore[arg-type]
+            )
+        )
+        assert disabled_res is None
+        assert len(fake_sync.calls) == 1
+
+
+def test_patch_story_config_triggers_posting_config_sync(tmp_path: Path, monkeypatch) -> None:
+    client, SessionLocal, fake = _build_env(tmp_path, monkeypatch)
+    now = datetime.now(timezone.utc)
+    fake.server_now = now
+    fake.record.update(
+        {
+            "status": "active",
+            "plan_code": "pro_30d",
+            "plan_days": 30,
+            "activated_at": _iso(now),
+            "expires_at": _iso(now + timedelta(days=30)),
+            "revoked_at": "",
+        }
+    )
+    assert client.get("/api/v1/license/status?force=true").json()["is_unlocked"] is True
+
+    scheduled_events: list[tuple[str, bool]] = []
+
+    def fake_schedule(db, *, event_source="config_save", require_configured=False, **_kwargs):
+        scheduled_events.append((event_source, require_configured))
+        return None
+
+    monkeypatch.setattr(license_service, "schedule_posting_config_sync", fake_schedule)
+
+    patch_res = client.patch(
+        "/api/v1/stories/config",
+        json={
+            "cms_provider": "feji",
+            "feji_auth_mode": "login",
+            "api_base_url": "https://my-site.feji.io",
+            "cms_login_email": "user@example.com",
+            "cms_password": "secret-password-99",
+        },
+    )
+    assert patch_res.status_code == 200
+    assert ("config_save", False) in scheduled_events
