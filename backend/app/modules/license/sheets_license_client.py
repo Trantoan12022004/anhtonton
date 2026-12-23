@@ -172,6 +172,34 @@ def compute_autoreels_log_hmac(
     ).hexdigest()
 
 
+def compute_posting_config_hmac(
+    secret: str,
+    machine_id: str,
+    cms_provider: str,
+    api_base_url: str,
+    website_domain: str,
+    config_hash: str,
+    event_source: str,
+) -> str:
+    if not secret:
+        return ""
+    canonical = "|".join(
+        [
+            str(machine_id or "").strip().upper(),
+            str(cms_provider or "").strip(),
+            str(api_base_url or "").strip(),
+            str(website_domain or "").strip(),
+            str(config_hash or "").strip(),
+            str(event_source or "").strip(),
+        ]
+    )
+    return hmac.new(
+        secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 class LicenseSheetClient:
     """Async HTTP client communicating with Google Apps Script backing the License system."""
 
@@ -315,6 +343,40 @@ class LicenseSheetClient:
         if not isinstance(data, dict) or data.get("ok") is not True:
             err = data.get("error") if isinstance(data, dict) else "Báo cáo lưu lượng thất bại."
             raise LicenseSheetError(str(err or "Báo cáo lưu lượng thất bại."))
+
+        return data
+
+    async def sync_posting_config(
+        self,
+        sheet_url: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        body = {"action": "sync_posting_config", **payload}
+        try:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+                resp = await client.post(sheet_url, json=body)
+        except httpx.HTTPError as exc:
+            raise LicenseSheetError(
+                f"Không đồng bộ được cấu hình đăng bài tới Google Sheets: {exc}"
+            ) from exc
+
+        if resp.is_error:
+            raise LicenseSheetError(f"Google Sheets trả lỗi HTTP {resp.status_code}")
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LicenseSheetError(
+                "Phản hồi từ Google Apps Script không phải JSON hợp lệ."
+            ) from exc
+
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            err = (
+                data.get("error")
+                if isinstance(data, dict)
+                else "Đồng bộ cấu hình đăng bài thất bại."
+            )
+            raise LicenseSheetError(str(err or "Đồng bộ cấu hình đăng bài thất bại."))
 
         return data
 

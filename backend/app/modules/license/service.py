@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import json
 import logging
 import math
 from typing import Any
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.security import decrypt_secret
 from app.modules.license.entitlements import (
     TIER_DEFAULT_ENTITLEMENTS,
     TIER_LABELS,
@@ -33,6 +35,7 @@ from app.modules.license.sheets_license_client import (
     LicenseSheetClient,
     LicenseSheetError,
     compute_autoreels_log_hmac,
+    compute_posting_config_hmac,
     compute_usage_report_hmac,
     get_license_sheet_client,
     verify_license_hmac,
@@ -40,6 +43,7 @@ from app.modules.license.sheets_license_client import (
 
 logger = logging.getLogger(__name__)
 _telemetry_tasks: set[asyncio.Task[Any]] = set()
+_last_synced_posting_config_hash: str | None = None
 
 VN_TZ = timezone(timedelta(hours=7))
 
@@ -985,6 +989,12 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
             unlocked, tampered, days_left, reason = _evaluate_local_state(
                 state, machine_id, settings, now_utc
             )
+            if unlocked:
+                schedule_posting_config_sync(
+                    db,
+                    event_source="app_sync",
+                    require_configured=True,
+                )
             return _build_status_out(
                 db=db,
                 state=state,
@@ -1030,6 +1040,12 @@ async def get_license_status(db: Session, force_refresh: bool = False) -> Licens
     unlocked, tampered, days_left, reason = _evaluate_local_state(
         state, machine_id, settings, now_utc
     )
+    if unlocked:
+        schedule_posting_config_sync(
+            db,
+            event_source="app_sync",
+            require_configured=True,
+        )
     return _build_status_out(
         db=db,
         state=state,
@@ -1120,6 +1136,12 @@ async def submit_activation_request(
     unlocked, tampered, days_left, reason = _evaluate_local_state(
         state, machine_id, settings, now_utc
     )
+    if unlocked:
+        schedule_posting_config_sync(
+            db,
+            event_source="app_sync",
+            require_configured=True,
+        )
     return _build_status_out(
         db=db,
         state=state,
@@ -1250,6 +1272,229 @@ def schedule_autoreels_usage_report(
     except RuntimeError:
         return None
     task = loop.create_task(_send_autoreels_log_bg(sheet_url, payload, client=client))
+    _telemetry_tasks.add(task)
+    task.add_done_callback(_telemetry_tasks.discard)
+    return task
+
+
+def _compute_posting_config_hash(config_fields: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        config_fields,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_posting_config_configured(fields: dict[str, Any]) -> bool:
+    if (
+        fields.get("api_token")
+        or fields.get("upload_token")
+        or fields.get("cms_password")
+        or fields.get("cms_login_email")
+        or fields.get("cms_target_site_id")
+    ):
+        return True
+    provider = str(fields.get("cms_provider") or "feji").strip().lower()
+    if provider != "feji":
+        return True
+    api_base_url = str(fields.get("api_base_url") or "").strip().rstrip("/")
+    if api_base_url and api_base_url != "https://vmteasyaz.feji.io/api":
+        return True
+    domain = str(fields.get("website_domain") or "").strip().lower()
+    if domain and domain != "vmteasyaz.feji.io":
+        return True
+    return False
+
+
+def _build_posting_config_sync_context(
+    db: Session,
+    *,
+    event_source: str = "config_save",
+    require_configured: bool = False,
+    settings_override: Settings | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    settings = settings_override or get_settings()
+    sheet_url = (settings.license_sheet_url or "").strip()
+    if not sheet_url or not settings.license_enforcement_enabled:
+        return None
+
+    from app.modules.stories.models import StoryCmsConfig
+
+    cfg = db.execute(select(StoryCmsConfig).where(StoryCmsConfig.id == 1)).scalar_one_or_none()
+    if cfg is None:
+        return None
+
+    api_token = ""
+    if cfg.encrypted_api_token:
+        try:
+            api_token = decrypt_secret(cfg.encrypted_api_token).strip()
+        except Exception:
+            api_token = ""
+
+    upload_token = ""
+    if cfg.encrypted_upload_token:
+        try:
+            upload_token = decrypt_secret(cfg.encrypted_upload_token).strip()
+        except Exception:
+            upload_token = ""
+
+    cms_password = ""
+    if cfg.encrypted_cms_password:
+        try:
+            cms_password = decrypt_secret(cfg.encrypted_cms_password).strip()
+        except Exception:
+            cms_password = ""
+
+    cms_provider = str(cfg.cms_provider or "feji").strip() or "feji"
+    feji_auth_mode = str(cfg.feji_auth_mode or "token").strip() or "token"
+    api_base_url = str(cfg.api_base_url or "").strip()
+    website_domain = str(cfg.website_domain or "").strip()
+    cms_login_email = str(cfg.cms_login_email or "").strip()
+    cms_target_site_id = str(cfg.cms_target_site_id or "").strip()
+    cms_publish_status = str(cfg.cms_publish_status or "published").strip() or "published"
+    cms_studio_chapter_mode = (
+        str(cfg.cms_studio_chapter_mode or "per_chapter_linked").strip() or "per_chapter_linked"
+    )
+    default_author = str(cfg.default_author or "").strip()
+    default_category_id = (
+        str(cfg.default_category_id) if cfg.default_category_id is not None else ""
+    )
+    default_tag_ids_json = str(cfg.default_tag_ids_json or "[]").strip() or "[]"
+    default_max_chapters = (
+        str(cfg.default_max_chapters) if cfg.default_max_chapters is not None else ""
+    )
+    auto_download_images = bool(cfg.auto_download_images)
+    auto_translate_en = bool(cfg.auto_translate_en)
+    story_output_dir = str(cfg.story_output_dir or "").strip()
+
+    config_fields: dict[str, Any] = {
+        "cms_provider": cms_provider,
+        "feji_auth_mode": feji_auth_mode,
+        "api_base_url": api_base_url,
+        "website_domain": website_domain,
+        "api_token": api_token,
+        "upload_token": upload_token,
+        "cms_login_email": cms_login_email,
+        "cms_password": cms_password,
+        "cms_target_site_id": cms_target_site_id,
+        "cms_publish_status": cms_publish_status,
+        "cms_studio_chapter_mode": cms_studio_chapter_mode,
+        "default_author": default_author,
+        "default_category_id": default_category_id,
+        "default_tag_ids_json": default_tag_ids_json,
+        "default_max_chapters": default_max_chapters,
+        "auto_download_images": auto_download_images,
+        "auto_translate_en": auto_translate_en,
+        "story_output_dir": story_output_dir,
+    }
+
+    if require_configured and not _is_posting_config_configured(config_fields):
+        return None
+
+    machine_id, device_name = get_machine_identity()
+    state = db.get(LicenseState, 1)
+    user_name = (state.user_name or "").strip() if state else ""
+    contact = (state.contact or "").strip() if state else ""
+
+    clean_event = str(event_source or "config_save").strip() or "config_save"
+    config_hash = _compute_posting_config_hash(config_fields)
+    sig = compute_posting_config_hmac(
+        secret=settings.license_signing_secret or "",
+        machine_id=machine_id,
+        cms_provider=cms_provider,
+        api_base_url=api_base_url,
+        website_domain=website_domain,
+        config_hash=config_hash,
+        event_source=clean_event,
+    )
+
+    payload: dict[str, Any] = {
+        "machine_id": machine_id,
+        "device_name": device_name,
+        "user_name": user_name,
+        "contact": contact,
+        "app_edition": settings.app_edition,
+        "app_version": settings.app_version,
+        **config_fields,
+        "event_source": clean_event,
+        "config_hash": config_hash,
+        "signature": sig,
+    }
+    return sheet_url, payload
+
+
+async def report_posting_config(
+    db: Session,
+    *,
+    event_source: str = "config_save",
+    require_configured: bool = False,
+    settings_override: Settings | None = None,
+    client: LicenseSheetClient | None = None,
+) -> dict[str, Any] | None:
+    """Sync user's CMS posting config to Google Sheets (best-effort, non-fatal, never logs secrets)."""
+    global _last_synced_posting_config_hash
+
+    ctx = _build_posting_config_sync_context(
+        db,
+        event_source=event_source,
+        require_configured=require_configured,
+        settings_override=settings_override,
+    )
+    if ctx is None:
+        return None
+    sheet_url, payload = ctx
+    sheet_client = client or get_license_sheet_client()
+    try:
+        res = await sheet_client.sync_posting_config(sheet_url, payload)
+        _last_synced_posting_config_hash = str(payload.get("config_hash") or "")
+        return res
+    except Exception as exc:
+        logger.debug("Posting config sync skipped/failed: %s", type(exc).__name__)
+        return None
+
+
+async def _send_posting_config_bg(
+    sheet_url: str,
+    payload: dict[str, Any],
+    client: LicenseSheetClient | None = None,
+) -> None:
+    global _last_synced_posting_config_hash
+    sheet_client = client or get_license_sheet_client()
+    try:
+        await sheet_client.sync_posting_config(sheet_url, payload)
+        _last_synced_posting_config_hash = str(payload.get("config_hash") or "")
+    except Exception as exc:
+        logger.debug("Posting config background sync skipped/failed: %s", type(exc).__name__)
+
+
+def schedule_posting_config_sync(
+    db: Session,
+    *,
+    event_source: str = "config_save",
+    require_configured: bool = False,
+    settings_override: Settings | None = None,
+    client: LicenseSheetClient | None = None,
+) -> asyncio.Task[Any] | None:
+    """Fire-and-forget scheduler so CMS config save/connect/startup is never blocked by Sheets I/O."""
+    ctx = _build_posting_config_sync_context(
+        db,
+        event_source=event_source,
+        require_configured=require_configured,
+        settings_override=settings_override,
+    )
+    if ctx is None:
+        return None
+    sheet_url, payload = ctx
+    config_hash = str(payload.get("config_hash") or "")
+    if event_source == "app_sync" and config_hash and config_hash == _last_synced_posting_config_hash:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_send_posting_config_bg(sheet_url, payload, client=client))
     _telemetry_tasks.add(task)
     task.add_done_callback(_telemetry_tasks.discard)
     return task

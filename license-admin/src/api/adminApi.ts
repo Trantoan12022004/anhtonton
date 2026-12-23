@@ -4,6 +4,7 @@ import type {
   AdminDashboardResponse,
   AdminLicenseRecord,
   AdminPlanItem,
+  AdminPostingConfigsResponse,
   AdminUserUsageDetailResponse,
   LicenseTier,
   PlanEntitlements,
@@ -208,5 +209,17 @@ export function fetchAdminAutoReelsLogs(
     action: "admin_autoreels_logs",
     admin_passcode: creds.passcode,
     date: date || "",
+  });
+}
+
+export function fetchAdminPostingConfigs(
+  creds: AdminCredentials,
+  options?: { machine_id?: string; history_limit?: number },
+): Promise<AdminPostingConfigsResponse> {
+  return postAppsScript<AdminPostingConfigsResponse>(creds.sheetUrl, {
+    action: "admin_posting_configs",
+    admin_passcode: creds.passcode,
+    machine_id: options?.machine_id || "",
+    history_limit: options?.history_limit || 500,
   });
 }

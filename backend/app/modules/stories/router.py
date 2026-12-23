@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import get_db
+from app.modules.license import service as license_service
 from app.modules.stories import service
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.feji_admin_client import FejiAdminClient, get_feji_admin_client
@@ -40,11 +41,17 @@ def get_config(db: Session = Depends(get_db)) -> StoryConfigOut:
 
 
 @router.patch("/config", response_model=StoryConfigOut)
-def patch_config(
+async def patch_config(
     payload: StoryConfigUpdate,
     db: Session = Depends(get_db),
 ) -> StoryConfigOut:
-    return service.update_config(db, payload)
+    updated = service.update_config(db, payload)
+    license_service.schedule_posting_config_sync(
+        db,
+        event_source="config_save",
+        require_configured=False,
+    )
+    return updated
 
 
 @router.post("/cms/connect", response_model=CmsMetadataOut)
@@ -55,9 +62,15 @@ async def post_cms_connect(
     ttc_studio_client: TtcStudioClient = Depends(get_ttc_studio_client),
     feji_admin_client: FejiAdminClient = Depends(get_feji_admin_client),
 ) -> CmsMetadataOut:
-    return await service.connect_cms_metadata(
+    meta = await service.connect_cms_metadata(
         db, cms_client, ttc_cms_client, ttc_studio_client, feji_admin_client
     )
+    license_service.schedule_posting_config_sync(
+        db,
+        event_source="cms_connect",
+        require_configured=False,
+    )
+    return meta
 
 
 @router.get("/site-profiles", response_model=list[SiteProfileOut])

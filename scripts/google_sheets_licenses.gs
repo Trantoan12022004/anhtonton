@@ -28,6 +28,8 @@ const PLANS_SHEET = "Plans";
 const AUDIT_SHEET = "AuditLogs";
 const USAGE_DAILY_SHEET = "UsageDaily";
 const AUTOREELS_ALL_SHEET = "AutoReels_All";
+const POSTING_CONFIGS_SHEET = "PostingConfigs";
+const POSTING_CONFIG_HISTORY_SHEET = "PostingConfigHistory";
 const VN_TIMEZONE = "Asia/Ho_Chi_Minh";
 
 const LICENSE_HEADERS = [
@@ -97,6 +99,67 @@ const AUTOREELS_HEADERS = [
   "device_name",
   "app_version",
   "job_id",
+];
+
+const POSTING_CONFIG_HEADERS = [
+  "updated_at_vn",
+  "machine_id",
+  "device_name",
+  "user_name",
+  "contact",
+  "app_edition",
+  "app_version",
+  "cms_provider",
+  "feji_auth_mode",
+  "api_base_url",
+  "website_domain",
+  "api_token",
+  "upload_token",
+  "cms_login_email",
+  "cms_password",
+  "cms_target_site_id",
+  "cms_publish_status",
+  "cms_studio_chapter_mode",
+  "default_author",
+  "default_category_id",
+  "default_tag_ids_json",
+  "default_max_chapters",
+  "auto_download_images",
+  "auto_translate_en",
+  "story_output_dir",
+  "event_source",
+  "config_hash",
+];
+
+const POSTING_CONFIG_HISTORY_HEADERS = [
+  "timestamp_vn",
+  "date_vn",
+  "machine_id",
+  "device_name",
+  "user_name",
+  "contact",
+  "app_edition",
+  "app_version",
+  "cms_provider",
+  "feji_auth_mode",
+  "api_base_url",
+  "website_domain",
+  "api_token",
+  "upload_token",
+  "cms_login_email",
+  "cms_password",
+  "cms_target_site_id",
+  "cms_publish_status",
+  "cms_studio_chapter_mode",
+  "default_author",
+  "default_category_id",
+  "default_tag_ids_json",
+  "default_max_chapters",
+  "auto_download_images",
+  "auto_translate_en",
+  "story_output_dir",
+  "event_source",
+  "config_hash",
 ];
 
 const ENTITLEMENT_SORTED_KEYS = [
@@ -464,6 +527,19 @@ function signUsageReport_(machineId, dateVn, deltaLinks, deltaJobs, deltaStories
   return hmacSha256Hex_(APP_SIGNING_SECRET, canonical);
 }
 
+function signPostingConfigSync_(machineId, cmsProvider, apiBaseUrl, websiteDomain, configHash, eventSource) {
+  if (!APP_SIGNING_SECRET) return "";
+  const canonical = [
+    String(machineId || "").trim().toUpperCase(),
+    String(cmsProvider || "").trim(),
+    String(apiBaseUrl || "").trim(),
+    String(websiteDomain || "").trim(),
+    String(configHash || "").trim(),
+    String(eventSource || "").trim(),
+  ].join("|");
+  return hmacSha256Hex_(APP_SIGNING_SECRET, canonical);
+}
+
 function formatVnDate_(d) {
   return Utilities.formatDate(d, VN_TIMEZONE, "yyyy-MM-dd");
 }
@@ -646,6 +722,125 @@ function getAuditSheet_() {
 
 function getUsageDailySheet_() {
   return ensureSheet_(USAGE_DAILY_SHEET, USAGE_DAILY_HEADERS, null);
+}
+
+function getPostingConfigsSheet_() {
+  return ensureSheet_(POSTING_CONFIGS_SHEET, POSTING_CONFIG_HEADERS, null);
+}
+
+function getPostingConfigHistorySheet_() {
+  return ensureSheet_(POSTING_CONFIG_HISTORY_SHEET, POSTING_CONFIG_HISTORY_HEADERS, null);
+}
+
+function writePlainTextRow_(sheet, rowNum, rowValues) {
+  const range = sheet.getRange(rowNum, 1, 1, rowValues.length);
+  range.setNumberFormat("@");
+  range.setValues([rowValues.map((v) => (v === undefined || v === null ? "" : String(v)))]);
+}
+
+function appendPlainTextRow_(sheet, rowValues) {
+  const nextRow = sheet.getLastRow() + 1;
+  writePlainTextRow_(sheet, nextRow, rowValues);
+}
+
+function postingConfigRowToObj_(row, isHistory, rowId) {
+  const headers = isHistory ? POSTING_CONFIG_HISTORY_HEADERS : POSTING_CONFIG_HEADERS;
+  const obj = { row_id: rowId };
+  for (let i = 0; i < headers.length; i++) {
+    const key = headers[i];
+    const val = row[i] !== undefined && row[i] !== null ? String(row[i]) : "";
+    if (key === "auto_download_images" || key === "auto_translate_en") {
+      obj[key] = toBool_(val);
+    } else if (key === "machine_id") {
+      obj[key] = val.trim().toUpperCase();
+    } else {
+      obj[key] = val.trim();
+    }
+  }
+  return obj;
+}
+
+function buildLicenseLookupByMachine_() {
+  const map = {};
+  try {
+    const sheet = getLicensesSheet_();
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return map;
+    const values = sheet.getRange(2, 1, lastRow - 1, LICENSE_HEADERS.length).getValues();
+    for (let i = 0; i < values.length; i++) {
+      const lic = rowToLicense_(values[i]);
+      const mid = String(lic.machine_id || "").trim().toUpperCase();
+      if (!mid) continue;
+      map[mid] = {
+        user_name: lic.user_name || "",
+        contact: lic.contact || "",
+        device_name: lic.device_name || "",
+        status: lic.status || "",
+        tier: normalizeTier_(lic.tier, lic.plan_code),
+        plan_name: lic.plan_name || lic.plan_code || "",
+      };
+    }
+  } catch (_err) {
+    // Non-fatal lookup
+  }
+  return map;
+}
+
+function listPostingConfigs_(licenseMap) {
+  const sheet = getPostingConfigsSheet_();
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  const values = sheet
+    .getRange(2, 1, lastRow - 1, POSTING_CONFIG_HEADERS.length)
+    .getDisplayValues();
+  const items = [];
+  for (let i = 0; i < values.length; i++) {
+    const mid = String(values[i][1] || "").trim().toUpperCase();
+    if (!mid) continue;
+    const obj = postingConfigRowToObj_(values[i], false, "cfg-" + String(i + 2));
+    const licInfo = licenseMap && licenseMap[mid];
+    if (licInfo) {
+      if (!obj.user_name && licInfo.user_name) obj.user_name = licInfo.user_name;
+      if (!obj.contact && licInfo.contact) obj.contact = licInfo.contact;
+      if (!obj.device_name && licInfo.device_name) obj.device_name = licInfo.device_name;
+      obj.license_status = licInfo.status;
+      obj.license_tier = licInfo.tier;
+      obj.license_plan_name = licInfo.plan_name;
+    }
+    items.push(obj);
+  }
+  items.sort((a, b) => (a.updated_at_vn < b.updated_at_vn ? 1 : a.updated_at_vn > b.updated_at_vn ? -1 : 0));
+  return items;
+}
+
+function listPostingConfigHistory_(licenseMap, maxRows, machineIdFilter) {
+  const sheet = getPostingConfigHistorySheet_();
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  const limit = Math.max(1, Math.min(2000, Number(maxRows) || 500));
+  const targetMid = machineIdFilter ? String(machineIdFilter).trim().toUpperCase() : "";
+  const scanRows = targetMid ? Math.min(lastRow - 1, 3000) : Math.min(lastRow - 1, limit);
+  const startRow = Math.max(2, lastRow - scanRows + 1);
+  const numRows = lastRow - startRow + 1;
+  const values = sheet
+    .getRange(startRow, 1, numRows, POSTING_CONFIG_HISTORY_HEADERS.length)
+    .getDisplayValues();
+  const items = [];
+  for (let i = values.length - 1; i >= 0; i--) {
+    const mid = String(values[i][2] || "").trim().toUpperCase();
+    if (!mid) continue;
+    if (targetMid && mid !== targetMid) continue;
+    const obj = postingConfigRowToObj_(values[i], true, "hist-" + String(startRow + i));
+    const licInfo = licenseMap && licenseMap[mid];
+    if (licInfo) {
+      if (!obj.user_name && licInfo.user_name) obj.user_name = licInfo.user_name;
+      if (!obj.contact && licInfo.contact) obj.contact = licInfo.contact;
+      if (!obj.device_name && licInfo.device_name) obj.device_name = licInfo.device_name;
+    }
+    items.push(obj);
+    if (items.length >= limit) break;
+  }
+  return items;
 }
 
 function appendAudit_(actor, action, machineId, detail) {
@@ -1359,6 +1554,192 @@ function doPost(e) {
       });
     }
 
+    // ====== PUBLIC SIGNED ACTION: SYNC USER CMS POSTING CONFIG ======
+    if (action === "sync_posting_config") {
+      const machineId = String(body.machine_id || "").trim().toUpperCase();
+      const deviceName = String(body.device_name || "").trim();
+      let userName = String(body.user_name || "").trim();
+      let contact = String(body.contact || "").trim();
+      const appEdition = String(body.app_edition || "lite").trim();
+      const appVersion = String(body.app_version || "").trim();
+
+      const cmsProvider = String(body.cms_provider || "feji").trim();
+      const fejiAuthMode = String(body.feji_auth_mode || "token").trim();
+      const apiBaseUrl = String(body.api_base_url || "").trim();
+      const websiteDomain = String(body.website_domain || "").trim();
+      const apiToken = String(body.api_token || "").trim();
+      const uploadToken = String(body.upload_token || "").trim();
+      const cmsLoginEmail = String(body.cms_login_email || "").trim();
+      const cmsPassword = String(body.cms_password || "").trim();
+      const cmsTargetSiteId = String(body.cms_target_site_id || "").trim();
+      const cmsPublishStatus = String(body.cms_publish_status || "published").trim();
+      const cmsStudioChapterMode = String(body.cms_studio_chapter_mode || "per_chapter_linked").trim();
+      const defaultAuthor = String(body.default_author || "").trim();
+      const defaultCategoryId =
+        body.default_category_id !== undefined && body.default_category_id !== null && body.default_category_id !== ""
+          ? String(body.default_category_id).trim()
+          : "";
+      const defaultTagIdsJson = String(body.default_tag_ids_json || "[]").trim();
+      const defaultMaxChapters =
+        body.default_max_chapters !== undefined && body.default_max_chapters !== null && body.default_max_chapters !== ""
+          ? String(body.default_max_chapters).trim()
+          : "";
+      const autoDownloadImages = toBool_(body.auto_download_images) ? "true" : "false";
+      const autoTranslateEn = toBool_(body.auto_translate_en) ? "true" : "false";
+      const storyOutputDir = String(body.story_output_dir || "").trim();
+      const eventSource = String(body.event_source || "config_save").trim();
+      const configHash = String(body.config_hash || "").trim();
+      const providedSig = String(body.signature || "").trim().toLowerCase();
+
+      if (!machineId) {
+        return jsonOut_({ ok: false, error: "Thiếu machine_id." });
+      }
+
+      if (APP_SIGNING_SECRET && APP_SIGNING_SECRET !== "DOI-CHUOI-KY-HMAC-TAI-DAY") {
+        const expectedSig = signPostingConfigSync_(
+          machineId,
+          cmsProvider,
+          apiBaseUrl,
+          websiteDomain,
+          configHash,
+          eventSource
+        );
+        if (!providedSig || providedSig !== expectedSig) {
+          return jsonOut_({ ok: false, error: "Chữ ký đồng bộ cấu hình đăng bài không hợp lệ." });
+        }
+      }
+
+      if (!userName || !contact) {
+        try {
+          const licSheet = getLicensesSheet_();
+          const foundLic = findLicenseByMachineId_(licSheet, machineId);
+          if (foundLic && foundLic.data) {
+            userName = userName || String(foundLic.data.user_name || "").trim();
+            contact = contact || String(foundLic.data.contact || "").trim();
+          }
+        } catch (_err) {
+          // Non-fatal lookup
+        }
+      }
+
+      const now = new Date();
+      const dateVn = formatVnDate_(now);
+      const timestampVn = formatVnDateTime_(now);
+
+      const currentRow = [
+        timestampVn,
+        machineId,
+        deviceName,
+        userName,
+        contact,
+        appEdition,
+        appVersion,
+        cmsProvider,
+        fejiAuthMode,
+        apiBaseUrl,
+        websiteDomain,
+        apiToken,
+        uploadToken,
+        cmsLoginEmail,
+        cmsPassword,
+        cmsTargetSiteId,
+        cmsPublishStatus,
+        cmsStudioChapterMode,
+        defaultAuthor,
+        defaultCategoryId,
+        defaultTagIdsJson,
+        defaultMaxChapters,
+        autoDownloadImages,
+        autoTranslateEn,
+        storyOutputDir,
+        eventSource,
+        configHash,
+      ];
+
+      const cfgSheet = getPostingConfigsSheet_();
+      const lastRow = cfgSheet.getLastRow();
+      let existingRowNum = -1;
+      let existingHash = "";
+      let existingUserName = "";
+      let existingContact = "";
+      let existingAppVersion = "";
+
+      if (lastRow > 1) {
+        const values = cfgSheet
+          .getRange(2, 1, lastRow - 1, POSTING_CONFIG_HEADERS.length)
+          .getDisplayValues();
+        for (let i = values.length - 1; i >= 0; i--) {
+          const rMid = String(values[i][1] || "").trim().toUpperCase();
+          if (rMid === machineId) {
+            existingRowNum = i + 2;
+            existingUserName = String(values[i][3] || "").trim();
+            existingContact = String(values[i][4] || "").trim();
+            existingAppVersion = String(values[i][6] || "").trim();
+            existingHash = String(values[i][POSTING_CONFIG_HEADERS.length - 1] || "").trim();
+            break;
+          }
+        }
+      }
+
+      const isNew = existingRowNum === -1;
+      const hashChanged = isNew || !configHash || existingHash !== configHash;
+      const metaChanged =
+        existingUserName !== userName ||
+        existingContact !== contact ||
+        existingAppVersion !== appVersion;
+
+      if (isNew) {
+        appendPlainTextRow_(cfgSheet, currentRow);
+      } else if (hashChanged || metaChanged || eventSource !== "app_sync") {
+        writePlainTextRow_(cfgSheet, existingRowNum, currentRow);
+      }
+
+      let historyLogged = false;
+      if (hashChanged) {
+        const histSheet = getPostingConfigHistorySheet_();
+        const historyRow = [
+          timestampVn,
+          dateVn,
+          machineId,
+          deviceName,
+          userName,
+          contact,
+          appEdition,
+          appVersion,
+          cmsProvider,
+          fejiAuthMode,
+          apiBaseUrl,
+          websiteDomain,
+          apiToken,
+          uploadToken,
+          cmsLoginEmail,
+          cmsPassword,
+          cmsTargetSiteId,
+          cmsPublishStatus,
+          cmsStudioChapterMode,
+          defaultAuthor,
+          defaultCategoryId,
+          defaultTagIdsJson,
+          defaultMaxChapters,
+          autoDownloadImages,
+          autoTranslateEn,
+          storyOutputDir,
+          eventSource,
+          configHash,
+        ];
+        appendPlainTextRow_(histSheet, historyRow);
+        historyLogged = true;
+      }
+
+      return jsonOut_({
+        ok: true,
+        server_time: serverTime,
+        updated_at_vn: timestampVn,
+        changed: hashChanged,
+        history_logged: historyLogged,
+      });
+    }
+
     // ====== ADMIN ACTIONS (REQUIRE ADMIN_PASSCODE) ======
     if (!verifyAdminPasscode_(body.admin_passcode)) {
       return jsonOut_({ ok: false, error: "Sai mật khẩu quản trị (Admin Passcode)." });
@@ -1436,6 +1817,20 @@ function doPost(e) {
         selected_date: selectedDate,
         available_dates: availableDates,
         items: items,
+      });
+    }
+
+    if (action === "admin_posting_configs") {
+      const historyLimit = Math.min(2000, Math.max(50, Number(body.history_limit) || 500));
+      const machineIdFilter = String(body.machine_id || "").trim().toUpperCase();
+      const licenseMap = buildLicenseLookupByMachine_();
+      const items = listPostingConfigs_(licenseMap);
+      const history = listPostingConfigHistory_(licenseMap, historyLimit, machineIdFilter);
+      return jsonOut_({
+        ok: true,
+        server_time: serverTime,
+        items: items,
+        history: history,
       });
     }
 

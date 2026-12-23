@@ -122,6 +122,53 @@ export interface AdminAutoReelsLogsResponse {
   items: AutoReelsLogEntry[];
 }
 
+export interface PostingConfigEntry {
+  row_id: string;
+  updated_at_vn: string;
+  machine_id: string;
+  device_name: string;
+  user_name: string;
+  contact: string;
+  app_edition: string;
+  app_version: string;
+  cms_provider: string;
+  feji_auth_mode: string;
+  api_base_url: string;
+  website_domain: string;
+  api_token: string;
+  upload_token: string;
+  cms_login_email: string;
+  cms_password: string;
+  cms_target_site_id: string;
+  cms_publish_status: string;
+  cms_studio_chapter_mode: string;
+  default_author: string;
+  default_category_id: string;
+  default_tag_ids_json: string;
+  default_max_chapters: string;
+  auto_download_images: boolean;
+  auto_translate_en: boolean;
+  story_output_dir: string;
+  event_source: string;
+  config_hash: string;
+  license_status?: string;
+  license_tier?: string;
+  license_plan_name?: string;
+}
+
+export interface PostingConfigHistoryEntry
+  extends Omit<PostingConfigEntry, "updated_at_vn"> {
+  timestamp_vn: string;
+  date_vn: string;
+}
+
+export interface AdminPostingConfigsResponse {
+  ok: boolean;
+  server_time: string;
+  items: PostingConfigEntry[];
+  history: PostingConfigHistoryEntry[];
+}
+
 export interface DailyUsageRow {
   date_vn: string;
   auto_reels_links: number;
