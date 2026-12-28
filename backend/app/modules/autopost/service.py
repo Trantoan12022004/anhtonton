@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable, Literal
 import unicodedata
 from fastapi import HTTPException, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.core.config import get_settings
@@ -1900,17 +1900,54 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
                 and cid not in active_content_map
             ]
         else:
+            ci_stmt = select(ContentItem).where(
+                ContentItem.status == "ready",
+                ContentItem.owner_page_id.is_(None),
+            )
+            if payload.content_project_id and payload.content_project_id != "all":
+                proj_clean = str(payload.content_project_id).strip().lower()
+                if proj_clean in ("unassigned", "none", "null", "0"):
+                    ci_stmt = ci_stmt.where(ContentItem.project_id.is_(None))
+                elif proj_clean.isdigit():
+                    ci_stmt = ci_stmt.where(ContentItem.project_id == int(proj_clean))
+            if payload.content_origin_mode and payload.content_origin_mode != "all":
+                ci_stmt = ci_stmt.where(ContentItem.origin_mode == payload.content_origin_mode)
+            if payload.content_preset_name and payload.content_preset_name != "all":
+                ci_stmt = ci_stmt.where(ContentItem.preset_name == payload.content_preset_name)
+            if payload.content_batch_id and payload.content_batch_id != "all":
+                ci_stmt = ci_stmt.where(ContentItem.batch_id == payload.content_batch_id)
+            if payload.content_search and payload.content_search.strip():
+                needle = f"%{payload.content_search.strip()}%"
+                ci_stmt = ci_stmt.where(
+                    or_(
+                        ContentItem.title.ilike(needle),
+                        ContentItem.caption.ilike(needle),
+                        ContentItem.first_chapter_url.ilike(needle),
+                        ContentItem.preset_name.ilike(needle),
+                        ContentItem.video_path.ilike(needle),
+                        ContentItem.batch_id.ilike(needle),
+                    )
+                )
+
+            pick_strategy = (payload.content_pick_strategy or "order_asc").strip().lower()
+            if pick_strategy == "newest":
+                ci_stmt = ci_stmt.order_by(ContentItem.created_at.desc(), ContentItem.id.desc())
+            elif pick_strategy == "oldest":
+                ci_stmt = ci_stmt.order_by(ContentItem.created_at.asc(), ContentItem.id.asc())
+            else:
+                ci_stmt = ci_stmt.order_by(
+                    ContentItem.sort_order.asc(),
+                    ContentItem.created_at.asc(),
+                    ContentItem.id.asc(),
+                )
+
             available_items = [
                 ci
-                for ci in db.execute(
-                    select(ContentItem)
-                    .where(ContentItem.status == "ready", ContentItem.owner_page_id.is_(None))
-                    .order_by(ContentItem.created_at.asc(), ContentItem.id.asc())
-                )
-                .scalars()
-                .all()
+                for ci in db.execute(ci_stmt).scalars().all()
                 if ci.id not in active_content_map
             ]
+            if pick_strategy == "random" and len(available_items) > 1:
+                random.shuffle(available_items)
 
         # Pair eligible pages first so blocked pages don't waste ready videos!
         ordered_pages = [pages_by_id[pid] for pid in target_page_ids if pid in pages_by_id]

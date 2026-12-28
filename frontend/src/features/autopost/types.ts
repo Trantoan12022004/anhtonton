@@ -3,6 +3,7 @@ export type RepostSortMode = "top_views" | "latest";
 export type RepostSourceKind = "fb_reel" | "autopost_history" | "content_warehouse";
 export type CommentMode = "after_all" | "immediate";
 export type TokenDistributionMode = "round_robin" | "priority_failover" | "daily_single_token";
+export type ContentPickStrategy = "order_asc" | "newest" | "oldest" | "random";
 export type AvatarCropMode = "square_center" | "original_frame";
 export type CampaignStatus =
   | "scheduled"
@@ -253,6 +254,12 @@ export interface AutoPostPreviewPayload {
   page_ids?: number[];
   page_group_ids?: number[];
   content_item_ids?: number[];
+  content_project_id?: string | null;
+  content_origin_mode?: string | null;
+  content_preset_name?: string | null;
+  content_batch_id?: string | null;
+  content_search?: string | null;
+  content_pick_strategy?: ContentPickStrategy;
   explicit_pairs?: AutoPostPairInput[];
   comment_enabled?: boolean;
   comment_prefix?: string;

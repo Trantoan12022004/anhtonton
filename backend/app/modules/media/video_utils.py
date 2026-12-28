@@ -1,12 +1,15 @@
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
 import subprocess
+import threading
 from typing import Any
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
@@ -35,6 +38,19 @@ class VideoMetadata:
 
 
 _probe_cache: dict[tuple[str, int, int], VideoMetadata] = {}
+_probe_cache_lock = threading.Lock()
+_disk_cache_loaded_path: Path | None = None
+_disk_cache_entries: dict[str, dict[str, Any]] = {}
+_MAX_DISK_CACHE_ENTRIES = 20000
+
+_bg_probe_executor: ThreadPoolExecutor | None = None
+_bg_probe_lock = threading.Lock()
+_bg_probe_inflight: set[str] = set()
+
+_THUMB_SEMAPHORE = threading.BoundedSemaphore(3)
+_thumb_locks_guard = threading.Lock()
+_thumb_file_locks: dict[str, threading.Lock] = {}
+
 _WIN_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DURATION_HMS_RE = re.compile(r"(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)")
 _FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+:\d{1,2}:\d{1,2}(?:\.\d+)?)")
@@ -190,19 +206,227 @@ def _probe_via_ffmpeg_fallback(video_path: Path, ffmpeg_path: str, meta: VideoMe
                     pass
 
 
+def _default_probe_cache_file(cache_dir: Path | None = None) -> Path | None:
+    try:
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            return cache_dir / "video_probe_cache.json"
+        from app.core.config import get_settings
+
+        thumbs = get_settings().resolved_thumbs_dir
+        return thumbs / "video_probe_cache.json"
+    except Exception:
+        return None
+
+
+def _disk_key(resolved_path: str, mtime_ns: int, size: int) -> str:
+    return f"{resolved_path}|{mtime_ns}|{size}"
+
+
+def _ensure_disk_cache_loaded(cache_file: Path | None) -> None:
+    global _disk_cache_loaded_path, _disk_cache_entries
+    if cache_file is None:
+        return
+    if _disk_cache_loaded_path == cache_file:
+        return
+    entries: dict[str, dict[str, Any]] = {}
+    if cache_file.is_file():
+        try:
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                entries = {
+                    str(k): v for k, v in raw.items() if isinstance(v, dict)
+                }
+        except (OSError, json.JSONDecodeError, ValueError):
+            entries = {}
+    _disk_cache_entries = entries
+    _disk_cache_loaded_path = cache_file
+
+
+def _flush_disk_cache_locked(cache_file: Path | None) -> None:
+    if cache_file is None:
+        return
+    try:
+        if len(_disk_cache_entries) > _MAX_DISK_CACHE_ENTRIES:
+            excess = len(_disk_cache_entries) - _MAX_DISK_CACHE_ENTRIES
+            for old_key in list(_disk_cache_entries.keys())[:excess]:
+                _disk_cache_entries.pop(old_key, None)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(f".{secrets.token_hex(4)}.tmp")
+        tmp.write_text(
+            json.dumps(_disk_cache_entries, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_file)
+    except OSError:
+        pass
+
+
+def _meta_from_dict(data: dict[str, Any], size_bytes: int) -> VideoMetadata:
+    return VideoMetadata(
+        duration_seconds=data.get("duration_seconds"),
+        width=data.get("width"),
+        height=data.get("height"),
+        aspect_ratio=data.get("aspect_ratio"),
+        fps=data.get("fps"),
+        codec=data.get("codec"),
+        size_bytes=size_bytes,
+    )
+
+
+def get_cached_video_metadata(
+    video_path: Path,
+    *,
+    cache_dir: Path | None = None,
+) -> VideoMetadata | None:
+    """Fast non-blocking lookup from RAM / persistent disk cache. Never spawns subprocess."""
+    try:
+        resolved = str(video_path.resolve())
+        st = video_path.stat()
+    except OSError:
+        return None
+
+    ram_key = (resolved, st.st_mtime_ns, st.st_size)
+    cache_file = _default_probe_cache_file(cache_dir)
+    with _probe_cache_lock:
+        cached = _probe_cache.get(ram_key)
+        if cached is not None:
+            return cached
+        _ensure_disk_cache_loaded(cache_file)
+        d_entry = _disk_cache_entries.get(_disk_key(resolved, st.st_mtime_ns, st.st_size))
+        if d_entry is not None:
+            meta = _meta_from_dict(d_entry, st.st_size)
+            _probe_cache[ram_key] = meta
+            return meta
+    return None
+
+
+def _store_cached_video_metadata(
+    resolved_path: str,
+    mtime_ns: int,
+    size: int,
+    meta: VideoMetadata,
+    *,
+    cache_dir: Path | None = None,
+) -> None:
+    ram_key = (resolved_path, mtime_ns, size)
+    cache_file = _default_probe_cache_file(cache_dir)
+    with _probe_cache_lock:
+        _probe_cache[ram_key] = meta
+        _ensure_disk_cache_loaded(cache_file)
+        _disk_cache_entries[_disk_key(resolved_path, mtime_ns, size)] = asdict(meta)
+        _flush_disk_cache_locked(cache_file)
+
+
+def schedule_background_probe(
+    paths: list[Path],
+    ffprobe_path: str = "ffprobe",
+    *,
+    ffmpeg_path: str | None = None,
+    cache_dir: Path | None = None,
+) -> None:
+    """Warm up persistent metadata cache in background without blocking HTTP list responses."""
+    global _bg_probe_executor
+    if not paths:
+        return
+    to_run: list[Path] = []
+    with _bg_probe_lock:
+        if _bg_probe_executor is None:
+            _bg_probe_executor = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="video-probe"
+            )
+        for p in paths:
+            try:
+                key = str(p.resolve())
+            except OSError:
+                continue
+            if key in _bg_probe_inflight:
+                continue
+            _bg_probe_inflight.add(key)
+            to_run.append(p)
+        executor = _bg_probe_executor
+
+    def _worker(target: Path) -> None:
+        key = ""
+        try:
+            key = str(target.resolve())
+            probe_video_metadata(
+                target,
+                ffprobe_path=ffprobe_path,
+                ffmpeg_path=ffmpeg_path,
+                cache_dir=cache_dir,
+            )
+        except Exception:
+            pass
+        finally:
+            if key:
+                with _bg_probe_lock:
+                    _bg_probe_inflight.discard(key)
+
+    for target_path in to_run:
+        try:
+            executor.submit(_worker, target_path)
+        except RuntimeError:
+            with _bg_probe_lock:
+                _bg_probe_inflight.discard(str(target_path))
+
+
+def evict_video_caches(
+    video_path: Path,
+    thumbs_dir: Path,
+    *,
+    cache_dir: Path | None = None,
+) -> bool:
+    """Remove cached thumbnail file (if present) and evict probe cache entries for this video path.
+
+    Call BEFORE deleting the physical video file so stat() can compute the exact thumbnail digest.
+    Returns True if a thumbnail file was deleted.
+    """
+    deleted_thumb = False
+    try:
+        resolved = str(video_path.resolve())
+    except OSError:
+        resolved = str(video_path)
+
+    if video_path.is_file():
+        try:
+            thumb_file = thumbnail_cache_path(video_path, thumbs_dir)
+            if thumb_file.is_file():
+                thumb_file.unlink()
+                deleted_thumb = True
+        except OSError:
+            pass
+
+    cache_file = _default_probe_cache_file(cache_dir)
+    prefix = f"{resolved}|"
+    with _probe_cache_lock:
+        for k in [rk for rk in _probe_cache if rk[0] == resolved]:
+            _probe_cache.pop(k, None)
+        _ensure_disk_cache_loaded(cache_file)
+        removed_any = False
+        for dk in [k for k in _disk_cache_entries if k.startswith(prefix)]:
+            _disk_cache_entries.pop(dk, None)
+            removed_any = True
+        if removed_any:
+            _flush_disk_cache_locked(cache_file)
+
+    return deleted_thumb
+
+
 def probe_video_metadata(
     video_path: Path,
     ffprobe_path: str = "ffprobe",
     *,
     ffmpeg_path: str | None = None,
+    cache_dir: Path | None = None,
 ) -> VideoMetadata:
     try:
+        resolved = str(video_path.resolve())
         st = video_path.stat()
     except OSError:
         return VideoMetadata()
 
-    cache_key = (str(video_path.resolve()), st.st_mtime_ns, st.st_size)
-    cached = _probe_cache.get(cache_key)
+    cached = get_cached_video_metadata(video_path, cache_dir=cache_dir)
     if cached is not None:
         return cached
 
@@ -297,8 +521,21 @@ def probe_video_metadata(
 
     # Only cache valid probe results so transient locks/timeouts never poison the cache
     if meta.duration_seconds is not None or meta.width is not None:
-        _probe_cache[cache_key] = meta
+        _store_cached_video_metadata(
+            resolved, st.st_mtime_ns, st.st_size, meta, cache_dir=cache_dir
+        )
     return meta
+
+
+def _get_thumb_lock(key: str) -> threading.Lock:
+    with _thumb_locks_guard:
+        lock = _thumb_file_locks.get(key)
+        if lock is None:
+            if len(_thumb_file_locks) > 4096:
+                _thumb_file_locks.clear()
+            lock = threading.Lock()
+            _thumb_file_locks[key] = lock
+        return lock
 
 
 def thumbnail_cache_path(video_path: Path, thumbs_dir: Path) -> Path:
@@ -321,36 +558,43 @@ def ensure_first_frame_thumbnail(
     if out_path.is_file() and out_path.stat().st_size > 0:
         return out_path
 
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg_path,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(video_path),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-                "-vf",
-                "scale='min(480,iw)':-2",
-                str(out_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-            check=False,
-            creationflags=_WIN_NO_WINDOW,
-        )
-        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+    file_lock = _get_thumb_lock(str(out_path))
+    with file_lock:
+        if out_path.is_file() and out_path.stat().st_size > 0:
             return out_path
-    except (FileNotFoundError, OSError, subprocess.SubprocessError):
-        pass
+        with _THUMB_SEMAPHORE:
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                return out_path
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg_path,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(video_path),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "3",
+                        "-vf",
+                        "scale='min(480,iw)':-2",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    check=False,
+                    creationflags=_WIN_NO_WINDOW,
+                )
+                if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    return out_path
+            except (FileNotFoundError, OSError, subprocess.SubprocessError):
+                pass
 
     return None
 

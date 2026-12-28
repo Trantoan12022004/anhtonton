@@ -7,6 +7,7 @@ RepostSortMode = Literal["top_views", "latest"]
 RepostSourceKind = Literal["fb_reel", "autopost_history", "content_warehouse"]
 CommentMode = Literal["after_all", "immediate"]
 TokenDistributionMode = Literal["round_robin", "priority_failover", "daily_single_token"]
+ContentPickStrategy = Literal["order_asc", "newest", "oldest", "random"]
 CampaignStatus = Literal[
     "scheduled", "queued", "running", "paused", "completed", "partial", "failed", "cancelled"
 ]
@@ -263,6 +264,12 @@ class AutoPostPreviewRequest(BaseModel):
     page_ids: list[int] = Field(default_factory=list)
     page_group_ids: list[int] = Field(default_factory=list)
     content_item_ids: list[int] = Field(default_factory=list)
+    content_project_id: str | None = None
+    content_origin_mode: str | None = None
+    content_preset_name: str | None = None
+    content_batch_id: str | None = None
+    content_search: str | None = None
+    content_pick_strategy: ContentPickStrategy = "order_asc"
     explicit_pairs: list[AutoPostPairInput] = Field(default_factory=list)
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)

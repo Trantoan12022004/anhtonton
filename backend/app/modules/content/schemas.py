@@ -84,12 +84,16 @@ class ContentBulkStatusRequest(BaseModel):
 class ContentBulkDeleteRequest(BaseModel):
     ids: list[int] = Field(..., min_length=1)
     delete_video_files: bool = False
+    delete_original_files: bool = False
+    cleanup_empty_sources: bool = False
 
 
 class ContentBulkDeleteMixedRequest(BaseModel):
     item_ids: list[int] = Field(default_factory=list)
     source_ids: list[int] = Field(default_factory=list)
     delete_video_files: bool = False
+    delete_original_files: bool = False
+    cleanup_empty_sources: bool = False
 
 
 class ContentBulkAssignProjectRequest(BaseModel):
@@ -105,6 +109,13 @@ class ContentReorderEntry(BaseModel):
 
 class ContentReorderRequest(BaseModel):
     entries: list[ContentReorderEntry] = Field(..., min_length=1)
+
+
+class ContentMoveOrderRequest(BaseModel):
+    kind: Literal["item", "source"]
+    id: int
+    direction: Literal["up", "down", "top", "bottom"]
+    project_id: str | None = None
 
 
 class ContentExportRequest(BaseModel):
@@ -211,12 +222,19 @@ class ContentListResponse(BaseModel):
     summary: ContentListSummary
     presets: list[str]
     batches: list[str]
+    total_filtered: int = 0
+    limit: int = 200
+    offset: int = 0
+    has_more: bool = False
     items: list[ContentItemOut]
 
 
 class ContentBulkActionResponse(BaseModel):
     affected_count: int
     deleted_files_count: int = 0
+    deleted_sources_count: int = 0
+    deleted_thumbs_count: int = 0
+    skipped_locked_count: int = 0
     failed_files: list[str] = Field(default_factory=list)
 
 
@@ -305,7 +323,45 @@ class ContentSourceListSummary(BaseModel):
 
 class ContentSourceListResponse(BaseModel):
     summary: ContentSourceListSummary
+    total_filtered: int = 0
+    limit: int = 200
+    offset: int = 0
+    has_more: bool = False
     sources: list[ContentSourceOut] = Field(default_factory=list)
+
+
+class UnifiedContentSummary(BaseModel):
+    total: int
+    ready_count: int
+    queued_count: int = 0
+    waiting_count: int = 0
+    used_count: int
+    archived_count: int
+    option1_count: int
+    option2_count: int
+    type2_count: int = 0
+    manual_count: int = 0
+
+
+class UnifiedContentEntryOut(BaseModel):
+    kind: Literal["item", "waiting_source"]
+    key: str
+    sort_order: int = 0
+    created_at: datetime
+    item: ContentItemOut | None = None
+    source: ContentSourceOut | None = None
+
+
+class UnifiedContentListResponse(BaseModel):
+    summary: UnifiedContentSummary
+    presets: list[str] = Field(default_factory=list)
+    batches: list[str] = Field(default_factory=list)
+    total_filtered: int = 0
+    page: int = 1
+    page_size: int = 48
+    total_pages: int = 1
+    has_more: bool = False
+    entries: list[UnifiedContentEntryOut] = Field(default_factory=list)
 
 
 class ContentSourceAttachResponse(BaseModel):

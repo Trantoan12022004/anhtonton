@@ -1,14 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
   CheckSquare,
-  Clapperboard,
   Clock,
   Eye,
-  Film,
   Layers,
   Link2Off,
   Loader2,
@@ -28,7 +26,6 @@ import {
   ManualPostButton,
 } from "../../analytics/components/ManualPostButton";
 import { formatCompactNumber } from "../../analytics/components/StatusBadge";
-import { fetchContentItems } from "../../content/api";
 import {
   createAutoPostCampaign,
   fetchAutoPostSettings,
@@ -36,6 +33,10 @@ import {
   previewAutoPostCampaign,
 } from "../api";
 import type { AutoPostPreviewResponse, CommentMode, TokenDistributionMode } from "../types";
+import {
+  ComposerContentPicker,
+  type ComposerContentFilterState,
+} from "./ComposerContentPicker";
 import { TokenDistributionModePicker } from "./TokenDistributionModePicker";
 
 interface AutoPostComposerPanelProps {
@@ -53,7 +54,17 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [selectedPageIds, setSelectedPageIds] = useState<number[]>([]);
   const [selectedContentIds, setSelectedContentIds] = useState<number[]>([]);
   const [pageSearch, setPageSearch] = useState("");
-  const [contentSearch, setContentSearch] = useState("");
+  const [contentFilter, setContentFilter] = useState<ComposerContentFilterState>({
+    pickMode: "auto_filter",
+    pickStrategy: "order_asc",
+    projectId: "all",
+    originMode: "all",
+    presetName: "all",
+    batchId: "all",
+    sortBy: "order_asc",
+    search: "",
+    onlyReady: true,
+  });
   const [onlyEligiblePages, setOnlyEligiblePages] = useState(false);
   const [selectedTokenId, setSelectedTokenId] = useState<number | null>(null);
   const [minViewsFilter, setMinViewsFilter] = useState<number>(0);
@@ -95,17 +106,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     queryFn: () => fetchAutoPostTargets(null, tokenDistributionMode),
   });
 
-  const contentQuery = useQuery({
-    queryKey: ["autopost-unassigned-content", contentSearch],
-    queryFn: () =>
-      fetchContentItems({
-        status: "ready,queued",
-        unassigned_only: true,
-        search: contentSearch || undefined,
-        limit: 200,
-      }),
-  });
-
   const pages = targetsQuery.data?.pages ?? [];
   const pageGroups = targetsQuery.data?.page_groups ?? [];
   const tokenOptions = targetsQuery.data?.tokens ?? [];
@@ -113,17 +113,8 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     () => (selectedTokenId !== null ? tokenOptions.find((t) => t.id === selectedTokenId) ?? null : null),
     [tokenOptions, selectedTokenId],
   );
-  const unassignedItems = contentQuery.data?.items ?? [];
-  const readyContentItems = useMemo(
-    () => unassignedItems.filter((ci) => ci.status === "ready"),
-    [unassignedItems],
-  );
-  const queuedContentCount = useMemo(
-    () => unassignedItems.filter((ci) => ci.status === "queued").length,
-    [unassignedItems],
-  );
 
-  // Automatically remove any page or content that became locked in another campaign
+  // Automatically remove any page that became locked in another campaign
   useEffect(() => {
     if (pages.length === 0) return;
     const lockedPageSet = new Set(pages.filter((p) => p.in_active_campaign).map((p) => p.id));
@@ -134,14 +125,18 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     });
   }, [pages]);
 
-  useEffect(() => {
-    if (unassignedItems.length === 0) return;
-    const readySet = new Set(readyContentItems.map((ci) => ci.id));
-    setSelectedContentIds((prev) => {
-      const next = prev.filter((id) => readySet.has(id));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [unassignedItems, readyContentItems]);
+  const handleContentFilterChange = useCallback(
+    (patch: Partial<ComposerContentFilterState>) => {
+      setPreviewData(null);
+      setContentFilter((prev) => ({ ...prev, ...patch }));
+    },
+    [],
+  );
+
+  const handleSelectedContentIdsChange = useCallback((nextIds: number[]) => {
+    setPreviewData(null);
+    setSelectedContentIds(nextIds);
+  }, []);
 
   const filteredPages = useMemo(() => {
     const q = pageSearch.trim().toLowerCase();
@@ -207,11 +202,24 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const previewMutation = useMutation({
     mutationFn: () => {
       if (selectedPageIds.length === 0) throw new Error("Hãy chọn ít nhất 1 Fanpage đích.");
+      const useManualIds =
+        contentFilter.pickMode === "manual" && selectedContentIds.length > 0;
+      if (contentFilter.pickMode === "manual" && selectedContentIds.length === 0) {
+        throw new Error(
+          "Bạn đang ở chế độ Chọn thủ công — hãy tick ít nhất 1 video ở Bước 2 hoặc chuyển sang Tự động theo phân loại.",
+        );
+      }
       return previewAutoPostCampaign({
         preferred_token_id: selectedTokenId,
         token_distribution_mode: tokenDistributionMode,
         page_ids: selectedPageIds,
-        content_item_ids: selectedContentIds.length > 0 ? selectedContentIds : undefined,
+        content_item_ids: useManualIds ? selectedContentIds : undefined,
+        content_project_id: useManualIds ? undefined : contentFilter.projectId,
+        content_origin_mode: useManualIds ? undefined : contentFilter.originMode,
+        content_preset_name: useManualIds ? undefined : contentFilter.presetName,
+        content_batch_id: useManualIds ? undefined : contentFilter.batchId,
+        content_search: useManualIds ? undefined : contentFilter.search.trim() || undefined,
+        content_pick_strategy: useManualIds ? undefined : contentFilter.pickStrategy,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
         strip_link_from_caption: stripLinkFromCaption,
@@ -262,6 +270,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
       void queryClient.invalidateQueries({ queryKey: ["autopost-unassigned-content"] });
       void queryClient.invalidateQueries({ queryKey: ["autopost-campaigns"] });
       void queryClient.invalidateQueries({ queryKey: ["content-items"] });
+      void queryClient.invalidateQueries({ queryKey: ["content-unified"] });
       onCampaignCreated(camp.id);
     },
     onError: (err: Error) => {
@@ -298,21 +307,6 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     setPreviewData(null);
     const eligible = filteredPages.filter((p) => p.eligible_for_post && !p.in_active_campaign);
     setSelectedPageIds(eligible.slice(0, n).map((p) => p.id));
-  };
-
-  const toggleContent = (cid: number) => {
-    const target = unassignedItems.find((c) => c.id === cid);
-    if (!target || target.status !== "ready") return;
-    setPreviewData(null);
-    setSelectedContentIds((prev) =>
-      prev.includes(cid) ? prev.filter((id) => id !== cid) : [...prev, cid],
-    );
-  };
-
-  const autoPickMatchingContent = () => {
-    setPreviewData(null);
-    const needed = Math.max(selectedPageIds.length, 1);
-    setSelectedContentIds(readyContentItems.slice(0, needed).map((c) => c.id));
   };
 
   const readyPreviewCount = previewData?.ready_count ?? 0;
@@ -653,129 +647,14 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
           </div>
         </div>
 
-        {/* Step 2: Select Unassigned Content Items (1 Video = 1 Page) */}
-        <div className="flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900/50 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-zinc-300">
-              <Clapperboard className="h-4 w-4 text-emerald-400" />
-              Bước 2. Chọn Content chưa gán Page ({selectedContentIds.length}/{readyContentItems.length} sẵn sàng
-              {queuedContentCount > 0 ? ` · ${queuedContentCount} đang chờ` : ""})
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={autoPickMatchingContent}
-                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-600/30"
-              >
-                <Sparkles className="h-3 w-3" /> Chọn tự động khớp số Page
-              </button>
-              {selectedContentIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedContentIds([]);
-                    setPreviewData(null);
-                  }}
-                  className="rounded-lg px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
-                >
-                  Bỏ chọn
-                </button>
-              )}
-            </div>
-          </div>
-
-          <p className="mt-1.5 text-[11px] text-zinc-500">
-            Chỉ chọn được video trạng thái <strong className="text-zinc-300">Sẵn sàng</strong> và{" "}
-            <strong className="text-zinc-300">chưa thuộc Page nào</strong> (đảm bảo tuyệt đối 1 Video = 1 Page).
-            Content đã đưa vào chiến dịch khác sẽ ở trạng thái <strong className="text-violet-300">Đang chờ đăng</strong> và bị khóa chọn.
-          </p>
-
-          <div className="relative mt-2.5">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
-            <input
-              type="text"
-              value={contentSearch}
-              onChange={(e) => setContentSearch(e.target.value)}
-              placeholder="Tìm tiêu đề truyện, caption, preset..."
-              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-100 outline-none focus:border-indigo-500"
-            />
-          </div>
-
-          <div className="mt-3 max-h-80 space-y-1.5 overflow-y-auto pr-1">
-            {contentQuery.isLoading ? (
-              <div className="py-8 text-center text-xs text-zinc-500">Đang tải Kho Content...</div>
-            ) : unassignedItems.length === 0 ? (
-              <div className="py-8 text-center text-xs text-zinc-500">
-                Không còn video mới nào chưa gán Page. Hãy tạo thêm ở tab{" "}
-                <strong className="text-zinc-300">Media Studio</strong> hoặc gắn video ở tab{" "}
-                <strong className="text-zinc-300">Content</strong>.
-              </div>
-            ) : (
-              unassignedItems.map((ci) => {
-                const isQueued = ci.status === "queued";
-                const checked = !isQueued && selectedContentIds.includes(ci.id);
-                return (
-                  <div
-                    key={ci.id}
-                    onClick={() => {
-                      if (!isQueued) toggleContent(ci.id);
-                    }}
-                    title={
-                      isQueued
-                        ? `Content đang chờ đăng${ci.active_campaign_name ? ` trong chiến dịch "${ci.active_campaign_name}"` : " trong chiến dịch khác"} (tự mở lại nếu đăng lỗi/hủy)`
-                        : undefined
-                    }
-                    className={`flex items-start gap-2.5 rounded-xl border px-3 py-2 text-xs transition ${
-                      isQueued
-                        ? "cursor-not-allowed border-violet-500/30 bg-violet-950/15 opacity-65"
-                        : checked
-                          ? "cursor-pointer border-emerald-500/70 bg-emerald-500/10"
-                          : "cursor-pointer border-zinc-800/80 bg-zinc-950/60 hover:border-zinc-700"
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      disabled={isQueued}
-                      onChange={() => {}}
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium text-zinc-100">{ci.title}</span>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {isQueued && (
-                            <span className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
-                              <Lock className="h-2.5 w-2.5" /> Đang chờ đăng
-                            </span>
-                          )}
-                          {ci.preset_name && (
-                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                              {ci.preset_name}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
-                        {isQueued && ci.active_campaign_name
-                          ? `Đang nằm trong chiến dịch: ${ci.active_campaign_name}`
-                          : ci.caption || "(Chưa có caption)"}
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[10px] text-zinc-500">
-                        <span className="inline-flex items-center gap-1 truncate">
-                          <Film className="h-3 w-3" /> {ci.video_filename}
-                        </span>
-                        {ci.first_chapter_url && (
-                          <span className="truncate text-emerald-400/80">• Có Link Chương 1</span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
+        {/* Step 2: Classified Content Picker (1 Video = 1 Page) */}
+        <ComposerContentPicker
+          selectedPageCount={selectedPageIds.length}
+          selectedContentIds={selectedContentIds}
+          filterState={contentFilter}
+          onFilterChange={handleContentFilterChange}
+          onSelectedContentIdsChange={handleSelectedContentIdsChange}
+        />
       </div>
 
       {/* Step 3: Comment, Cooldown, Schedule & Preview */}
@@ -870,9 +749,9 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
             <span>
               Đã chọn <strong className="text-white">{selectedPageIds.length}</strong> Fanpage &amp;{" "}
               <strong className="text-white">
-                {selectedContentIds.length > 0
-                  ? `${selectedContentIds.length} video chỉ định`
-                  : "tự động lấy từ Kho Content chưa gán Page"}
+                {contentFilter.pickMode === "manual"
+                  ? `${selectedContentIds.length} video chỉ định thủ công`
+                  : "tự động lấy theo phân loại đang chọn ở Bước 2"}
               </strong>
               .
             </span>

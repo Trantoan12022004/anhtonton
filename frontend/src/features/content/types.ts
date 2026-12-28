@@ -154,7 +154,63 @@ export interface ContentListResponse {
   summary: ContentListSummary;
   presets: string[];
   batches: string[];
+  total_filtered: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
   items: ContentItem[];
+}
+
+export interface UnifiedContentSummary {
+  total: number;
+  ready_count: number;
+  queued_count: number;
+  waiting_count: number;
+  used_count: number;
+  archived_count: number;
+  option1_count: number;
+  option2_count: number;
+  type2_count: number;
+  manual_count: number;
+}
+
+export interface UnifiedContentEntryOut {
+  kind: "item" | "waiting_source";
+  key: string;
+  sort_order: number;
+  created_at: string;
+  item: ContentItem | null;
+  source: ContentSource | null;
+}
+
+export interface UnifiedContentListResponse {
+  summary: UnifiedContentSummary;
+  presets: string[];
+  batches: string[];
+  total_filtered: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_more: boolean;
+  entries: UnifiedContentEntryOut[];
+}
+
+export interface UnifiedContentFilterParams {
+  status?: UnifiedContentStatusFilter | string;
+  origin_mode?: ContentOriginMode | "all";
+  preset_name?: string;
+  batch_id?: string;
+  project_id?: string;
+  sort_by?: ContentSortBy;
+  search?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface ContentDeleteOptions {
+  deleteVideoFile?: boolean;
+  deleteOriginalFile?: boolean;
+  cleanupEmptySource?: boolean;
 }
 
 export interface ContentFilterParams {
@@ -213,6 +269,9 @@ export interface ContentUpdatePayload {
 export interface ContentBulkActionResponse {
   affected_count: number;
   deleted_files_count: number;
+  deleted_sources_count?: number;
+  deleted_thumbs_count?: number;
+  skipped_locked_count?: number;
   failed_files: string[];
 }
 
@@ -262,6 +321,10 @@ export interface ContentSourceListSummary {
 
 export interface ContentSourceListResponse {
   summary: ContentSourceListSummary;
+  total_filtered?: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
   sources: ContentSource[];
 }
 
