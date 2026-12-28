@@ -415,11 +415,13 @@ export async function startElectronBridgeServer(): Promise<ElectronBridgeInfo> {
     }
 
     if (req.method === "POST" && reqUrl === "/ttd/rip-prompt") {
+      req.setTimeout(360_000);
+      res.setTimeout(360_000);
       const body = await readJsonBody(req);
       const reelsUrl = typeof body.reels_url === "string" ? body.reels_url : "";
       const ripperUrl = typeof body.ripper_url === "string" ? body.ripper_url : undefined;
       const mode = typeof body.mode === "string" ? body.mode : "1_part";
-      const timeoutMs = typeof body.timeout_ms === "number" ? body.timeout_ms : 120_000;
+      const timeoutMs = typeof body.timeout_ms === "number" ? body.timeout_ms : 240_000;
       const showWindow = Boolean(body.show_window);
       const result = await ripPromptFromTtdQueued(reelsUrl, {
         ripperUrl,
