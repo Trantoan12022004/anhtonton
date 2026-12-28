@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld("desktopApi", {
     ipcRenderer.invoke("fs:open-local-folder", localPath),
   getFacebookSessionStatus: (): Promise<{ logged_in: boolean; cookie_count: number }> =>
     ipcRenderer.invoke("fb:get-session-status"),
+  getTtdSessionStatus: (): Promise<{ logged_in: boolean; cookie_count: number }> =>
+    ipcRenderer.invoke("ttd:get-session-status"),
   extractFacebookCommentLink: (
     url: string,
     timeoutMs?: number,

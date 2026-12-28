@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   BookOpen,
+  Bot,
   Check,
   CheckCircle2,
   Clapperboard,
@@ -68,7 +69,14 @@ import {
   scanAutoPipelineItemComments,
   startAutoPipelineJob,
 } from "./api";
-import type { AutoPipelineItem, AutoPipelineJob, StudioPresetItem } from "./types";
+import { AiVideoType2Panel } from "./AiVideoType2Panel";
+import type {
+  AutoAiGenerationVariant,
+  AutoPipelineItem,
+  AutoPipelineJob,
+  DopieMuse2Config,
+  StudioPresetItem,
+} from "./types";
 
 interface AutoPipelineRunnerProps {
   hasFullFeatures?: boolean;
@@ -135,11 +143,32 @@ export function AutoPipelineRunner({
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [storyUrlDrafts, setStoryUrlDrafts] = useState<Record<number, string>>({});
   const [chapterUrlDrafts, setChapterUrlDrafts] = useState<Record<number, string>>({});
+  const [aiPromptDrafts, setAiPromptDrafts] = useState<Record<number, string>>({});
   const [expandedCaptions, setExpandedCaptions] = useState<Record<number, boolean>>({});
   const [resumingItemId, setResumingItemId] = useState<number | null>(null);
   const [scanningCommentItemId, setScanningCommentItemId] = useState<number | null>(null);
   const [fbLoggedIn, setFbLoggedIn] = useState<boolean | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [aiVideoEnabled, setAiVideoEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("studio_auto_type2_ai_video_enabled") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [aiPauseBeforeGenerate, setAiPauseBeforeGenerate] = useState<boolean>(false);
+  const [aiDopieConfigured, setAiDopieConfigured] = useState<boolean>(false);
+  const [aiVideoConfig, setAiVideoConfig] = useState<DopieMuse2Config>({
+    model: "muse-2",
+    server_id: "auto",
+    resolution: "720p",
+    aspect_ratio: "9:16",
+    duration: 10,
+    videos_per_prompt: 1,
+    ripper_mode: "1_part",
+    show_ripper_window: false,
+  });
 
   const [previewState, setPreviewState] = useState<{
     videos: VideoFileItem[];
@@ -324,6 +353,15 @@ export function AutoPipelineRunner({
       }
       return next;
     });
+    setAiPromptDrafts((prev) => {
+      const next = { ...prev };
+      for (const it of activeJob.items) {
+        if (next[it.id] === undefined || (!next[it.id] && it.ai_prompt)) {
+          next[it.id] = it.ai_prompt || "";
+        }
+      }
+      return next;
+    });
   }, [activeJob?.id, activeJob?.items]);
 
   // Refresh jobs list & Content warehouse whenever active job status/completed count changes
@@ -383,6 +421,13 @@ export function AutoPipelineRunner({
         max_chapters: validMax,
         max_concurrency: selectedConcurrency,
         project_id: selectedProjectId ? Number(selectedProjectId) : null,
+        ai_video_enabled: pipelineMode === "caption_only_wait_video" ? aiVideoEnabled : false,
+        ai_pause_before_generate:
+          pipelineMode === "caption_only_wait_video" && aiVideoEnabled
+            ? aiPauseBeforeGenerate
+            : false,
+        ai_video_config:
+          pipelineMode === "caption_only_wait_video" && aiVideoEnabled ? aiVideoConfig : null,
       });
     },
     onSuccess: (created) => {
@@ -392,7 +437,9 @@ export function AutoPipelineRunner({
         tone: "ok",
         text:
           pipelineMode === "caption_only_wait_video"
-            ? `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (${created.max_concurrency} luồng)!`
+            ? created.ai_video_enabled
+              ? `Đã chạy Kiểu 2 + AI Muse 2 '${created.batch_slug}' cho ${created.total_items} Reels × ${created.ai_video_config?.videos_per_prompt ?? 1} video AI/prompt!`
+              : `Đã chạy Kiểu 2 '${created.batch_slug}' cho ${created.total_items} nguồn (${created.max_concurrency} luồng)!`
             : showPipelineType2
               ? `Đã khởi chạy Kiểu 1 '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`
               : `Đã khởi chạy Auto Render '${created.batch_slug}' cho ${created.total_items} Reels × ${selectedPresetIds.length} Preset (${created.max_concurrency} luồng)!`,
@@ -596,6 +643,65 @@ export function AutoPipelineRunner({
     }
   };
 
+  const handleRetryRipPrompt = async (item: AutoPipelineItem) => {
+    setResumingItemId(item.id);
+    try {
+      await resumeAutoPipelineItem(item.id, { retry_rip_prompt: true });
+      setBanner({
+        tone: "ok",
+        text: `Đang gửi lại Reels #${item.index_number} lên TTD Ripper (1 part)...`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({ tone: "error", text: err instanceof Error ? err.message : "Không rip lại được prompt." });
+    } finally {
+      setResumingItemId(null);
+    }
+  };
+
+  const handleGenerateAiWithPrompt = async (item: AutoPipelineItem) => {
+    const promptVal = (aiPromptDrafts[item.id] ?? item.ai_prompt ?? "").trim();
+    if (!promptVal) {
+      setBanner({ tone: "error", text: "Vui lòng nhập hoặc Rip Prompt trước khi tạo video Muse 2." });
+      return;
+    }
+    setResumingItemId(item.id);
+    try {
+      await resumeAutoPipelineItem(item.id, {
+        ai_prompt: promptVal,
+        retry_failed_variants_only: true,
+      });
+      setBanner({
+        tone: "ok",
+        text: `Đã gửi Prompt cho Reels #${item.index_number} — đang tạo video bằng Dopie Muse 2...`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({ tone: "error", text: err instanceof Error ? err.message : "Không gọi được Dopie Muse 2." });
+    } finally {
+      setResumingItemId(null);
+    }
+  };
+
+  const handleRetryFailedAiVariants = async (item: AutoPipelineItem) => {
+    setResumingItemId(item.id);
+    try {
+      await resumeAutoPipelineItem(item.id, { retry_failed_variants_only: true });
+      setBanner({
+        tone: "ok",
+        text: `Đang chạy bù các video Muse 2 bị lỗi của Reels #${item.index_number} (giữ nguyên video đã xong)...`,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-job", activeJobId] });
+      void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] });
+    } catch (err) {
+      setBanner({ tone: "error", text: err instanceof Error ? err.message : "Không chạy lại được video lỗi." });
+    } finally {
+      setResumingItemId(null);
+    }
+  };
+
   const togglePreset = (id: number) => {
     setSelectedPresetIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
@@ -678,8 +784,11 @@ export function AutoPipelineRunner({
     );
   }, [isType2, presets, selectedPresetIds]);
   const totalExpectedOutputs = isType2
-    ? parsedReelsUrls.length
+    ? aiVideoEnabled
+      ? parsedReelsUrls.length * aiVideoConfig.videos_per_prompt
+      : parsedReelsUrls.length
     : parsedReelsUrls.length * selectedPresetIds.length;
+  const aiVideoMissingKey = isType2 && aiVideoEnabled && !aiDopieConfigured;
 
   return (
     <div className="space-y-5">
@@ -1040,44 +1149,61 @@ export function AutoPipelineRunner({
                 2
               </span>
               <h3 className="text-sm font-semibold text-white">
-                Chọn Preset áp dụng ({selectedPresetIds.length} đã chọn)
+                {isType2
+                  ? "Cấu hình đầu ra Kiểu 2 (Tự động AI Video Muse 2)"
+                  : `Chọn Preset áp dụng (${selectedPresetIds.length} đã chọn)`}
               </h3>
             </div>
-            <div className="flex items-center gap-1.5">
-              {presets.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSelectedPresetIds(
-                      selectedPresetIds.length === presets.length ? [] : presets.map((p) => p.id),
-                    )
-                  }
-                  className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
-                >
-                  {selectedPresetIds.length === presets.length ? "Bỏ chọn hết" : "Chọn tất cả"}
-                </button>
-              )}
-              {onOpenPresetEditor && (
-                <button
-                  type="button"
-                  onClick={onOpenPresetEditor}
-                  className="rounded-md border border-fuchsia-500/40 bg-fuchsia-500/10 px-2 py-1 text-[11px] text-fuchsia-300 hover:bg-fuchsia-500/20"
-                >
-                  + Sửa / Tạo Preset
-                </button>
-              )}
-            </div>
+            {!isType2 && (
+              <div className="flex items-center gap-1.5">
+                {presets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedPresetIds(
+                        selectedPresetIds.length === presets.length ? [] : presets.map((p) => p.id),
+                      )
+                    }
+                    className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                  >
+                    {selectedPresetIds.length === presets.length ? "Bỏ chọn hết" : "Chọn tất cả"}
+                  </button>
+                )}
+                {onOpenPresetEditor && (
+                  <button
+                    type="button"
+                    onClick={onOpenPresetEditor}
+                    className="rounded-md border border-fuchsia-500/40 bg-fuchsia-500/10 px-2 py-1 text-[11px] text-fuchsia-300 hover:bg-fuchsia-500/20"
+                  >
+                    + Sửa / Tạo Preset
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="max-h-[250px] flex-1 space-y-2 overflow-y-auto pr-1">
+          <div className={isType2 ? "flex-1 pr-0.5" : "max-h-[250px] flex-1 space-y-2 overflow-y-auto pr-1"}>
             {isType2 ? (
-              <div className="flex h-full min-h-[180px] flex-col items-center justify-center rounded-xl border border-dashed border-emerald-500/40 bg-emerald-950/15 p-6 text-center text-xs text-emerald-200">
-                <Film className="mb-2 h-7 w-7 text-emerald-400" />
-                <div className="font-semibold">Đang chọn Kiểu 2 · Không cần chọn Preset</div>
-                <p className="mt-1 max-w-sm text-[11px] text-zinc-300">
-                  Hệ thống sẽ tải Video mẫu của nguồn để bạn đối chiếu, cào truyện + ghép Caption chuẩn, rồi tạo <strong>Gói Nguồn (Chờ gắn Video)</strong> trong Tab Content để bạn gắn 1 hoặc nhiều video vào sau.
-                </p>
-              </div>
+              <AiVideoType2Panel
+                enabled={aiVideoEnabled}
+                onToggleEnabled={(next) => {
+                  setAiVideoEnabled(next);
+                  try {
+                    window.localStorage.setItem(
+                      "studio_auto_type2_ai_video_enabled",
+                      next ? "1" : "0",
+                    );
+                  } catch {
+                    // ignore
+                  }
+                }}
+                pauseBeforeGenerate={aiPauseBeforeGenerate}
+                onChangePauseBeforeGenerate={setAiPauseBeforeGenerate}
+                config={aiVideoConfig}
+                onChangeConfig={setAiVideoConfig}
+                reelsCount={parsedReelsUrls.length}
+                onDopieConfiguredChange={setAiDopieConfigured}
+              />
             ) : presets.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 py-10 text-center text-xs text-zinc-400">
                 <Sparkles className="mb-2 h-6 w-6 text-zinc-600" />
@@ -1145,12 +1271,22 @@ export function AutoPipelineRunner({
             <Wand2 className="h-4 w-4 text-amber-400" />
             <span>
               {isType2 ? (
-                <>
-                  Kiểu 2 · {parsedReelsUrls.length} nguồn →{" "}
-                  <span className="text-emerald-300">
-                    {parsedReelsUrls.length} Gói Nguồn (kèm Video mẫu đối chiếu) chờ gắn video
-                  </span>
-                </>
+                aiVideoEnabled ? (
+                  <>
+                    Kiểu 2 + AI Muse 2 · {parsedReelsUrls.length} Reels ×{" "}
+                    {aiVideoConfig.videos_per_prompt} video/prompt ={" "}
+                    <span className="text-violet-300">
+                      {totalExpectedOutputs} video AI tự gắn vào Kho Content
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    Kiểu 2 · {parsedReelsUrls.length} nguồn →{" "}
+                    <span className="text-emerald-300">
+                      {parsedReelsUrls.length} Gói Nguồn (kèm Video mẫu đối chiếu) chờ gắn video
+                    </span>
+                  </>
+                )
               ) : (
                 <>
                   {parsedReelsUrls.length} Reels × {selectedPresetIds.length} Preset ={" "}
@@ -1161,9 +1297,11 @@ export function AutoPipelineRunner({
           </div>
           <p className="text-xs text-zinc-400">
             {isType2
-              ? noLinkInCaption
-                ? "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption sạch không ghép link; Link Chap 1 lưu riêng cho bình luận) vào Tab Content."
-                : "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption Reels ghép Link Chap 1) vào Tab Content → chờ bạn gắn nhiều video sau."
+              ? aiVideoEnabled
+                ? `Tự động gửi từng Reels lên TTD Ripper (1 part) → tạo ${aiVideoConfig.videos_per_prompt} video Dopie muse-2 (${aiVideoConfig.resolution}, ${aiVideoConfig.aspect_ratio}, ${aiVideoConfig.duration}s) → tải về & tự gắn vào Gói Nguồn.`
+                : noLinkInCaption
+                  ? "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption sạch không ghép link; Link Chap 1 lưu riêng cho bình luận) vào Tab Content."
+                  : "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption Reels ghép Link Chap 1) vào Tab Content → chờ bạn gắn nhiều video sau."
               : noLinkInCaption
                 ? "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption sạch không ghép link (Link Chap 1 lưu riêng cho bình luận đầu tiên)."
                 : "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1."}
@@ -1218,13 +1356,16 @@ export function AutoPipelineRunner({
               totalExpectedOutputs === 0 ||
               startMutation.isPending ||
               anyStudioJobActive ||
-              suspiciousStoryUrls.length > 0
+              suspiciousStoryUrls.length > 0 ||
+              aiVideoMissingKey
             }
             onClick={() => startMutation.mutate()}
             title={
-              anyStudioJobActive && activeStudioJobLabel
-                ? `Đang có ${activeStudioJobLabel} chạy — chỉ cho phép 1 job chạy cùng lúc`
-                : undefined
+              aiVideoMissingKey
+                ? "Hãy nhập Dopie API Key ở khung Cấu hình AI Video trước khi chạy"
+                : anyStudioJobActive && activeStudioJobLabel
+                  ? `Đang có ${activeStudioJobLabel} chạy — chỉ cho phép 1 job chạy cùng lúc`
+                  : undefined
             }
             className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -1233,7 +1374,11 @@ export function AutoPipelineRunner({
             ) : (
               <Wand2 className="h-4 w-4" />
             )}
-            {anyStudioJobActive ? "Đang có 1 job chạy (Chờ hoàn tất)" : "Bắt đầu Tự động hóa"}
+            {aiVideoMissingKey
+              ? "Cần nhập Dopie API Key"
+              : anyStudioJobActive
+                ? "Đang có 1 job chạy (Chờ hoàn tất)"
+                : "Bắt đầu Tự động hóa"}
           </button>
         </div>
         {anyStudioJobActive && activeStudioJobLabel && (
@@ -1297,6 +1442,11 @@ export function AutoPipelineRunner({
                             Kiểu 2
                           </span>
                         )}
+                        {job.ai_video_enabled && (
+                          <span className="shrink-0 rounded bg-violet-500/25 px-1.5 py-0.5 text-[9px] font-semibold text-violet-200">
+                            Muse 2 ×{job.ai_video_config?.videos_per_prompt ?? 1}
+                          </span>
+                        )}
                         {job.append_link_to_caption === false && (
                           <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
                             Không link
@@ -1355,9 +1505,21 @@ export function AutoPipelineRunner({
                       </span>
                     )}
                     {activeJobIsType2 ? (
-                      <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                        Kiểu 2 · Chờ gắn Video
-                      </span>
+                      <>
+                        <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          {activeJob.ai_video_enabled
+                            ? "Kiểu 2 · Tự động AI Video"
+                            : "Kiểu 2 · Chờ gắn Video"}
+                        </span>
+                        {activeJob.ai_video_enabled && activeJob.ai_video_config && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200">
+                            <Bot className="h-2.5 w-2.5" />
+                            Muse 2 · {activeJob.ai_video_config.videos_per_prompt} video/prompt ·{" "}
+                            {activeJob.ai_video_config.resolution} · {activeJob.ai_video_config.aspect_ratio} ·{" "}
+                            {activeJob.ai_video_config.duration}s
+                          </span>
+                        )}
+                      </>
                     ) : (
                       activeJob.preset_names.map((pn) => (
                         <span
@@ -1564,19 +1726,34 @@ export function AutoPipelineRunner({
                 {activeJob.items.map((item) => {
                   const needsStoryInput = item.status === "waiting_story_url";
                   const needsChapterInput = item.status === "waiting_chapter_url";
+                  const needsAiPrompt = item.status === "waiting_ai_prompt";
                   const isBusyItem =
                     item.status === "downloading" ||
                     item.status === "scraping_story" ||
                     item.status === "rendering" ||
+                    item.status === "ripping_prompt" ||
+                    item.status === "generating_ai_video" ||
                     resumingItemId === item.id;
                   const storyDraft = storyUrlDrafts[item.id] ?? "";
                   const chapterDraft = chapterUrlDrafts[item.id] ?? "";
+                  const aiPromptDraft = aiPromptDrafts[item.id] ?? item.ai_prompt ?? "";
+                  const aiGenerations: AutoAiGenerationVariant[] = item.ai_generations ?? [];
+                  const hasFailedAiVariants = aiGenerations.some(
+                    (g) => g.status === "failed" || g.status === "cancelled",
+                  );
+                  const showAiSection =
+                    Boolean(activeJob.ai_video_enabled) ||
+                    Boolean(item.ai_prompt) ||
+                    aiGenerations.length > 0 ||
+                    needsAiPrompt ||
+                    item.status === "ripping_prompt" ||
+                    item.status === "generating_ai_video";
 
                   return (
                     <div
                       key={item.id}
                       className={`rounded-2xl border p-4 transition ${
-                        needsStoryInput || needsChapterInput
+                        needsStoryInput || needsChapterInput || needsAiPrompt
                           ? "border-amber-500/60 bg-amber-950/15"
                           : item.status === "download_failed" || item.status === "failed"
                             ? "border-rose-500/40 bg-rose-950/10"
@@ -1616,9 +1793,12 @@ export function AutoPipelineRunner({
                                 ? "bg-rose-500"
                                 : item.status === "completed"
                                   ? "bg-emerald-500"
-                                  : needsStoryInput || needsChapterInput
+                                  : needsStoryInput || needsChapterInput || needsAiPrompt
                                     ? "bg-amber-400"
-                                    : "bg-indigo-500"
+                                    : item.status === "ripping_prompt" ||
+                                        item.status === "generating_ai_video"
+                                      ? "bg-violet-500"
+                                      : "bg-indigo-500"
                             }`}
                             style={{ width: `${Math.min(100, Math.max(0, item.progress_percent))}%` }}
                           />
@@ -1985,6 +2165,209 @@ export function AutoPipelineRunner({
                         </div>
                       )}
 
+                      {/* Stage 4 & 5: TTD Ripper (1 part) + Dopie AI Muse 2 Video Generation */}
+                      {showAiSection && item.status !== "download_failed" && (
+                        <div className="mt-3 space-y-2.5 rounded-xl border border-violet-500/35 bg-violet-950/15 p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+                                <Bot className="h-3.5 w-3.5" />
+                                4. TTD Ripper (1 part) → Dopie Muse 2
+                              </span>
+                              {item.ai_prompt_source && (
+                                <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                                  Nguồn:{" "}
+                                  {item.ai_prompt_source === "ttd_ripper"
+                                    ? "TTD Ripper"
+                                    : "Nhập tay"}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {item.ai_prompt && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopy(item.ai_prompt!, `aip-${item.id}`)}
+                                  className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-300 hover:text-white"
+                                >
+                                  {copiedKey === `aip-${item.id}` ? (
+                                    <Check className="h-3 w-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  Copy Prompt
+                                </button>
+                              )}
+                              {!isBusyItem && item.content_source_id != null && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRetryRipPrompt(item)}
+                                  className="inline-flex items-center gap-1 rounded border border-sky-500/45 bg-sky-500/15 px-2 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  Rip lại TTD
+                                </button>
+                              )}
+                              {!isBusyItem && hasFailedAiVariants && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRetryFailedAiVariants(item)}
+                                  className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  Tạo lại video lỗi
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Prompt Viewer / Editor */}
+                          {(needsAiPrompt || Boolean(item.ai_prompt)) && (
+                            <div className="space-y-2">
+                              <textarea
+                                rows={needsAiPrompt ? 4 : 2}
+                                value={aiPromptDraft}
+                                readOnly={!needsAiPrompt && isBusyItem}
+                                onChange={(e) =>
+                                  setAiPromptDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Dán Prompt 1 part thủ công tại đây hoặc bấm 'Rip lại TTD' sau khi đăng nhập ttdtools.site..."
+                                className={`w-full rounded-lg border bg-zinc-950 p-2 text-[11px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:outline-none ${
+                                  needsAiPrompt
+                                    ? "border-amber-500/60 focus:border-amber-400"
+                                    : "border-zinc-800 focus:border-violet-500"
+                                }`}
+                              />
+                              {(needsAiPrompt ||
+                                (!isBusyItem &&
+                                  aiPromptDraft.trim() !== (item.ai_prompt || "").trim())) && (
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[10.5px] text-zinc-400">
+                                    {needsAiPrompt
+                                      ? "Kiểm tra/chỉnh sửa Prompt rồi bấm Tạo video Muse 2 (hoặc bấm Rip lại TTD)."
+                                      : "Bạn vừa chỉnh sửa Prompt — bấm để chạy Muse 2 với Prompt mới."}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={isBusyItem || !aiPromptDraft.trim()}
+                                    onClick={() => void handleGenerateAiWithPrompt(item)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+                                  >
+                                    {resumingItemId === item.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <Sparkles className="h-3.5 w-3.5" />
+                                    )}
+                                    Tạo {activeJob.ai_video_config?.videos_per_prompt ?? 1} video Muse 2
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Generated AI Video Variants Grid */}
+                          {aiGenerations.length > 0 && (
+                            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                              {aiGenerations.map((v) => {
+                                const isVOk = v.status === "completed";
+                                const isVErr = v.status === "failed" || v.status === "cancelled";
+                                return (
+                                  <div
+                                    key={v.variant_index}
+                                    className={`flex flex-col justify-between gap-2 rounded-lg border p-2.5 text-[11px] ${
+                                      isVOk
+                                        ? "border-emerald-500/40 bg-emerald-950/20"
+                                        : isVErr
+                                          ? "border-rose-500/40 bg-rose-950/20"
+                                          : "border-violet-500/35 bg-zinc-950/75"
+                                    }`}
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-semibold text-white">
+                                            Video AI #{v.variant_index}
+                                          </span>
+                                          <AiVariantBadge status={v.status} />
+                                        </div>
+                                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400">
+                                          {v.generation_code && <span>{v.generation_code}</span>}
+                                          {v.server_id && <span>· {v.server_id.toUpperCase()}</span>}
+                                          {v.cost !== null && (
+                                            <span className="text-amber-300">
+                                              · {new Intl.NumberFormat("vi-VN").format(v.cost)}{" "}
+                                              {v.currency}
+                                            </span>
+                                          )}
+                                          {v.refunded && (
+                                            <span className="rounded bg-emerald-500/20 px-1 text-emerald-300">
+                                              Đã hoàn tiền
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {v.stream_url && v.thumbnail_url && v.output_video_path && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            openSingleVideo(
+                                              v.output_video_path!,
+                                              v.output_filename ||
+                                                `Muse 2 #${v.variant_index}`,
+                                              v.thumbnail_url!,
+                                              v.stream_url!,
+                                              item.updated_at,
+                                            )
+                                          }
+                                          className="inline-flex shrink-0 items-center gap-1 rounded bg-indigo-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-indigo-500"
+                                        >
+                                          <Play className="h-2.5 w-2.5 fill-current" />
+                                          Xem
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {!isVOk && !isVErr && (
+                                      <div className="space-y-1">
+                                        <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-800">
+                                          <div
+                                            className="h-full rounded-full bg-violet-500 transition-all duration-300"
+                                            style={{
+                                              width: `${Math.min(100, Math.max(4, v.progress))}%`,
+                                            }}
+                                          />
+                                        </div>
+                                        <div className="text-right text-[10px] text-zinc-400">
+                                          {Math.round(v.progress)}%
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {isVOk && v.content_item_id && (
+                                      <div className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-300">
+                                        <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                        Đã tự gắn Kho Content #{v.content_item_id}
+                                      </div>
+                                    )}
+
+                                    {isVErr && v.error_message && (
+                                      <div className="line-clamp-2 text-[10px] text-rose-200">
+                                        {v.error_message}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {/* Rendered Outputs / Type 2 ContentSource + Composed Caption Preview */}
                       {(item.rendered_outputs.length > 0 ||
                         item.content_source_id != null ||
@@ -1995,11 +2378,14 @@ export function AutoPipelineRunner({
                               <div className="flex flex-wrap items-center gap-2">
                                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                                 <span className="font-semibold">
-                                  Kiểu 2 · Đã lưu Gói Nguồn
-                                  {item.content_source_id ? ` #${item.content_source_id}` : ""} (kèm Video mẫu đối chiếu)
+                                  {activeJob.ai_video_enabled
+                                    ? `Kiểu 2 + Muse 2 · Đã tự gắn ${aiGenerations.filter((g) => g.status === "completed").length} video AI vào Gói Nguồn${item.content_source_id ? ` #${item.content_source_id}` : ""}`
+                                    : `Kiểu 2 · Đã lưu Gói Nguồn${item.content_source_id ? ` #${item.content_source_id}` : ""} (kèm Video mẫu đối chiếu)`}
                                 </span>
                                 <span className="text-emerald-300/80">
-                                  · Sẵn sàng gắn 1 hoặc nhiều video trong Tab Content
+                                  {activeJob.ai_video_enabled
+                                    ? "· Sẵn sàng đăng bài trong Tab Content"
+                                    : "· Sẵn sàng gắn 1 hoặc nhiều video trong Tab Content"}
                                 </span>
                               </div>
                               {onOpenContentTab && (
@@ -2009,7 +2395,9 @@ export function AutoPipelineRunner({
                                   className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-emerald-500"
                                 >
                                   <Clapperboard className="h-3 w-3" />
-                                  Gắn Video trong Tab Content
+                                  {activeJob.ai_video_enabled
+                                    ? "Mở Tab Content"
+                                    : "Gắn Video trong Tab Content"}
                                 </button>
                               )}
                             </div>
@@ -2150,13 +2538,34 @@ function AutoItemBadge({ status }: { status: AutoPipelineItem["status"] }) {
     scraping_story: { label: "Đang cào Truyện", cls: "bg-violet-500/20 text-violet-300" },
     waiting_chapter_url: { label: "Lỗi cào · Chờ Link Chap 1", cls: "bg-amber-500/20 text-amber-300" },
     rendering: { label: "Đang render Preset", cls: "bg-fuchsia-500/20 text-fuchsia-300" },
+    ripping_prompt: { label: "Đang lấy Prompt TTD (1 part)", cls: "bg-sky-500/20 text-sky-300" },
+    waiting_ai_prompt: { label: "Chờ duyệt/nhập Prompt AI", cls: "bg-amber-500/20 text-amber-300" },
+    generating_ai_video: { label: "Đang tạo video Muse 2", cls: "bg-violet-500/25 text-violet-200" },
     completed: { label: "Hoàn thành", cls: "bg-emerald-500/20 text-emerald-300" },
-    failed: { label: "Lỗi render", cls: "bg-rose-500/20 text-rose-300" },
+    failed: { label: "Lỗi xử lý", cls: "bg-rose-500/20 text-rose-300" },
     cancelled: { label: "Đã hủy", cls: "bg-zinc-800 text-zinc-400" },
   };
   const info = map[status] ?? map.pending;
   return (
     <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${info.cls}`}>
+      {info.label}
+    </span>
+  );
+}
+
+function AiVariantBadge({ status }: { status: AutoAiGenerationVariant["status"] }) {
+  const map: Record<AutoAiGenerationVariant["status"], { label: string; cls: string }> = {
+    pending: { label: "Chờ gửi", cls: "bg-zinc-800 text-zinc-400" },
+    queued: { label: "Đang xếp hàng", cls: "bg-sky-500/20 text-sky-300" },
+    processing: { label: "Đang tạo video", cls: "bg-violet-500/25 text-violet-200" },
+    downloading: { label: "Đang tải về", cls: "bg-indigo-500/25 text-indigo-200" },
+    completed: { label: "Hoàn tất", cls: "bg-emerald-500/20 text-emerald-300" },
+    failed: { label: "Thất bại", cls: "bg-rose-500/20 text-rose-300" },
+    cancelled: { label: "Đã hủy", cls: "bg-zinc-800 text-zinc-400" },
+  };
+  const info = map[status] ?? map.pending;
+  return (
+    <span className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium ${info.cls}`}>
       {info.label}
     </span>
   );

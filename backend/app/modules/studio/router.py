@@ -11,9 +11,11 @@ from app.modules.license.service import require_full_features_license
 from app.modules.media.downloader import VideoDownloader, get_video_downloader
 from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
-from app.modules.studio import auto_pipeline, job_guard, pipeline, service
+from app.modules.studio import ai_video_service, auto_pipeline, job_guard, pipeline, service
 from app.modules.studio.schemas import (
     ActiveStudioJobOut,
+    AiVideoSettingsOut,
+    AiVideoSettingsUpdate,
     AutoPipelineBundleExportRequest,
     AutoPipelineCreateRequest,
     AutoPipelineItemOut,
@@ -25,6 +27,9 @@ from app.modules.studio.schemas import (
     CapcutScanResultOut,
     ColorFilterOut,
     CommentScanOut,
+    DopieEstimateOut,
+    DopieEstimateRequest,
+    DopieStatusOut,
     ElectronBridgeRegisterRequest,
     IconAssetOut,
     OutroAssetOut,
@@ -38,6 +43,7 @@ from app.modules.studio.schemas import (
     StudioSettingsOut,
     StudioSettingsUpdate,
     TestRenderJobOut,
+    TtdSessionStatusOut,
 )
 
 router = APIRouter(prefix="/studio", tags=["Video Studio & Presets"])
@@ -532,3 +538,35 @@ def remove_auto_pipeline_job(
 ) -> Response:
     auto_pipeline.delete_auto_job(db, job_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- AI Video Automation (TTD Ripper 1-part -> Dopie AI Muse 2) ---
+
+
+@router.get("/ai-video/settings", response_model=AiVideoSettingsOut)
+def get_ai_video_settings(db: Session = Depends(get_db)) -> AiVideoSettingsOut:
+    return ai_video_service.get_ai_video_settings(db)
+
+
+@router.put("/ai-video/settings", response_model=AiVideoSettingsOut)
+def put_ai_video_settings(
+    payload: AiVideoSettingsUpdate, db: Session = Depends(get_db)
+) -> AiVideoSettingsOut:
+    return ai_video_service.update_ai_video_settings(db, payload)
+
+
+@router.get("/ai-video/dopie/status", response_model=DopieStatusOut)
+async def get_dopie_status(db: Session = Depends(get_db)) -> DopieStatusOut:
+    return await ai_video_service.fetch_dopie_status(db)
+
+
+@router.post("/ai-video/dopie/estimate", response_model=DopieEstimateOut)
+async def post_dopie_estimate(
+    payload: DopieEstimateRequest, db: Session = Depends(get_db)
+) -> DopieEstimateOut:
+    return await ai_video_service.estimate_dopie_cost(db, payload)
+
+
+@router.get("/ai-video/ttd/status", response_model=TtdSessionStatusOut)
+async def get_ttd_status(db: Session = Depends(get_db)) -> TtdSessionStatusOut:
+    return await ai_video_service.fetch_ttd_status(db)

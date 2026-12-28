@@ -360,11 +360,143 @@ AutoItemStatusLiteral = Literal[
     "waiting_story_url",
     "scraping_story",
     "waiting_chapter_url",
+    "ripping_prompt",
+    "waiting_ai_prompt",
+    "generating_ai_video",
     "rendering",
     "completed",
     "failed",
     "cancelled",
 ]
+
+DopieMuse2ResolutionLiteral = Literal[
+    "720p",
+    "1080p-upscale",
+    "2k-upscale",
+    "2k-sv58-upscale",
+    "4k-upscale",
+    "4k-sv58-upscale",
+]
+
+DopieAspectRatioLiteral = Literal["9:16", "16:9", "1:1", "3:4", "4:3", "21:9"]
+
+
+class DopieMuse2Config(BaseModel):
+    model: Literal["muse-2"] = "muse-2"
+    server_id: str = Field(default="auto", min_length=1, max_length=32)
+    resolution: DopieMuse2ResolutionLiteral = "720p"
+    aspect_ratio: DopieAspectRatioLiteral = "9:16"
+    duration: int = Field(default=10, ge=4, le=60)
+    videos_per_prompt: int = Field(default=1, ge=1, le=10)
+    ripper_mode: Literal["1_part"] = "1_part"
+    show_ripper_window: bool = False
+
+
+class AiVideoSettingsUpdate(BaseModel):
+    dopie_api_key: str | None = None
+    clear_dopie_api_key: bool = False
+    dopie_base_url: str | None = Field(default=None, max_length=255)
+    dopie_default_server_id: str | None = Field(default=None, max_length=32)
+    dopie_default_resolution: DopieMuse2ResolutionLiteral | None = None
+    dopie_default_aspect_ratio: DopieAspectRatioLiteral | None = None
+    dopie_default_duration: int | None = Field(default=None, ge=4, le=60)
+    dopie_default_videos_per_prompt: int | None = Field(default=None, ge=1, le=10)
+    ttd_ripper_url: str | None = Field(default=None, max_length=255)
+
+
+class AiVideoSettingsOut(BaseModel):
+    has_dopie_api_key: bool = False
+    dopie_api_key_masked: str | None = None
+    dopie_base_url: str = "https://dopie.ai.vn/api"
+    dopie_default_model: str = "muse-2"
+    dopie_default_server_id: str = "auto"
+    dopie_default_resolution: DopieMuse2ResolutionLiteral = "720p"
+    dopie_default_aspect_ratio: DopieAspectRatioLiteral = "9:16"
+    dopie_default_duration: int = 10
+    dopie_default_videos_per_prompt: int = 1
+    ttd_ripper_url: str = "https://ttdtools.site/ripper"
+
+
+class DopieServerStatusItemOut(BaseModel):
+    server_id: str
+    server_name: str = ""
+    status: str = "unknown"
+    queue_processing: int = 0
+    queue_waiting: int = 0
+    eta_seconds: int | None = None
+
+
+class DopieStatusOut(BaseModel):
+    configured: bool = False
+    connected: bool = False
+    balance: float | None = None
+    currency: str = "VND"
+    discount_percent: float = 0.0
+    concurrency: int = 15
+    recommended_server_id: str | None = None
+    servers: list[DopieServerStatusItemOut] = Field(default_factory=list)
+    message: str = ""
+
+
+class DopieEstimateRequest(BaseModel):
+    config: DopieMuse2Config = Field(default_factory=DopieMuse2Config)
+    reels_count: int = Field(default=1, ge=1, le=500)
+    sample_prompt: str = Field(
+        default="Cinematic vertical 9:16 dramatic storytelling video with realistic lighting and smooth camera movement.",
+        min_length=1,
+        max_length=10000,
+    )
+
+
+class DopieEstimateOut(BaseModel):
+    model: str = "muse-2"
+    server_id: str | None = None
+    server_name: str | None = None
+    cost_per_video: float = 0.0
+    original_cost_per_video: float = 0.0
+    discount_percent: float = 0.0
+    currency: str = "VND"
+    total_videos: int = 1
+    total_estimated_cost: float = 0.0
+    balance: float | None = None
+    sufficient_balance: bool | None = None
+    message: str = ""
+
+
+class TtdSessionStatusOut(BaseModel):
+    bridge_connected: bool = False
+    logged_in: bool = False
+    cookie_count: int = 0
+    ripper_url: str = "https://ttdtools.site/ripper"
+    message: str = ""
+
+
+class AutoAiGenerationVariantOut(BaseModel):
+    variant_index: int
+    idempotency_key: str = ""
+    generation_id: str | None = None
+    generation_code: str | None = None
+    server_id: str | None = None
+    status: Literal[
+        "pending",
+        "queued",
+        "processing",
+        "downloading",
+        "completed",
+        "failed",
+        "cancelled",
+    ] = "pending"
+    progress: float = 0.0
+    cost: float | None = None
+    currency: str = "VND"
+    refunded: bool = False
+    remote_video_url: str | None = None
+    output_video_path: str | None = None
+    output_filename: str | None = None
+    content_item_id: int | None = None
+    thumbnail_url: str | None = None
+    stream_url: str | None = None
+    error_message: str | None = None
 
 AutoJobStatusLiteral = Literal[
     "queued",
@@ -408,6 +540,9 @@ class AutoPipelineCreateRequest(BaseModel):
         description="Số luồng song song (1..8, null = theo Cài đặt).",
     )
     project_id: int | None = None
+    ai_video_enabled: bool = False
+    ai_pause_before_generate: bool = False
+    ai_video_config: DopieMuse2Config | None = None
 
 
 class AutoPipelineJobResumeRequest(BaseModel):
@@ -429,6 +564,9 @@ class AutoPipelineResumeRequest(BaseModel):
     story_title: str | None = None
     skip_scrape: bool = False
     translate_to_en: bool | None = None
+    ai_prompt: str | None = None
+    retry_rip_prompt: bool = False
+    retry_failed_variants_only: bool = True
 
 
 class AutoRenderedOutputOut(BaseModel):
@@ -474,6 +612,9 @@ class AutoPipelineItemOut(BaseModel):
 
     final_caption: str | None = None
     rendered_outputs: list[AutoRenderedOutputOut] = Field(default_factory=list)
+    ai_prompt: str | None = None
+    ai_prompt_source: str | None = None
+    ai_generations: list[AutoAiGenerationVariantOut] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -490,6 +631,9 @@ class AutoPipelineJobOut(BaseModel):
     max_chapters: int | None = None
     project_id: int | None = None
     project_name: str | None = None
+    ai_video_enabled: bool = False
+    ai_pause_before_generate: bool = False
+    ai_video_config: DopieMuse2Config | None = None
     total_items: int
     completed_items: int
     waiting_items: int

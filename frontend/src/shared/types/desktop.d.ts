@@ -73,6 +73,7 @@ export interface DesktopApi {
   revealInExplorer: (localPath: string) => Promise<boolean>;
   openLocalFolder: (localPath: string) => Promise<boolean>;
   getFacebookSessionStatus?: () => Promise<FbSessionStatus>;
+  getTtdSessionStatus?: () => Promise<FbSessionStatus>;
   extractFacebookCommentLink?: (
     url: string,
     timeoutMs?: number,

@@ -11,6 +11,7 @@ import {
   startElectronBridgeServer,
   stopElectronBridgeServer,
 } from "./fb-bridge";
+import { getTtdSessionStatus } from "./ttd-bridge";
 import {
   hasDownloadedUpdate,
   initAutoUpdater,
@@ -518,6 +519,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle("fb:extract-comment-link", (_event, url: string, timeoutMs?: number) =>
     extractFacebookCommentLinkQueued(url, timeoutMs),
   );
+  ipcMain.handle("ttd:get-session-status", () => getTtdSessionStatus());
   ipcMain.handle("bridge:get-info", () => getElectronBridgeInfo());
 }
 

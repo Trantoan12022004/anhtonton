@@ -19,6 +19,28 @@ class StudioSettings(Base):
     use_nvenc: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     max_concurrent_video_jobs: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     custom_media_dir: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # AI Video Automation (TTD Ripper -> Dopie AI Muse 2)
+    dopie_api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dopie_base_url: Mapped[str] = mapped_column(
+        String(255), default="https://dopie.ai.vn/api", nullable=False
+    )
+    dopie_default_model: Mapped[str] = mapped_column(String(64), default="muse-2", nullable=False)
+    dopie_default_server_id: Mapped[str] = mapped_column(String(32), default="auto", nullable=False)
+    dopie_default_resolution: Mapped[str] = mapped_column(
+        String(32), default="720p", nullable=False
+    )
+    dopie_default_aspect_ratio: Mapped[str] = mapped_column(
+        String(16), default="9:16", nullable=False
+    )
+    dopie_default_duration: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    dopie_default_videos_per_prompt: Mapped[int] = mapped_column(
+        Integer, default=1, nullable=False
+    )
+    ttd_ripper_url: Mapped[str] = mapped_column(
+        String(255), default="https://ttdtools.site/ripper", nullable=False
+    )
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
     )
@@ -179,6 +201,9 @@ class StudioAutoJob(Base):
     project_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("content_projects.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    ai_video_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ai_pause_before_generate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    ai_video_config_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     waiting_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -230,6 +255,11 @@ class StudioAutoItem(Base):
 
     final_caption: Mapped[str | None] = mapped_column(Text, nullable=True)
     rendered_outputs_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+
+    # AI Video (TTD Ripper -> Dopie Muse 2) per-item checkpoint fields
+    ai_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_prompt_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_generations_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

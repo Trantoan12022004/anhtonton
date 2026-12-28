@@ -280,9 +280,129 @@ export type AutoItemStatus =
   | "scraping_story"
   | "waiting_chapter_url"
   | "rendering"
+  | "ripping_prompt"
+  | "waiting_ai_prompt"
+  | "generating_ai_video"
   | "completed"
   | "failed"
   | "cancelled";
+
+export type DopieMuse2Resolution =
+  | "720p"
+  | "1080p-upscale"
+  | "2k-upscale"
+  | "2k-sv58-upscale"
+  | "4k-upscale"
+  | "4k-sv58-upscale";
+
+export type DopieAspectRatio = "9:16" | "16:9" | "1:1" | "3:4" | "4:3" | "21:9";
+
+export interface DopieMuse2Config {
+  model: "muse-2";
+  server_id: string;
+  resolution: DopieMuse2Resolution;
+  aspect_ratio: DopieAspectRatio;
+  duration: number;
+  videos_per_prompt: number;
+  ripper_mode: "1_part";
+  show_ripper_window: boolean;
+}
+
+export interface AiVideoSettings {
+  has_dopie_api_key: boolean;
+  dopie_api_key_masked: string | null;
+  dopie_base_url: string;
+  dopie_default_model: string;
+  dopie_default_server_id: string;
+  dopie_default_resolution: DopieMuse2Resolution;
+  dopie_default_aspect_ratio: DopieAspectRatio;
+  dopie_default_duration: number;
+  dopie_default_videos_per_prompt: number;
+  ttd_ripper_url: string;
+}
+
+export interface AiVideoSettingsUpdate {
+  dopie_api_key?: string | null;
+  clear_dopie_api_key?: boolean;
+  dopie_base_url?: string | null;
+  dopie_default_server_id?: string | null;
+  dopie_default_resolution?: DopieMuse2Resolution | null;
+  dopie_default_aspect_ratio?: DopieAspectRatio | null;
+  dopie_default_duration?: number | null;
+  dopie_default_videos_per_prompt?: number | null;
+  ttd_ripper_url?: string | null;
+}
+
+export interface DopieServerStatusItem {
+  server_id: string;
+  server_name: string;
+  status: string;
+  queue_processing: number;
+  queue_waiting: number;
+  eta_seconds: number | null;
+}
+
+export interface DopieStatus {
+  configured: boolean;
+  connected: boolean;
+  balance: number | null;
+  currency: string;
+  discount_percent: number;
+  concurrency: number;
+  recommended_server_id: string | null;
+  servers: DopieServerStatusItem[];
+  message: string;
+}
+
+export interface DopieEstimate {
+  model: string;
+  server_id: string | null;
+  server_name: string | null;
+  cost_per_video: number;
+  original_cost_per_video: number;
+  discount_percent: number;
+  currency: string;
+  total_videos: number;
+  total_estimated_cost: number;
+  balance: number | null;
+  sufficient_balance: boolean | null;
+  message: string;
+}
+
+export interface TtdSessionStatus {
+  bridge_connected: boolean;
+  logged_in: boolean;
+  cookie_count: number;
+  ripper_url: string;
+  message: string;
+}
+
+export interface AutoAiGenerationVariant {
+  variant_index: number;
+  idempotency_key: string;
+  generation_id: string | null;
+  generation_code: string | null;
+  server_id: string | null;
+  status:
+    | "pending"
+    | "queued"
+    | "processing"
+    | "downloading"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  progress: number;
+  cost: number | null;
+  currency: string;
+  refunded: boolean;
+  remote_video_url: string | null;
+  output_video_path: string | null;
+  output_filename: string | null;
+  content_item_id: number | null;
+  thumbnail_url: string | null;
+  stream_url: string | null;
+  error_message: string | null;
+}
 
 export type AutoJobStatus =
   | "queued"
@@ -338,6 +458,9 @@ export interface AutoPipelineItem {
 
   final_caption: string | null;
   rendered_outputs: AutoRenderedOutput[];
+  ai_prompt?: string | null;
+  ai_prompt_source?: string | null;
+  ai_generations?: AutoAiGenerationVariant[];
   created_at: string;
   updated_at: string;
 }
@@ -354,6 +477,9 @@ export interface AutoPipelineJob {
   max_chapters?: number | null;
   project_id?: number | null;
   project_name?: string | null;
+  ai_video_enabled?: boolean;
+  ai_pause_before_generate?: boolean;
+  ai_video_config?: DopieMuse2Config | null;
   total_items: number;
   completed_items: number;
   waiting_items: number;
