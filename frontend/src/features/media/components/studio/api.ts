@@ -1,12 +1,17 @@
-import { apiDelete, apiGet, apiPatch, apiPost, getBackendBaseUrl } from "../../../../shared/api/client";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut, getBackendBaseUrl } from "../../../../shared/api/client";
 import type {
   ActiveStudioJob,
+  AiVideoSettings,
+  AiVideoSettingsUpdate,
   AutoPipelineItem,
   AutoPipelineJob,
   BatchRenderJob,
   CapcutScanResult,
   ColorFilterItem,
   CommentScanResult,
+  DopieEstimate,
+  DopieMuse2Config,
+  DopieStatus,
   IconAssetItem,
   OutroAssetItem,
   PresetTestRenderResult,
@@ -15,6 +20,7 @@ import type {
   StudioPresetPayload,
   StudioSettings,
   TestRenderJobStatus,
+  TtdSessionStatus,
 } from "./types";
 
 export function fetchStudioSettings(): Promise<StudioSettings> {
@@ -279,6 +285,9 @@ export function startAutoPipelineJob(payload: {
   max_chapters?: number | null;
   max_concurrency?: number | null;
   project_id?: number | null;
+  ai_video_enabled?: boolean;
+  ai_pause_before_generate?: boolean;
+  ai_video_config?: DopieMuse2Config | null;
 }): Promise<AutoPipelineJob> {
   return apiPost<AutoPipelineJob>("/studio/jobs/auto-pipeline", payload);
 }
@@ -350,6 +359,9 @@ export function resumeAutoPipelineItem(
     story_title?: string;
     skip_scrape?: boolean;
     translate_to_en?: boolean | null;
+    ai_prompt?: string;
+    retry_rip_prompt?: boolean;
+    retry_failed_variants_only?: boolean;
   },
 ): Promise<AutoPipelineItem> {
   return apiPost<AutoPipelineItem>(`/studio/jobs/auto-pipeline/items/${itemId}/resume`, payload);
@@ -369,4 +381,30 @@ export function scanAutoPipelineItemComments(itemId: number): Promise<CommentSca
 
 export function registerElectronBridge(url: string, token: string): Promise<void> {
   return apiPost<void>("/studio/internal/electron-bridge", { url, token });
+}
+
+// --- Option 2 Type 2 AI Video (TTD Ripper -> Dopie Muse 2) ---
+
+export function fetchAiVideoSettings(): Promise<AiVideoSettings> {
+  return apiGet<AiVideoSettings>("/studio/ai-video/settings");
+}
+
+export function updateAiVideoSettings(payload: AiVideoSettingsUpdate): Promise<AiVideoSettings> {
+  return apiPut<AiVideoSettings>("/studio/ai-video/settings", payload);
+}
+
+export function fetchDopieStatus(): Promise<DopieStatus> {
+  return apiGet<DopieStatus>("/studio/ai-video/dopie/status");
+}
+
+export function estimateDopieCost(payload: {
+  config: DopieMuse2Config;
+  reels_count: number;
+  sample_prompt?: string;
+}): Promise<DopieEstimate> {
+  return apiPost<DopieEstimate>("/studio/ai-video/dopie/estimate", payload);
+}
+
+export function fetchTtdSessionStatus(): Promise<TtdSessionStatus> {
+  return apiGet<TtdSessionStatus>("/studio/ai-video/ttd/status");
 }

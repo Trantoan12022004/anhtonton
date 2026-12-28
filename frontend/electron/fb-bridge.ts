@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { BrowserWindow, session } from "electron";
+import { getTtdSessionStatus, ripPromptFromTtdQueued } from "./ttd-bridge";
 
 export interface ElectronBridgeInfo {
   url: string;
@@ -401,6 +402,31 @@ export async function startElectronBridgeServer(): Promise<ElectronBridgeInfo> {
       const targetUrl = typeof body.url === "string" ? body.url : "";
       const timeoutMs = typeof body.timeout_ms === "number" ? body.timeout_ms : 20_000;
       const result = await extractFacebookCommentLinkQueued(targetUrl, timeoutMs);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl === "/ttd/session") {
+      const payload = await getTtdSessionStatus();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/ttd/rip-prompt") {
+      const body = await readJsonBody(req);
+      const reelsUrl = typeof body.reels_url === "string" ? body.reels_url : "";
+      const ripperUrl = typeof body.ripper_url === "string" ? body.ripper_url : undefined;
+      const mode = typeof body.mode === "string" ? body.mode : "1_part";
+      const timeoutMs = typeof body.timeout_ms === "number" ? body.timeout_ms : 120_000;
+      const showWindow = Boolean(body.show_window);
+      const result = await ripPromptFromTtdQueued(reelsUrl, {
+        ripperUrl,
+        mode,
+        timeoutMs,
+        showWindow,
+      });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
       return;

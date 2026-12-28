@@ -52,8 +52,10 @@ from app.modules.stories.cms_client import CmsApiClient, get_cms_client
 from app.modules.stories.models import ScrapedStory
 from app.modules.stories.schemas import StoryScrapeAndPublishRequest, StoryScrapeRequest
 from app.modules.stories.scraper import StoryHttpFetcher, get_story_fetcher
+from app.modules.studio import ai_video_service
 from app.modules.studio import service as studio_service
 from app.modules.studio.ai_queue import acquire_heavy_ai_slot
+from app.modules.studio.dopie_client import DopieApiError, get_dopie_client
 from app.modules.studio.fb_comment_extractor import (
     clean_facebook_reels_title,
     extract_story_url_from_facebook_comments,
@@ -67,6 +69,7 @@ from app.modules.studio.job_guard import (
 from app.modules.studio.models import StudioAutoItem, StudioAutoJob, StudioPreset
 from app.modules.studio.render_engine import RenderCancelledError, render_video_with_preset
 from app.modules.studio.schemas import (
+    AutoAiGenerationVariantOut,
     AutoPipelineBundleExportRequest,
     AutoPipelineCreateRequest,
     AutoPipelineItemOut,
@@ -74,11 +77,15 @@ from app.modules.studio.schemas import (
     AutoPipelineJobResumeRequest,
     AutoPipelineResumeRequest,
     AutoRenderedOutputOut,
+    DopieMuse2Config,
 )
 from app.modules.studio.subtitle_engine import WordTiming, transcribe_video_to_words
+from app.modules.studio.ttd_ripper_client import rip_prompt_via_ttd_bridge
 from app.modules.studio.upscale_engine import terminate_subprocess_safely
 
 MAX_AUTO_CONCURRENCY = 8
+AI_VIDEO_POLL_INTERVAL_SECONDS = 6.0
+AI_VIDEO_MAX_POLL_SECONDS = 1200.0
 
 _auto_tasks: set[asyncio.Task[Any]] = set()
 _auto_tasks_by_id: dict[int, asyncio.Task[Any]] = {}
@@ -243,10 +250,42 @@ def _parse_rendered_outputs(raw_json: str | None) -> list[dict[str, Any]]:
     return []
 
 
+def _parse_ai_generations(raw_json: str | None) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(raw_json or "[]")
+        if isinstance(data, list):
+            return [entry for entry in data if isinstance(entry, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _parse_ai_video_config(raw_json: str | None) -> DopieMuse2Config | None:
+    if not raw_json:
+        return None
+    try:
+        data = json.loads(raw_json)
+        if isinstance(data, dict):
+            return DopieMuse2Config.model_validate(data)
+    except Exception:
+        pass
+    return None
+
+
 def _serialize_auto_item(row: StudioAutoItem) -> AutoPipelineItemOut:
     pct = row.progress_percent
     msg = row.progress_message or ""
-    if row.status in ("downloading", "scraping_story", "rendering") and row.id in _live_auto_progress:
+    if (
+        row.status
+        in (
+            "downloading",
+            "scraping_story",
+            "rendering",
+            "ripping_prompt",
+            "generating_ai_video",
+        )
+        and row.id in _live_auto_progress
+    ):
         pct, msg = _live_auto_progress[row.id]
     elif row.status == "completed":
         pct = 100.0
@@ -268,6 +307,43 @@ def _serialize_auto_item(row: StudioAutoItem) -> AutoPipelineItemOut:
                 error_message=entry.get("error_message"),
                 thumbnail_url=out_thumb,
                 stream_url=out_stream,
+            )
+        )
+
+    valid_variant_statuses = {
+        "pending",
+        "queued",
+        "processing",
+        "downloading",
+        "completed",
+        "failed",
+        "cancelled",
+    }
+    ai_gen_list: list[AutoAiGenerationVariantOut] = []
+    for idx, entry in enumerate(_parse_ai_generations(getattr(row, "ai_generations_json", None)), start=1):
+        out_name, out_thumb, out_stream = _file_media_urls(entry.get("output_video_path"))
+        st = str(entry.get("status") or "pending")
+        if st not in valid_variant_statuses:
+            st = "pending"
+        ai_gen_list.append(
+            AutoAiGenerationVariantOut(
+                variant_index=int(entry.get("variant_index") or idx),
+                idempotency_key=str(entry.get("idempotency_key") or ""),
+                generation_id=entry.get("generation_id"),
+                generation_code=entry.get("generation_code"),
+                server_id=entry.get("server_id"),
+                status=st,  # type: ignore[arg-type]
+                progress=round(max(0.0, min(100.0, float(entry.get("progress") or 0.0))), 1),
+                cost=entry.get("cost"),
+                currency=str(entry.get("currency") or "VND"),
+                refunded=bool(entry.get("refunded", False)),
+                remote_video_url=entry.get("remote_video_url"),
+                output_video_path=entry.get("output_video_path"),
+                output_filename=out_name,
+                content_item_id=entry.get("content_item_id"),
+                thumbnail_url=out_thumb,
+                stream_url=out_stream,
+                error_message=entry.get("error_message"),
             )
         )
 
@@ -297,6 +373,9 @@ def _serialize_auto_item(row: StudioAutoItem) -> AutoPipelineItemOut:
         cover_image_url=row.cover_image_url,
         final_caption=row.final_caption,
         rendered_outputs=rendered_list,
+        ai_prompt=getattr(row, "ai_prompt", None),
+        ai_prompt_source=getattr(row, "ai_prompt_source", None),
+        ai_generations=ai_gen_list,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -358,6 +437,9 @@ def _serialize_auto_job(db: Session, job: StudioAutoJob) -> AutoPipelineJobOut:
         max_chapters=getattr(job, "max_chapters", None),
         project_id=getattr(job, "project_id", None),
         project_name=project_name,
+        ai_video_enabled=bool(getattr(job, "ai_video_enabled", False)),
+        ai_pause_before_generate=bool(getattr(job, "ai_pause_before_generate", False)),
+        ai_video_config=_parse_ai_video_config(getattr(job, "ai_video_config_json", None)),
         total_items=job.total_items,
         completed_items=job.completed_items,
         waiting_items=job.waiting_items,
@@ -414,25 +496,55 @@ def _build_export_rows_for_auto_job(db: Session, job: StudioAutoJob) -> list[Exp
         title = (it.story_title or it.reels_title or f"Reels #{it.index_number}").strip()
 
         if is_type2:
-            rows.append(
-                ExportContentRow(
-                    index_number=seq,
-                    video_path="",
-                    video_filename="",
-                    video_stem="",
-                    title=title,
-                    clean_caption=clean_cap,
-                    first_chapter_url=first_ch,
-                    full_caption=full_cap,
-                    source_story_url=it.story_url or "",
-                    source_reels_url=it.reels_url or "",
-                    total_chapters=it.total_chapters,
-                    preset_name="Chờ gắn video",
-                    project_name=proj_name,
-                    status_label="Chưa có video",
+            ai_completed = [
+                g
+                for g in _parse_ai_generations(getattr(it, "ai_generations_json", None))
+                if g.get("status") == "completed" and (g.get("output_video_path") or "").strip()
+            ]
+            if ai_completed:
+                for g in ai_completed:
+                    vp = str(g.get("output_video_path") or "").strip()
+                    p = Path(vp) if vp else None
+                    v_idx = int(g.get("variant_index") or 1)
+                    rows.append(
+                        ExportContentRow(
+                            index_number=seq,
+                            video_path=vp,
+                            video_filename=p.name if p else "",
+                            video_stem=p.stem if p else "",
+                            title=title,
+                            clean_caption=clean_cap,
+                            first_chapter_url=first_ch,
+                            full_caption=full_cap,
+                            source_story_url=it.story_url or "",
+                            source_reels_url=it.reels_url or "",
+                            total_chapters=it.total_chapters,
+                            preset_name=f"Muse 2 (#{v_idx})",
+                            project_name=proj_name,
+                            status_label=status_to_vietnamese_label("ready"),
+                        )
+                    )
+                    seq += 1
+            else:
+                rows.append(
+                    ExportContentRow(
+                        index_number=seq,
+                        video_path="",
+                        video_filename="",
+                        video_stem="",
+                        title=title,
+                        clean_caption=clean_cap,
+                        first_chapter_url=first_ch,
+                        full_caption=full_cap,
+                        source_story_url=it.story_url or "",
+                        source_reels_url=it.reels_url or "",
+                        total_chapters=it.total_chapters,
+                        preset_name="Chờ gắn video",
+                        project_name=proj_name,
+                        status_label="Chưa có video",
+                    )
                 )
-            )
-            seq += 1
+                seq += 1
         else:
             outputs = _parse_rendered_outputs(it.rendered_outputs_json)
             for out in outputs:
@@ -490,13 +602,25 @@ def _refresh_job_status(db: Session, job_id: int, *, sync_excel: bool = False) -
     )
     completed = sum(1 for it in items if it.status == "completed")
     waiting = sum(
-        1 for it in items if it.status in ("waiting_story_url", "waiting_chapter_url")
+        1
+        for it in items
+        if it.status in ("waiting_story_url", "waiting_chapter_url", "waiting_ai_prompt")
     )
     paused = sum(1 for it in items if it.status == "paused")
     failed = sum(1 for it in items if it.status in ("download_failed", "failed"))
     cancelled = sum(1 for it in items if it.status == "cancelled")
     active = sum(
-        1 for it in items if it.status in ("pending", "downloading", "scraping_story", "rendering")
+        1
+        for it in items
+        if it.status
+        in (
+            "pending",
+            "downloading",
+            "scraping_story",
+            "rendering",
+            "ripping_prompt",
+            "generating_ai_video",
+        )
     )
 
     cancel_ev = _auto_cancel_events.get(job_id)
@@ -563,7 +687,14 @@ def recover_orphaned_auto_jobs(db: Session, *, force_all: bool = False) -> int:
             .all()
         )
         for it in items:
-            if it.status in ("pending", "downloading", "scraping_story", "rendering"):
+            if it.status in (
+                "pending",
+                "downloading",
+                "scraping_story",
+                "rendering",
+                "ripping_prompt",
+                "generating_ai_video",
+            ):
                 it.status = "paused"
                 it.progress_message = (
                     "Đã tạm dừng do ứng dụng khởi động lại — bấm Tiếp tục để chạy nối từ bước đang dở."
@@ -646,7 +777,16 @@ def pause_auto_pipeline_job(db: Session, job_id: int) -> AutoPipelineJobOut:
         .all()
     )
     in_flight = [
-        it for it in items if it.status in ("downloading", "scraping_story", "rendering")
+        it
+        for it in items
+        if it.status
+        in (
+            "downloading",
+            "scraping_story",
+            "rendering",
+            "ripping_prompt",
+            "generating_ai_video",
+        )
     ]
     task = _auto_tasks_by_id.get(job_id)
     has_live_task = task is not None and not task.done()
@@ -663,7 +803,14 @@ def pause_auto_pipeline_job(db: Session, job_id: int) -> AutoPipelineJobOut:
         db.commit()
     else:
         for it in items:
-            if it.status in ("pending", "downloading", "scraping_story", "rendering"):
+            if it.status in (
+                "pending",
+                "downloading",
+                "scraping_story",
+                "rendering",
+                "ripping_prompt",
+                "generating_ai_video",
+            ):
                 it.status = "paused"
                 it.progress_message = "Đã tạm dừng — chờ bấm Tiếp tục."
                 it.updated_at = now
@@ -715,7 +862,22 @@ def cancel_auto_pipeline_job(db: Session, job_id: int) -> AutoPipelineJobOut:
         .scalars()
         .all()
     )
+    queued_dopie_ids: list[str] = []
     for it in items:
+        ai_gens = _parse_ai_generations(getattr(it, "ai_generations_json", None))
+        ai_changed = False
+        for g in ai_gens:
+            if g.get("status") == "queued" and g.get("generation_id"):
+                queued_dopie_ids.append(str(g["generation_id"]))
+                g["status"] = "cancelled"
+                g["error_message"] = "Đã hủy bởi người dùng."
+                ai_changed = True
+            elif g.get("status") == "pending":
+                g["status"] = "cancelled"
+                ai_changed = True
+        if ai_changed:
+            it.ai_generations_json = json.dumps(ai_gens, ensure_ascii=False)
+
         if it.status not in ("completed", "failed", "download_failed", "cancelled"):
             cur_pct = _live_auto_progress.get(it.id, (it.progress_percent, ""))[0]
             it.status = "cancelled"
@@ -724,6 +886,28 @@ def cancel_auto_pipeline_job(db: Session, job_id: int) -> AutoPipelineJobOut:
             it.error_message = None
             it.updated_at = now
             _live_auto_progress.pop(it.id, None)
+
+    if queued_dopie_ids:
+        dopie_key = ai_video_service.get_decrypted_dopie_api_key(db)
+        dopie_cfg = ai_video_service.get_ai_video_settings(db)
+        if dopie_key:
+            async def _cancel_queued_dopie(ids: list[str], key: str, base_url: str) -> None:
+                client = get_dopie_client(key, base_url=base_url)
+                for gid in ids:
+                    try:
+                        await client.cancel_generation(gid)
+                    except Exception:
+                        pass
+
+            try:
+                loop = asyncio.get_running_loop()
+                t = loop.create_task(
+                    _cancel_queued_dopie(queued_dopie_ids, dopie_key, dopie_cfg.dopie_base_url)
+                )
+                _auto_tasks.add(t)
+                t.add_done_callback(_auto_tasks.discard)
+            except RuntimeError:
+                pass
 
     job.status = "cancelled"
     job.finished_at = now
@@ -795,16 +979,545 @@ def export_auto_job_bundle(
     )
 
 
-def _resolve_item_resume_stage(item: StudioAutoItem) -> str:
+def _resolve_item_resume_stage(item: StudioAutoItem, *, ai_video_enabled: bool = False) -> str:
     """Determine exact checkpoint stage to resume from without repeating finished work."""
     has_video = bool(item.downloaded_video_path and Path(item.downloaded_video_path).is_file())
+    if ai_video_enabled and getattr(item, "content_source_id", None) is not None:
+        if item.checkpoint_stage == "generate_ai_video" or (getattr(item, "ai_prompt", None) or "").strip():
+            return "generate_ai_video"
+        if item.checkpoint_stage == "rip_prompt":
+            return "rip_prompt"
     if has_video and (item.first_chapter_url or "").strip():
         return "render"
     if has_video and (item.story_url or "").strip():
         return "scrape"
-    if has_video and item.checkpoint_stage in ("scrape", "render"):
+    if has_video and item.checkpoint_stage in ("scrape", "render", "rip_prompt", "generate_ai_video"):
         return "scrape"
     return "download"
+
+
+async def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> bool:
+    """Sleep up to `seconds`, waking early if cancel_event is set. Returns True if cancelled."""
+    if seconds <= 0:
+        return bool(cancel_event and cancel_event.is_set())
+    remaining = float(seconds)
+    while remaining > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        step = min(remaining, 0.5)
+        await asyncio.sleep(step)
+        remaining -= step
+    return bool(cancel_event and cancel_event.is_set())
+
+
+async def _run_type2_ai_video_stages(
+    item_id: int,
+    *,
+    start_stage: str,
+    job_id: int,
+    batch_slug: str,
+    out_dir: Path,
+    job_max_conc: int,
+    job_project_id: int | None,
+    reels_url: str,
+    ai_pause_before_generate: bool,
+    ai_video_config: DopieMuse2Config,
+    session_factory: sessionmaker,
+    local_reserved: set[str],
+    local_reserved_lock: asyncio.Lock,
+    cancel_event: threading.Event | None,
+    mark_item_cancelled: Any,
+) -> None:
+    """Run Type 2 AI video stages: rip_prompt (TTD Ripper 1 part) -> generate_ai_video (Dopie Muse 2) -> auto-attach."""
+
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    # ---- STAGE 4: Rip Prompt via TTD Ripper (1 part) ----
+    if start_stage == "rip_prompt":
+        if _is_cancelled():
+            mark_item_cancelled()
+            return
+
+        with session_factory() as db:
+            it = db.get(StudioAutoItem, item_id)
+            if it is None or it.status == "cancelled":
+                return
+            existing_prompt = (getattr(it, "ai_prompt", None) or "").strip()
+            ai_settings = ai_video_service.get_ai_video_settings(db)
+            ttd_url = ai_settings.ttd_ripper_url
+            if existing_prompt:
+                start_stage = "generate_ai_video"
+            else:
+                it.status = "ripping_prompt"
+                it.checkpoint_stage = "rip_prompt"
+                it.progress_percent = 55.0
+                it.progress_message = "Đang gửi link Reels lên TTD Ripper (chế độ 1 part)..."
+                it.error_message = None
+                it.updated_at = _utcnow()
+                db.commit()
+                _refresh_job_status(db, job_id)
+                _live_auto_progress[item_id] = (
+                    55.0,
+                    "Đang gửi link Reels lên TTD Ripper (chế độ 1 part)...",
+                )
+
+        if start_stage == "rip_prompt":
+            rip_res = await rip_prompt_via_ttd_bridge(
+                reels_url,
+                ripper_url=ttd_url,
+                mode=ai_video_config.ripper_mode,
+                show_window=ai_video_config.show_ripper_window,
+            )
+            if _is_cancelled():
+                mark_item_cancelled()
+                return
+
+            with session_factory() as db:
+                it = db.get(StudioAutoItem, item_id)
+                if it is None or it.status == "cancelled":
+                    return
+                if not rip_res.ok or not (rip_res.prompt or "").strip():
+                    it.status = "waiting_ai_prompt"
+                    it.checkpoint_stage = "rip_prompt"
+                    it.progress_percent = 55.0
+                    it.error_message = (
+                        rip_res.error
+                        or "Không lấy được Prompt tự động từ TTD Ripper."
+                    )
+                    it.progress_message = (
+                        "Không lấy được Prompt tự động — hãy đăng nhập TTD Ripper rồi bấm Rip lại, hoặc dán Prompt thủ công."
+                    )
+                    it.updated_at = _utcnow()
+                    db.commit()
+                    _refresh_job_status(db, job_id, sync_excel=True)
+                    return
+
+                it.ai_prompt = rip_res.prompt.strip()
+                it.ai_prompt_source = "ttd_ripper"
+                it.checkpoint_stage = "generate_ai_video"
+                it.error_message = None
+                it.updated_at = _utcnow()
+
+                if ai_pause_before_generate:
+                    it.status = "waiting_ai_prompt"
+                    it.progress_percent = 62.0
+                    it.progress_message = (
+                        "Đã lấy Prompt (1 part) — kiểm tra/chỉnh sửa rồi bấm 'Tạo video Muse 2'."
+                    )
+                    db.commit()
+                    _refresh_job_status(db, job_id, sync_excel=True)
+                    return
+
+                it.progress_percent = 62.0
+                it.progress_message = "Đã lấy Prompt (1 part) — chuẩn bị gọi Dopie Muse 2..."
+                db.commit()
+                _refresh_job_status(db, job_id)
+                start_stage = "generate_ai_video"
+
+    # ---- STAGE 5: Generate K Videos via Dopie AI (muse-2) & Auto-Attach ----
+    if start_stage == "generate_ai_video":
+        if _is_cancelled():
+            mark_item_cancelled()
+            return
+
+        with session_factory() as db:
+            it = db.get(StudioAutoItem, item_id)
+            if it is None or it.status == "cancelled":
+                return
+
+            prompt_text = (getattr(it, "ai_prompt", None) or "").strip()
+            if not prompt_text:
+                it.status = "waiting_ai_prompt"
+                it.checkpoint_stage = "rip_prompt"
+                it.progress_percent = 55.0
+                it.progress_message = "Chưa có Prompt để tạo video Muse 2 — hãy bấm Rip lại TTD hoặc dán Prompt thủ công."
+                it.updated_at = _utcnow()
+                db.commit()
+                _refresh_job_status(db, job_id)
+                return
+
+            dopie_api_key = ai_video_service.get_decrypted_dopie_api_key(db)
+            ai_settings = ai_video_service.get_ai_video_settings(db)
+            if not dopie_api_key:
+                raise RuntimeError(
+                    "Chưa cấu hình Dopie API Key. Hãy nhập API Key của dopie.ai.vn rồi bấm chạy lại."
+                )
+
+            job_row = db.get(StudioAutoJob, job_id)
+            append_link = (
+                bool(getattr(job_row, "append_link_to_caption", True))
+                if job_row is not None
+                else True
+            )
+            first_ch_url = (it.first_chapter_url or "").strip()
+            final_cap = (it.final_caption or "").strip() or compose_final_caption(
+                it.reels_caption, first_ch_url, append_link=append_link
+            )
+            src_video_raw = it.downloaded_video_path
+            src_video_resolved = (
+                str(Path(src_video_raw).resolve())
+                if src_video_raw and Path(src_video_raw).is_file()
+                else None
+            )
+            story_title = it.story_title or it.reels_title or f"Reels #{it.index_number}"
+            source_story_url = it.story_url
+            total_chapters = it.total_chapters
+            cover_image_url = it.cover_image_url
+
+            content_source_id = getattr(it, "content_source_id", None)
+            if content_source_id is None or db.get(ContentSource, content_source_id) is None:
+                src_row = content_service.create_content_source_record(
+                    db,
+                    ContentSourceCreate(
+                        project_id=job_project_id,
+                        title=story_title[:255],
+                        caption=final_cap,
+                        first_chapter_url=first_ch_url,
+                        source_reels_url=reels_url,
+                        source_story_url=source_story_url,
+                        total_chapters=total_chapters,
+                        cover_image_url=cover_image_url,
+                        sample_video_path=src_video_resolved,
+                        origin_mode="type2_caption_only",
+                        status="waiting_video",
+                    ),
+                    commit=False,
+                )
+                content_source_id = src_row.id
+                it.content_source_id = content_source_id
+
+            target_k = max(1, min(10, int(ai_video_config.videos_per_prompt or 1)))
+            existing_map: dict[int, dict[str, Any]] = {}
+            for entry in _parse_ai_generations(getattr(it, "ai_generations_json", None)):
+                v_i = int(entry.get("variant_index") or 0)
+                if 1 <= v_i <= target_k:
+                    existing_map[v_i] = dict(entry)
+
+            variants_by_idx: dict[int, dict[str, Any]] = {}
+            for v_idx in range(1, target_k + 1):
+                if v_idx in existing_map:
+                    variants_by_idx[v_idx] = existing_map[v_idx]
+                else:
+                    variants_by_idx[v_idx] = {
+                        "variant_index": v_idx,
+                        "idempotency_key": f"att-auto-{job_id}-{item_id}-v{v_idx}",
+                        "retry_count": 0,
+                        "generation_id": None,
+                        "generation_code": None,
+                        "server_id": None,
+                        "status": "pending",
+                        "progress": 0.0,
+                        "cost": None,
+                        "currency": "VND",
+                        "refunded": False,
+                        "remote_video_url": None,
+                        "output_video_path": None,
+                        "content_item_id": None,
+                        "error_message": None,
+                    }
+
+            it.status = "generating_ai_video"
+            it.checkpoint_stage = "generate_ai_video"
+            it.progress_percent = 65.0
+            it.progress_message = f"Đang tạo {target_k} video AI bằng Dopie Muse 2..."
+            it.error_message = None
+            it.ai_generations_json = json.dumps(
+                [variants_by_idx[i] for i in range(1, target_k + 1)],
+                ensure_ascii=False,
+            )
+            it.updated_at = _utcnow()
+            db.commit()
+            _refresh_job_status(db, job_id)
+            _live_auto_progress[item_id] = (
+                65.0,
+                f"Đang tạo {target_k} video AI bằng Dopie Muse 2...",
+            )
+
+        dopie = get_dopie_client(dopie_api_key, base_url=ai_settings.dopie_base_url)
+        variants_lock = asyncio.Lock()
+        ai_sem = asyncio.Semaphore(min(target_k, max(2, job_max_conc * 2), 6))
+
+        async def _persist_variants(status_hint: str | None = None) -> None:
+            async with variants_lock:
+                ordered = [variants_by_idx[i] for i in range(1, target_k + 1)]
+                avg_v = sum(float(v.get("progress") or 0.0) for v in ordered) / max(1, target_k)
+                overall_pct = round(65.0 + (avg_v / 100.0) * 34.0, 1)
+                done_cnt = sum(1 for v in ordered if v.get("status") == "completed")
+                msg = status_hint or f"Đang tạo video Muse 2 ({done_cnt}/{target_k} hoàn tất)..."
+                if not _is_cancelled():
+                    _live_auto_progress[item_id] = (overall_pct, msg)
+                with session_factory() as db_v:
+                    it_v = db_v.get(StudioAutoItem, item_id)
+                    if it_v is not None:
+                        it_v.ai_generations_json = json.dumps(ordered, ensure_ascii=False)
+                        if it_v.status == "generating_ai_video":
+                            it_v.progress_percent = overall_pct
+                            it_v.progress_message = msg
+                        it_v.updated_at = _utcnow()
+                        db_v.commit()
+
+        async def _run_one_variant(v_idx: int) -> dict[str, Any]:
+            entry = variants_by_idx[v_idx]
+            out_vp = entry.get("output_video_path")
+            if entry.get("status") == "completed" and out_vp and Path(str(out_vp)).is_file():
+                entry["progress"] = 100.0
+                return entry
+
+            if _is_cancelled():
+                raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.")
+
+            async with ai_sem:
+                if _is_cancelled():
+                    raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.")
+
+                try:
+                    gen_id = entry.get("generation_id")
+                    cur_status = str(entry.get("status") or "pending")
+                    video_url = entry.get("remote_video_url")
+
+                    # Reuse existing in-flight generation_id (poll-only) so resume never double-charges
+                    if gen_id and cur_status in ("queued", "processing", "downloading"):
+                        state = await dopie.get_generation(str(gen_id))
+                    else:
+                        if gen_id or cur_status in ("failed", "cancelled"):
+                            retry_n = int(entry.get("retry_count") or 0) + 1
+                            entry["retry_count"] = retry_n
+                            idem_key = f"att-auto-{job_id}-{item_id}-v{v_idx}-r{retry_n}"
+                        else:
+                            idem_key = str(
+                                entry.get("idempotency_key")
+                                or f"att-auto-{job_id}-{item_id}-v{v_idx}"
+                            )
+                        entry["idempotency_key"] = idem_key
+                        entry["error_message"] = None
+                        entry["status"] = "queued"
+                        entry["progress"] = 5.0
+                        await _persist_variants(f"Đang gửi yêu cầu Muse 2 #{v_idx}/{target_k}...")
+
+                        state = await dopie.create_muse2_generation(
+                            prompt=prompt_text,
+                            resolution=ai_video_config.resolution,
+                            aspect_ratio=ai_video_config.aspect_ratio,
+                            duration=ai_video_config.duration,
+                            server_id=ai_video_config.server_id,
+                            idempotency_key=idem_key,
+                        )
+                        gen_id = state.id
+                        entry["generation_id"] = gen_id
+                        entry["generation_code"] = state.code
+                        entry["server_id"] = state.server_id
+                        entry["cost"] = state.cost
+                        entry["currency"] = state.currency
+                        entry["status"] = (
+                            "processing" if state.status == "processing" else "queued"
+                        )
+                        entry["progress"] = max(10.0, state.progress)
+                        if state.video_url:
+                            entry["remote_video_url"] = state.video_url
+                        await _persist_variants(
+                            f"Đã xếp hàng Muse 2 #{v_idx}/{target_k} ({state.code or gen_id})..."
+                        )
+
+                    # Poll until succeeded / failed / cancelled
+                    poll_start = asyncio.get_running_loop().time()
+                    consecutive_poll_errors = 0
+                    while state.status not in ("succeeded", "failed", "cancelled"):
+                        if _is_cancelled():
+                            if state.status == "queued" and gen_id:
+                                try:
+                                    await dopie.cancel_generation(str(gen_id))
+                                except Exception:
+                                    pass
+                            raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.")
+
+                        if (
+                            asyncio.get_running_loop().time() - poll_start
+                            > AI_VIDEO_MAX_POLL_SECONDS
+                        ):
+                            raise DopieApiError(
+                                f"Hết thời gian chờ Dopie Muse 2 hoàn thành video #{v_idx} (> {int(AI_VIDEO_MAX_POLL_SECONDS // 60)} phút)."
+                            )
+
+                        cancelled_during_wait = await _sleep_cancellable(
+                            AI_VIDEO_POLL_INTERVAL_SECONDS, cancel_event
+                        )
+                        if cancelled_during_wait:
+                            if state.status == "queued" and gen_id:
+                                try:
+                                    await dopie.cancel_generation(str(gen_id))
+                                except Exception:
+                                    pass
+                            raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.")
+
+                        try:
+                            state = await dopie.get_generation(str(gen_id))
+                            consecutive_poll_errors = 0
+                        except DopieApiError:
+                            consecutive_poll_errors += 1
+                            if consecutive_poll_errors >= 3:
+                                raise
+                            continue
+
+                        entry["generation_code"] = state.code or entry.get("generation_code")
+                        entry["server_id"] = state.server_id or entry.get("server_id")
+                        if state.cost is not None:
+                            entry["cost"] = state.cost
+                        entry["refunded"] = state.refunded
+                        if state.video_url:
+                            entry["remote_video_url"] = state.video_url
+
+                        if state.status == "succeeded":
+                            entry["progress"] = 92.0
+                            break
+                        if state.status in ("failed", "cancelled"):
+                            break
+
+                        entry["status"] = (
+                            "processing" if state.status == "processing" else "queued"
+                        )
+                        entry["progress"] = max(
+                            float(entry.get("progress") or 10.0),
+                            min(90.0, state.progress if state.progress > 0 else 25.0),
+                        )
+                        await _persist_variants(
+                            f"Muse 2 #{v_idx}/{target_k}: {entry['status']} ({int(entry['progress'])}%)..."
+                        )
+
+                    if state.status in ("failed", "cancelled"):
+                        entry["status"] = "cancelled" if state.status == "cancelled" else "failed"
+                        entry["refunded"] = state.refunded
+                        entry["error_message"] = (
+                            state.error_detail
+                            or state.error
+                            or f"Dopie Muse 2 trả trạng thái '{state.status}'."
+                        )
+                        await _persist_variants()
+                        return entry
+
+                    video_url = state.video_url or entry.get("remote_video_url")
+                    if not video_url:
+                        raise DopieApiError(
+                            f"Dopie Muse 2 báo thành công nhưng không có URL tải video cho bản #{v_idx}."
+                        )
+
+                    entry["remote_video_url"] = video_url
+                    entry["status"] = "downloading"
+                    entry["progress"] = 95.0
+                    await _persist_variants(
+                        f"Đang tải video Muse 2 #{v_idx}/{target_k} về máy..."
+                    )
+
+                    async with local_reserved_lock:
+                        out_stem = generate_dated_random_video_stem(
+                            out_dir, ext=".mp4", reserved=local_reserved
+                        )
+                        out_file = (out_dir / f"{out_stem}.mp4").resolve()
+
+                    saved_path = await dopie.download_output_video(
+                        str(video_url), out_file, cancel_event=cancel_event
+                    )
+
+                    preset_label = (
+                        f"Muse 2 · {ai_video_config.resolution} · {ai_video_config.duration}s (#{v_idx})"
+                    )
+                    with session_factory() as db_c:
+                        c_row = content_service.create_content_record(
+                            db_c,
+                            ContentItemCreate(
+                                source_id=content_source_id,
+                                project_id=job_project_id,
+                                title=out_stem,
+                                video_path=str(saved_path),
+                                original_video_path=src_video_resolved,
+                                caption=final_cap,
+                                first_chapter_url=first_ch_url,
+                                source_reels_url=reels_url,
+                                source_story_url=source_story_url,
+                                total_chapters=total_chapters,
+                                cover_image_url=cover_image_url,
+                                preset_id=None,
+                                preset_name=preset_label,
+                                batch_id=batch_slug,
+                                origin_mode="type2_caption_only",
+                                status="ready",
+                            ),
+                            commit=True,
+                        )
+                        content_item_id = c_row.id
+
+                    entry["status"] = "completed"
+                    entry["progress"] = 100.0
+                    entry["output_video_path"] = str(saved_path)
+                    entry["content_item_id"] = content_item_id
+                    entry["error_message"] = None
+                    await _persist_variants(
+                        f"Đã tạo & tự gắn video Muse 2 #{v_idx}/{target_k} vào Kho Content!"
+                    )
+                    try:
+                        with session_factory() as db_u:
+                            record_usage_delta(db_u, videos_rendered=1)
+                    except Exception:
+                        pass
+                    return entry
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if _is_cancelled():
+                        raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.") from exc
+                    detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                    entry["status"] = "failed"
+                    entry["error_message"] = str(detail)
+                    await _persist_variants()
+                    return entry
+
+        try:
+            final_variants = list(
+                await asyncio.gather(*(_run_one_variant(i) for i in range(1, target_k + 1)))
+            )
+        except asyncio.CancelledError:
+            mark_item_cancelled()
+            return
+
+        if _is_cancelled():
+            mark_item_cancelled()
+            return
+
+        ok_count = sum(1 for v in final_variants if v.get("status") == "completed")
+        failed_variants = [v for v in final_variants if v.get("status") != "completed"]
+
+        with session_factory() as db:
+            it = db.get(StudioAutoItem, item_id)
+            if it is not None:
+                it.ai_generations_json = json.dumps(final_variants, ensure_ascii=False)
+                if ok_count == target_k:
+                    it.status = "completed"
+                    it.checkpoint_stage = "done"
+                    it.progress_percent = 100.0
+                    it.progress_message = (
+                        f"Hoàn thành! Đã tạo & tự gắn {ok_count}/{target_k} video Muse 2 vào Kho Content."
+                    )
+                    it.error_message = None
+                else:
+                    it.status = "failed"
+                    it.checkpoint_stage = "generate_ai_video"
+                    it.progress_percent = round(65.0 + (ok_count / max(1, target_k)) * 30.0, 1)
+                    it.progress_message = (
+                        f"Đã tạo {ok_count}/{target_k} video Muse 2 ({len(failed_variants)} video lỗi — bấm 'Tạo lại video lỗi' để chạy bù)."
+                    )
+                    first_err = next(
+                        (
+                            str(v.get("error_message"))
+                            for v in failed_variants
+                            if v.get("error_message")
+                        ),
+                        "Tạo video AI Muse 2 thất bại.",
+                    )
+                    it.error_message = first_err
+                it.updated_at = _utcnow()
+                db.commit()
+            _refresh_job_status(db, job_id, sync_excel=True)
 
 
 async def _call_downloader(
@@ -899,7 +1612,33 @@ async def _run_item_from_stage(
             effective_max_chapters = getattr(job, "max_chapters", None)
             job_project_id = getattr(job, "project_id", None)
             preset_ids = [int(x) for x in json.loads(job.preset_ids_json or "[]") if str(x).isdigit()]
+            ai_video_enabled = bool(getattr(job, "ai_video_enabled", False))
+            ai_pause_before_generate = bool(getattr(job, "ai_pause_before_generate", False))
+            ai_video_config = (
+                _parse_ai_video_config(getattr(job, "ai_video_config_json", None))
+                or DopieMuse2Config()
+            )
             reels_url = item.reels_url
+
+        if start_stage in ("rip_prompt", "generate_ai_video"):
+            await _run_type2_ai_video_stages(
+                item_id,
+                start_stage=start_stage,
+                job_id=job_id,
+                batch_slug=batch_slug,
+                out_dir=out_dir,
+                job_max_conc=job_max_conc,
+                job_project_id=job_project_id,
+                reels_url=reels_url,
+                ai_pause_before_generate=ai_pause_before_generate,
+                ai_video_config=ai_video_config,
+                session_factory=session_factory,
+                local_reserved=local_reserved,
+                local_reserved_lock=local_reserved_lock,
+                cancel_event=cancel_event,
+                mark_item_cancelled=_mark_item_cancelled,
+            )
+            return
 
         effective_render_sem = (
             render_semaphore
@@ -1264,22 +2003,51 @@ async def _run_item_from_stage(
                 it.updated_at = _utcnow()
 
                 if is_type2_caption_only:
-                    it.status = "completed"
-                    it.checkpoint_stage = "done"
-                    it.progress_percent = 100.0
+                    if not ai_video_enabled:
+                        it.status = "completed"
+                        it.checkpoint_stage = "done"
+                        it.progress_percent = 100.0
+                        it.progress_message = (
+                            "Hoàn thành Kiểu 2! Đã lưu Gói Nguồn (kèm Video mẫu đối chiếu) vào Tab Content — sẵn sàng gắn nhiều video."
+                        )
+                        db.commit()
+                        _refresh_job_status(db, job_id, sync_excel=True)
+                        return
+
+                    it.checkpoint_stage = "rip_prompt"
+                    it.progress_percent = 52.0
                     it.progress_message = (
-                        "Hoàn thành Kiểu 2! Đã lưu Gói Nguồn (kèm Video mẫu đối chiếu) vào Tab Content — sẵn sàng gắn nhiều video."
+                        "Đã lưu Gói Nguồn — chuyển sang bước lấy Prompt từ TTD Ripper (1 part)..."
                     )
                     db.commit()
-                    _refresh_job_status(db, job_id, sync_excel=True)
-                    return
+                    _refresh_job_status(db, job_id)
+                else:
+                    existing_outputs = _parse_rendered_outputs(it.rendered_outputs_json)
+                    it.status = "rendering"
+                    it.progress_percent = 58.0
+                    it.progress_message = f"Đang render {len(preset_ids)} Preset..."
+                    db.commit()
+                    _refresh_job_status(db, job_id)
 
-                existing_outputs = _parse_rendered_outputs(it.rendered_outputs_json)
-                it.status = "rendering"
-                it.progress_percent = 58.0
-                it.progress_message = f"Đang render {len(preset_ids)} Preset..."
-                db.commit()
-                _refresh_job_status(db, job_id)
+            if is_type2_caption_only and ai_video_enabled:
+                await _run_type2_ai_video_stages(
+                    item_id,
+                    start_stage="rip_prompt",
+                    job_id=job_id,
+                    batch_slug=batch_slug,
+                    out_dir=out_dir,
+                    job_max_conc=job_max_conc,
+                    job_project_id=job_project_id,
+                    reels_url=reels_url,
+                    ai_pause_before_generate=ai_pause_before_generate,
+                    ai_video_config=ai_video_config,
+                    session_factory=session_factory,
+                    local_reserved=local_reserved,
+                    local_reserved_lock=local_reserved_lock,
+                    cancel_event=cancel_event,
+                    mark_item_cancelled=_mark_item_cancelled,
+                )
+                return
 
             # Build map of already-completed presets so resume never duplicates finished renders
             completed_by_pid: dict[int, dict[str, Any]] = {}
@@ -1779,9 +2547,32 @@ async def start_auto_pipeline_job(
         )
 
     preset_objs = []
+    ai_video_enabled_flag = False
+    ai_pause_before_generate_flag = False
+    ai_video_config_json_str: str | None = None
+
     if payload.pipeline_mode == "caption_only_wait_video":
         require_full_features_license(db)
         unique_preset_ids: list[int] = []
+        if payload.ai_video_enabled:
+            dopie_key = ai_video_service.get_decrypted_dopie_api_key(db)
+            if not dopie_key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Chưa cấu hình Dopie API Key. Hãy nhập API Key của dopie.ai.vn trong bảng Cấu hình AI Video trước khi chạy.",
+                )
+            ai_defaults = ai_video_service.get_ai_video_settings(db)
+            eff_cfg = payload.ai_video_config or DopieMuse2Config(
+                model="muse-2",
+                server_id=ai_defaults.dopie_default_server_id,
+                resolution=ai_defaults.dopie_default_resolution,
+                aspect_ratio=ai_defaults.dopie_default_aspect_ratio,
+                duration=ai_defaults.dopie_default_duration,
+                videos_per_prompt=ai_defaults.dopie_default_videos_per_prompt,
+            )
+            ai_video_enabled_flag = True
+            ai_pause_before_generate_flag = bool(payload.ai_pause_before_generate)
+            ai_video_config_json_str = eff_cfg.model_dump_json()
     else:
         unique_preset_ids = list(dict.fromkeys(payload.preset_ids))
         if not unique_preset_ids:
@@ -1840,6 +2631,9 @@ async def start_auto_pipeline_job(
             translate_to_en=payload.translate_to_en,
             max_chapters=payload.max_chapters,
             project_id=payload.project_id,
+            ai_video_enabled=ai_video_enabled_flag,
+            ai_pause_before_generate=ai_pause_before_generate_flag,
+            ai_video_config_json=ai_video_config_json_str,
             total_items=len(cleaned_urls),
             completed_items=0,
             waiting_items=0,
@@ -1894,6 +2688,8 @@ async def start_auto_pipeline_job(
             )
             return _serialize_auto_job(db, job)
 
+    _auto_pause_requested.discard(job_id)
+    _auto_cancel_events[job_id] = threading.Event()
     inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
     await _run_auto_job(
         job_id,
@@ -1970,9 +2766,10 @@ async def resume_auto_pipeline_job(
 
         item_stage_map: dict[int, str] = {}
         now = _utcnow()
+        job_ai_enabled = bool(getattr(job, "ai_video_enabled", False))
         for it in items:
             if it.status in runnable_statuses:
-                stage = _resolve_item_resume_stage(it)
+                stage = _resolve_item_resume_stage(it, ai_video_enabled=job_ai_enabled)
                 item_stage_map[it.id] = stage
                 it.status = "pending"
                 it.error_message = None
@@ -1981,6 +2778,10 @@ async def resume_auto_pipeline_job(
                     if stage == "download"
                     else "Đang chờ chạy tiếp từ bước cào truyện..."
                     if stage == "scrape"
+                    else "Đang chờ lấy Prompt từ TTD Ripper..."
+                    if stage == "rip_prompt"
+                    else "Đang chờ tạo tiếp video AI Muse 2..."
+                    if stage == "generate_ai_video"
                     else (
                         "Đang chờ chạy tiếp bước tạo Gói Nguồn..."
                         if is_type2_job
@@ -2014,6 +2815,8 @@ async def resume_auto_pipeline_job(
             )
             return _serialize_auto_job(db, job)
 
+    _auto_pause_requested.discard(job_id)
+    _auto_cancel_events[job_id] = threading.Event()
     inline_factory = sessionmaker(bind=db.get_bind(), autoflush=False, autocommit=False)
     await _run_auto_job(
         job_id,
@@ -2057,7 +2860,13 @@ async def resume_auto_pipeline_item(
         require_full_features_license(db)
 
     ensure_no_other_studio_job_running(db, exclude_auto_job_id=item.job_id)
-    if item.status in ("downloading", "scraping_story", "rendering"):
+    if item.status in (
+        "downloading",
+        "scraping_story",
+        "rendering",
+        "ripping_prompt",
+        "generating_ai_video",
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Dòng này đang chạy, vui lòng chờ hoàn tất bước hiện tại.",
@@ -2075,8 +2884,35 @@ async def resume_auto_pipeline_item(
     if payload.total_chapters is not None:
         item.total_chapters = payload.total_chapters
 
+    parent_ai_enabled = bool(getattr(parent_job, "ai_video_enabled", False)) if parent_job is not None else False
+
     # Decide which stage to resume from
-    if payload.first_chapter_url is not None and payload.first_chapter_url.strip():
+    if payload.retry_rip_prompt:
+        item.ai_prompt = None
+        item.ai_prompt_source = None
+        start_stage = "rip_prompt"
+    elif payload.ai_prompt is not None and payload.ai_prompt.strip():
+        cleaned_prompt = payload.ai_prompt.strip()
+        if cleaned_prompt != (item.ai_prompt or "").strip():
+            item.ai_prompt_source = "manual"
+        item.ai_prompt = cleaned_prompt
+        start_stage = "generate_ai_video"
+    elif (
+        is_type2_parent
+        and parent_ai_enabled
+        and (
+            item.status == "waiting_ai_prompt"
+            or item.checkpoint_stage in ("rip_prompt", "generate_ai_video")
+        )
+        and payload.first_chapter_url is None
+        and not payload.skip_scrape
+        and payload.story_url is None
+    ):
+        if (item.ai_prompt or "").strip():
+            start_stage = "generate_ai_video"
+        else:
+            start_stage = "rip_prompt"
+    elif payload.first_chapter_url is not None and payload.first_chapter_url.strip():
         item.first_chapter_url = payload.first_chapter_url.strip()
         start_stage = "render"
     elif payload.skip_scrape:
@@ -2090,16 +2926,22 @@ async def resume_auto_pipeline_item(
         start_stage = "scrape"
 
     item.error_message = None
-    item.status = "scraping_story" if start_stage == "scrape" else "rendering"
-    item.progress_message = (
-        "Đang cào & đăng truyện từ link bạn nhập..."
-        if start_stage == "scrape"
-        else (
+    if start_stage == "rip_prompt":
+        item.status = "ripping_prompt"
+        item.progress_message = "Đang gửi link Reels lên TTD Ripper (1 part)..."
+    elif start_stage == "generate_ai_video":
+        item.status = "generating_ai_video"
+        item.progress_message = "Đang tạo video AI bằng Dopie Muse 2..."
+    elif start_stage == "scrape":
+        item.status = "scraping_story"
+        item.progress_message = "Đang cào & đăng truyện từ link bạn nhập..."
+    else:
+        item.status = "rendering"
+        item.progress_message = (
             "Đang tạo Gói Nguồn & lưu vào Tab Content..."
             if is_type2_parent
             else "Đang render Preset & lưu vào Tab Content..."
         )
-    )
     item.updated_at = _utcnow()
     db.commit()
     _refresh_job_status(db, item.job_id)
