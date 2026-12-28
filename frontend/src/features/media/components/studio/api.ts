@@ -393,8 +393,8 @@ export function updateAiVideoSettings(payload: AiVideoSettingsUpdate): Promise<A
   return apiPut<AiVideoSettings>("/studio/ai-video/settings", payload);
 }
 
-export function fetchDopieStatus(): Promise<DopieStatus> {
-  return apiGet<DopieStatus>("/studio/ai-video/dopie/status");
+export function fetchDopieStatus(refresh = false): Promise<DopieStatus> {
+  return apiGet<DopieStatus>(`/studio/ai-video/dopie/status${refresh ? "?refresh=true" : ""}`);
 }
 
 export function estimateDopieCost(payload: {

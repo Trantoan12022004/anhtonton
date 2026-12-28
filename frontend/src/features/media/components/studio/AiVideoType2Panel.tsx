@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   Server,
   Sparkles,
   Trash2,
+  Zap,
 } from "lucide-react";
 import {
   estimateDopieCost,
@@ -24,7 +25,7 @@ import {
 import type {
   DopieAspectRatio,
   DopieMuse2Config,
-  DopieMuse2Resolution,
+  DopieServerStatusItem,
 } from "./types";
 
 interface AiVideoType2PanelProps {
@@ -38,26 +39,40 @@ interface AiVideoType2PanelProps {
   onDopieConfiguredChange?: (configured: boolean) => void;
 }
 
-const RESOLUTION_OPTIONS: { value: DopieMuse2Resolution; label: string }[] = [
-  { value: "720p", label: "720p (Nhanh · Tiết kiệm)" },
-  { value: "1080p-upscale", label: "1080p Upscale" },
-  { value: "2k-upscale", label: "2K Upscale" },
-  { value: "2k-sv58-upscale", label: "2K SV58 Upscale" },
-  { value: "4k-upscale", label: "4K Upscale" },
-  { value: "4k-sv58-upscale", label: "4K SV58 Upscale" },
+const RESOLUTION_LABELS: Record<string, string> = {
+  "720p": "720p (Gốc · Nhanh & Tiết kiệm)",
+  "1080p": "1080p (HD gốc)",
+  "1080p-upscale": "1080p Upscale",
+  "2k": "2K (Gốc)",
+  "2k-upscale": "2K Upscale",
+  "2k-sv58-upscale": "2K SV58 Upscale",
+  "4k": "4K (Gốc)",
+  "4k-upscale": "4K Upscale",
+  "4k-sv58-upscale": "4K SV58 Upscale",
+};
+
+const DEFAULT_RESOLUTIONS = [
+  "720p",
+  "1080p-upscale",
+  "2k-upscale",
+  "2k-sv58-upscale",
+  "4k-upscale",
+  "4k-sv58-upscale",
 ];
 
-const ASPECT_RATIO_OPTIONS: { value: DopieAspectRatio; label: string }[] = [
-  { value: "9:16", label: "9:16 (Reels dọc)" },
-  { value: "16:9", label: "16:9 (Ngang)" },
-  { value: "1:1", label: "1:1 (Vuông)" },
-  { value: "3:4", label: "3:4" },
-  { value: "4:3", label: "4:3" },
-  { value: "21:9", label: "21:9 (Điện ảnh)" },
-];
+const ASPECT_RATIO_LABELS: Record<string, string> = {
+  "9:16": "9:16 (Reels dọc)",
+  "16:9": "16:9 (Ngang)",
+  "1:1": "1:1 (Vuông)",
+  "3:4": "3:4",
+  "4:3": "4:3",
+  "21:9": "21:9 (Điện ảnh)",
+};
+
+const DEFAULT_ASPECT_RATIOS: DopieAspectRatio[] = ["9:16", "16:9", "1:1", "3:4", "4:3", "21:9"];
 
 const QUICK_COUNTS = [1, 2, 3, 5];
-const QUICK_DURATIONS = [5, 8, 10, 12, 15];
+const DEFAULT_QUICK_DURATIONS = [5, 8, 10, 12, 15];
 
 async function openInAppWindow(url: string, title: string): Promise<void> {
   if (window.desktopApi?.openInAppBrowser) {
@@ -79,6 +94,25 @@ function formatMoney(val: number | null | undefined, currency = "VND"): string {
   return `${formatted} ${currency}`;
 }
 
+function isServerHealthy(s: DopieServerStatusItem): boolean {
+  const st = (s.status || "").toLowerCase();
+  return s.enabled && !s.maintenance && (st === "healthy" || st === "online" || st === "active");
+}
+
+function formatServerPriceSummary(s: DopieServerStatusItem): string {
+  const cur = s.currency || "VND";
+  const fmt = (n: number) => new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 }).format(n);
+  if (!s.supports_duration) {
+    const flat = s.default_price ?? s.min_price;
+    return flat != null ? `trọn gói ${fmt(flat)} ${cur}` : "";
+  }
+  if (s.price_10s != null && s.min_price != null && Math.abs(s.price_10s - s.min_price) > 1) {
+    return `từ ${fmt(s.min_price)} · ~${fmt(s.price_10s)} ${cur}/10s`;
+  }
+  const p = s.price_10s ?? s.min_price ?? s.default_price;
+  return p != null ? `~${fmt(p)} ${cur}` : "";
+}
+
 export function AiVideoType2Panel({
   enabled,
   onToggleEnabled,
@@ -94,6 +128,7 @@ export function AiVideoType2Panel({
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [keyNotice, setKeyNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [hydratedDefaults, setHydratedDefaults] = useState(false);
+  const [refreshingServers, setRefreshingServers] = useState(false);
 
   const settingsQuery = useQuery({
     queryKey: ["studio-ai-video-settings"],
@@ -102,7 +137,7 @@ export function AiVideoType2Panel({
 
   const dopieStatusQuery = useQuery({
     queryKey: ["studio-ai-video-dopie-status"],
-    queryFn: fetchDopieStatus,
+    queryFn: () => fetchDopieStatus(false),
     enabled,
     staleTime: 25_000,
   });
@@ -122,6 +157,7 @@ export function AiVideoType2Panel({
       setHydratedDefaults(true);
       onChangeConfig({
         ...config,
+        model: s.dopie_default_model || "auto",
         server_id: s.dopie_default_server_id || "auto",
         resolution: s.dopie_default_resolution || "720p",
         aspect_ratio: s.dopie_default_aspect_ratio || "9:16",
@@ -143,10 +179,127 @@ export function AiVideoType2Panel({
 
   const effectiveReels = Math.max(1, reelsCount);
   const hasDopieKey = Boolean(settingsQuery.data?.has_dopie_api_key);
+  const dopieStatus = dopieStatusQuery.data;
+  const allServers = dopieStatus?.servers ?? [];
+
+  const recommendedServer = useMemo(() => {
+    if (!allServers.length) return null;
+    return (
+      allServers.find((s) => s.is_recommended) ??
+      allServers.find((s) => s.model_id === dopieStatus?.recommended_model_id) ??
+      allServers.find(isServerHealthy) ??
+      allServers[0]
+    );
+  }, [allServers, dopieStatus?.recommended_model_id]);
+
+  const isAutoOptimal = config.model === "auto" || !config.model;
+
+  const activeServer: DopieServerStatusItem | null = useMemo(() => {
+    if (!allServers.length) return null;
+    if (isAutoOptimal) return recommendedServer;
+    return (
+      allServers.find(
+        (s) =>
+          s.model_id === config.model &&
+          (config.server_id === "auto" || s.server_id.toLowerCase() === config.server_id.toLowerCase()),
+      ) ??
+      allServers.find((s) => s.model_id === config.model) ??
+      recommendedServer
+    );
+  }, [allServers, isAutoOptimal, config.model, config.server_id, recommendedServer]);
+
+  const availableResolutions = useMemo(() => {
+    const list = activeServer?.supported_resolutions?.length
+      ? activeServer.supported_resolutions
+      : DEFAULT_RESOLUTIONS;
+    return Array.from(new Set(list));
+  }, [activeServer]);
+
+  const availableAspectRatios = useMemo(() => {
+    const list = activeServer?.supported_aspect_ratios?.length
+      ? (activeServer.supported_aspect_ratios as DopieAspectRatio[])
+      : DEFAULT_ASPECT_RATIOS;
+    return Array.from(new Set(list));
+  }, [activeServer]);
+
+  const quickDurations = useMemo(() => {
+    if (!activeServer) return DEFAULT_QUICK_DURATIONS;
+    if (!activeServer.supports_duration) return [];
+    if (!activeServer.duration_is_continuous && activeServer.duration_options.length > 0) {
+      return activeServer.duration_options;
+    }
+    const dMin = activeServer.duration_min ?? 4;
+    const dMax = activeServer.duration_max ?? 60;
+    const candidates = Array.from(
+      new Set([dMin, 5, 8, 10, 15, 30, dMax].filter((d) => d >= dMin && d <= dMax)),
+    ).sort((a, b) => a - b);
+    return candidates.slice(0, 6);
+  }, [activeServer]);
+
+  const durMin = activeServer?.duration_min ?? 1;
+  const durMax = activeServer?.duration_max ?? 60;
+  const isDiscreteDuration = Boolean(
+    activeServer &&
+      activeServer.supports_duration &&
+      !activeServer.duration_is_continuous &&
+      activeServer.duration_options.length > 0,
+  );
+
+  // Keep config duration/resolution/aspect_ratio strictly valid for the active server
+  useEffect(() => {
+    if (!activeServer) return;
+    let nextDur = config.duration;
+    let nextRes = config.resolution;
+    let nextAr = config.aspect_ratio;
+
+    if (activeServer.supports_duration) {
+      if (activeServer.duration_options.length > 0) {
+        if (!activeServer.duration_options.includes(nextDur)) {
+          nextDur = activeServer.duration_options.reduce((best, cur) =>
+            Math.abs(cur - nextDur) < Math.abs(best - nextDur) ? cur : best,
+          );
+        }
+      } else {
+        const mn = activeServer.duration_min ?? 1;
+        const mx = activeServer.duration_max ?? 60;
+        if (nextDur < mn || nextDur > mx) {
+          nextDur = Math.max(mn, Math.min(mx, nextDur));
+        }
+      }
+    }
+    if (
+      activeServer.supported_resolutions.length > 0 &&
+      !activeServer.supported_resolutions.includes(nextRes)
+    ) {
+      nextRes = activeServer.supported_resolutions[0];
+    }
+    if (
+      activeServer.supported_aspect_ratios.length > 0 &&
+      !activeServer.supported_aspect_ratios.includes(nextAr)
+    ) {
+      nextAr = (activeServer.supported_aspect_ratios.includes("9:16")
+        ? "9:16"
+        : activeServer.supported_aspect_ratios[0]) as DopieAspectRatio;
+    }
+
+    if (
+      nextDur !== config.duration ||
+      nextRes !== config.resolution ||
+      nextAr !== config.aspect_ratio
+    ) {
+      onChangeConfig({
+        ...config,
+        duration: nextDur,
+        resolution: nextRes,
+        aspect_ratio: nextAr,
+      });
+    }
+  }, [activeServer?.model_id]);
 
   const estimateQuery = useQuery({
     queryKey: [
       "studio-ai-video-dopie-estimate",
+      config.model,
       config.server_id,
       config.resolution,
       config.aspect_ratio,
@@ -175,7 +328,7 @@ export function AiVideoType2Panel({
       setKeyNotice({
         tone: "ok",
         text: updated.has_dopie_api_key
-          ? `Đã lưu Dopie API Key (${updated.dopie_api_key_masked || "đã cấu hình"}).`
+          ? `Đã lưu cấu hình Dopie (${updated.dopie_api_key_masked || "đã cấu hình"}).`
           : "Đã xóa Dopie API Key.",
       });
       void queryClient.invalidateQueries({ queryKey: ["studio-ai-video-dopie-status"] });
@@ -186,8 +339,68 @@ export function AiVideoType2Panel({
     },
   });
 
+  const handleRefreshDopie = async () => {
+    setRefreshingServers(true);
+    try {
+      const fresh = await fetchDopieStatus(true);
+      queryClient.setQueryData(["studio-ai-video-dopie-status"], fresh);
+      void queryClient.invalidateQueries({ queryKey: ["studio-ai-video-dopie-estimate"] });
+    } finally {
+      setRefreshingServers(false);
+    }
+  };
+
+  const handleSelectServerValue = (val: string) => {
+    if (val === "auto") {
+      onChangeConfig({
+        ...config,
+        model: "auto",
+        server_id: "auto",
+      });
+      return;
+    }
+    const chosen = allServers.find((s) => s.model_id === val);
+    if (!chosen) return;
+
+    let nextRes = config.resolution;
+    if (chosen.supported_resolutions.length > 0 && !chosen.supported_resolutions.includes(nextRes)) {
+      nextRes = chosen.supported_resolutions[0];
+    }
+    let nextAr = config.aspect_ratio;
+    if (
+      chosen.supported_aspect_ratios.length > 0 &&
+      !chosen.supported_aspect_ratios.includes(nextAr)
+    ) {
+      nextAr = (chosen.supported_aspect_ratios.includes("9:16")
+        ? "9:16"
+        : chosen.supported_aspect_ratios[0]) as DopieAspectRatio;
+    }
+    let nextDur = config.duration;
+    if (chosen.supports_duration) {
+      if (chosen.duration_options.length > 0 && !chosen.duration_options.includes(nextDur)) {
+        nextDur = chosen.duration_options.reduce((best, cur) =>
+          Math.abs(cur - nextDur) < Math.abs(best - nextDur) ? cur : best,
+        );
+      } else {
+        const mn = chosen.duration_min ?? 1;
+        const mx = chosen.duration_max ?? 60;
+        nextDur = Math.max(mn, Math.min(mx, nextDur));
+      }
+    }
+
+    onChangeConfig({
+      ...config,
+      model: chosen.model_id,
+      server_id: chosen.server_id,
+      resolution: nextRes,
+      aspect_ratio: nextAr,
+      duration: nextDur,
+    });
+  };
+
   const saveDefaultsToBackend = () => {
     saveSettingsMutation.mutate({
+      dopie_default_model: config.model,
       dopie_default_server_id: config.server_id,
       dopie_default_resolution: config.resolution,
       dopie_default_aspect_ratio: config.aspect_ratio,
@@ -198,12 +411,10 @@ export function AiVideoType2Panel({
 
   const ttdUrl = settingsQuery.data?.ttd_ripper_url || "https://ttdtools.site/ripper";
   const ttdStatus = ttdStatusQuery.data;
-  const dopieStatus = dopieStatusQuery.data;
   const estimate = estimateQuery.data;
-  const sv60Info =
-    dopieStatus?.servers.find((s) => s.server_id.toLowerCase() === "sv60") ??
-    dopieStatus?.servers[0] ??
-    null;
+  const healthyCount =
+    dopieStatus?.healthy_servers_count ?? allServers.filter(isServerHealthy).length;
+  const totalCount = dopieStatus?.total_servers_count ?? allServers.length;
 
   return (
     <div className="space-y-3">
@@ -232,7 +443,7 @@ export function AiVideoType2Panel({
             </div>
             <p className="mt-0.5 text-[11px] text-zinc-300">
               {enabled
-                ? "Mỗi Reels sau khi cào truyện & tạo Gói Nguồn sẽ tự gửi lên ttdtools.site/ripper (1 part) → lấy Prompt → gọi Dopie muse-2 tạo K video → tải về & tự gắn vào Kho Content."
+                ? "Mỗi Reels sau khi cào truyện & tạo Gói Nguồn sẽ tự gửi lên ttdtools.site/ripper (1 part) → lấy Prompt → gọi Dopie Muse 2 tạo K video → tải về & tự gắn vào Kho Content."
                 : "Đang tắt (Kiểu 2 chuẩn): chỉ tạo Gói Nguồn (Caption + Link Chap 1 + Video mẫu đối chiếu) chờ bạn tự gắn video sau."}
             </p>
           </div>
@@ -313,19 +524,14 @@ export function AiVideoType2Panel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      void queryClient.invalidateQueries({
-                        queryKey: ["studio-ai-video-dopie-status"],
-                      });
-                      void queryClient.invalidateQueries({
-                        queryKey: ["studio-ai-video-dopie-estimate"],
-                      });
-                    }}
+                    onClick={() => void handleRefreshDopie()}
                     className="rounded p-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                    title="Làm mới số dư & trạng thái server Dopie"
+                    title="Làm mới số dư & danh sách toàn bộ server Muse 2"
                   >
                     <RefreshCw
-                      className={`h-3 w-3 ${dopieStatusQuery.isFetching ? "animate-spin" : ""}`}
+                      className={`h-3 w-3 ${
+                        dopieStatusQuery.isFetching || refreshingServers ? "animate-spin" : ""
+                      }`}
                     />
                   </button>
                 </div>
@@ -344,24 +550,20 @@ export function AiVideoType2Panel({
                 ) : dopieStatusQuery.isLoading ? (
                   <span className="inline-flex items-center gap-1 text-zinc-400">
                     <Loader2 className="h-3 w-3 animate-spin" />
-                    Đang kiểm tra...
+                    Đang tải server...
                   </span>
                 ) : (
                   <span className="truncate text-rose-300" title={dopieStatus?.message}>
                     {dopieStatus?.message || "Lỗi kết nối Dopie"}
                   </span>
                 )}
-                {sv60Info && (
+                {totalCount > 0 && (
                   <span
-                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
-                      sv60Info.status === "healthy" || sv60Info.status === "online"
-                        ? "bg-emerald-500/15 text-emerald-300"
-                        : "bg-amber-500/15 text-amber-300"
-                    }`}
-                    title={`Đang xử lý: ${sv60Info.queue_processing}, Chờ: ${sv60Info.queue_waiting}`}
+                    className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300"
+                    title="Số server Muse Video 2 đang hoạt động trên Dopie AI"
                   >
                     <Server className="h-2.5 w-2.5" />
-                    {sv60Info.server_id.toUpperCase()} · {sv60Info.queue_processing + sv60Info.queue_waiting} hàng đợi
+                    {healthyCount}/{totalCount} server
                   </span>
                 )}
               </div>
@@ -444,6 +646,69 @@ export function AiVideoType2Panel({
             </div>
           )}
 
+          {/* Full-width Muse 2 Server Picker (ALL servers loaded, cheapest optimal default) */}
+          <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-100">
+                <Server className="h-3.5 w-3.5 text-violet-400" />
+                Chọn Server Muse Video 2 ({totalCount > 0 ? `${totalCount} server` : "đang tải..."})
+              </span>
+              {!isAutoOptimal && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectServerValue("auto")}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  <Zap className="h-2.5 w-2.5" />
+                  Về mặc định rẻ nhất
+                </button>
+              )}
+            </div>
+
+            <select
+              value={isAutoOptimal ? "auto" : config.model}
+              onChange={(e) => handleSelectServerValue(e.target.value)}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-xs text-white focus:border-violet-500 focus:outline-none"
+            >
+              <option value="auto">
+                ⚡ Tự động — Rẻ nhất &amp; Tối ưu nhất
+                {recommendedServer
+                  ? ` (→ ${recommendedServer.server_name} · ${recommendedServer.duration_summary} · ${formatServerPriceSummary(recommendedServer)})`
+                  : ""}
+              </option>
+              {allServers.map((srv) => {
+                const healthy = isServerHealthy(srv);
+                const priceTxt = formatServerPriceSummary(srv);
+                const prefix = srv.is_recommended ? "★ Rẻ nhất · " : healthy ? "" : "[Bảo trì] ";
+                return (
+                  <option key={srv.model_id} value={srv.model_id} disabled={!healthy}>
+                    {prefix}
+                    {srv.display_name} [{srv.duration_summary}]
+                    {priceTxt ? ` — ${priceTxt}` : ""}
+                  </option>
+                );
+              })}
+            </select>
+
+            {activeServer && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-zinc-400">
+                <span className="truncate">
+                  {isAutoOptimal ? "Tự động chọn: " : "Đang dùng: "}
+                  <strong className="text-violet-200">{activeServer.display_name}</strong>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                    Thời lượng: {activeServer.duration_summary}
+                  </span>
+                  <span className="shrink-0 text-emerald-300">
+                    {formatServerPriceSummary(activeServer)}
+                    {isAutoOptimal ? " · Tự failover" : ""}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Muse 2 Parameters Grid */}
           <div className="grid gap-2.5 sm:grid-cols-2">
             {/* Videos per prompt (K) */}
@@ -480,95 +745,127 @@ export function AiVideoType2Panel({
               />
             </div>
 
-            {/* Duration */}
+            {/* Duration (dynamically matches the exact allowed durations of the selected server) */}
             <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-medium text-zinc-200">Thời lượng (4–60 giây)</span>
-                <div className="flex items-center gap-1">
-                  {QUICK_DURATIONS.map((sec) => (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => onChangeConfig({ ...config, duration: sec })}
-                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition ${
-                        config.duration === sec
-                          ? "bg-violet-600 text-white"
-                          : "bg-zinc-800 text-zinc-400 hover:text-white"
-                      }`}
-                    >
-                      {sec}s
-                    </button>
-                  ))}
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                <span className="font-medium text-zinc-200">
+                  {activeServer && !activeServer.supports_duration
+                    ? "Thời lượng video"
+                    : isDiscreteDuration
+                      ? `Thời lượng (${activeServer?.duration_options.length ?? 0} mốc cho phép)`
+                      : `Thời lượng (${durMin}–${durMax}s · từng giây)`}
+                </span>
+                {!isDiscreteDuration && quickDurations.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {quickDurations.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => onChangeConfig({ ...config, duration: sec })}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                          config.duration === sec
+                            ? "bg-violet-600 text-white"
+                            : "bg-zinc-800 text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <input
-                type="number"
-                min={4}
-                max={60}
-                value={config.duration}
-                onChange={(e) => {
-                  const v = Math.max(4, Math.min(60, Math.floor(Number(e.target.value) || 10)));
-                  onChangeConfig({ ...config, duration: v });
-                }}
-                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-white focus:border-violet-500 focus:outline-none"
-              />
+
+              {activeServer && !activeServer.supports_duration ? (
+                <div className="flex items-center justify-between rounded-lg border border-sky-500/35 bg-sky-950/20 px-2.5 py-1.5 text-xs text-sky-200">
+                  <span className="font-semibold">{activeServer.duration_summary}</span>
+                  <span className="text-[10px] text-zinc-400">{activeServer.server_name}</span>
+                </div>
+              ) : isDiscreteDuration && activeServer ? (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap gap-1">
+                    {activeServer.duration_options.map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => onChangeConfig({ ...config, duration: sec })}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                          config.duration === sec
+                            ? "border-violet-400 bg-violet-600 text-white"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:text-white"
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <input
+                  type="number"
+                  min={durMin}
+                  max={durMax}
+                  value={config.duration}
+                  onChange={(e) => {
+                    const v = Math.max(
+                      durMin,
+                      Math.min(durMax, Math.floor(Number(e.target.value) || durMin)),
+                    );
+                    onChangeConfig({ ...config, duration: v });
+                  }}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-white focus:border-violet-500 focus:outline-none"
+                />
+              )}
             </div>
 
             {/* Resolution */}
             <label className="space-y-1 text-[11px]">
-              <span className="font-medium text-zinc-200">Độ phân giải (Muse 2)</span>
+              <span className="font-medium text-zinc-200">Độ phân giải</span>
               <select
-                value={config.resolution}
+                value={
+                  availableResolutions.includes(config.resolution)
+                    ? config.resolution
+                    : availableResolutions[0]
+                }
                 onChange={(e) =>
                   onChangeConfig({
                     ...config,
-                    resolution: e.target.value as DopieMuse2Resolution,
+                    resolution: e.target.value,
                   })
                 }
                 className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
               >
-                {RESOLUTION_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
+                {availableResolutions.map((resVal) => (
+                  <option key={resVal} value={resVal}>
+                    {RESOLUTION_LABELS[resVal] || resVal}
                   </option>
                 ))}
               </select>
             </label>
 
-            {/* Aspect Ratio & Server */}
-            <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1 text-[11px]">
-                <span className="font-medium text-zinc-200">Tỉ lệ khung</span>
-                <select
-                  value={config.aspect_ratio}
-                  onChange={(e) =>
-                    onChangeConfig({
-                      ...config,
-                      aspect_ratio: e.target.value as DopieAspectRatio,
-                    })
-                  }
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
-                >
-                  {ASPECT_RATIO_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="space-y-1 text-[11px]">
-                <span className="font-medium text-zinc-200">Server</span>
-                <select
-                  value={config.server_id}
-                  onChange={(e) => onChangeConfig({ ...config, server_id: e.target.value })}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
-                >
-                  <option value="auto">Tự động (auto)</option>
-                  <option value="sv60">SV60 (Muse 2)</option>
-                </select>
-              </label>
-            </div>
+            {/* Aspect Ratio */}
+            <label className="space-y-1 text-[11px]">
+              <span className="font-medium text-zinc-200">Tỉ lệ khung hình</span>
+              <select
+                value={
+                  availableAspectRatios.includes(config.aspect_ratio)
+                    ? config.aspect_ratio
+                    : availableAspectRatios[0]
+                }
+                onChange={(e) =>
+                  onChangeConfig({
+                    ...config,
+                    aspect_ratio: e.target.value as DopieAspectRatio,
+                  })
+                }
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-white focus:border-violet-500 focus:outline-none"
+              >
+                {availableAspectRatios.map((arVal) => (
+                  <option key={arVal} value={arVal}>
+                    {ASPECT_RATIO_LABELS[arVal] || arVal}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
 
           {/* Extra Toggles + Save Default */}
@@ -620,7 +917,8 @@ export function AiVideoType2Panel({
                   <span className="text-zinc-400">Đang ước tính chi phí Dopie Muse 2...</span>
                 ) : estimate ? (
                   <span>
-                    Ước tính:{" "}
+                    Ước tính
+                    {estimate.server_id ? ` (${estimate.server_id.toUpperCase()})` : ""}:{" "}
                     <strong>{formatMoney(estimate.cost_per_video, estimate.currency)}</strong>/video ×{" "}
                     <strong>
                       {effectiveReels} Reels × {config.videos_per_prompt}
@@ -637,7 +935,9 @@ export function AiVideoType2Panel({
                   </span>
                 ) : (
                   <span className="text-zinc-400">
-                    Sẵn sàng tạo {effectiveReels * config.videos_per_prompt} video Muse 2 ({config.resolution}, {config.aspect_ratio}, {config.duration}s)
+                    Sẵn sàng tạo {effectiveReels * config.videos_per_prompt} video Muse 2 (
+                    {activeServer ? activeServer.server_name : "Auto"}, {config.resolution},{" "}
+                    {config.aspect_ratio}, {config.duration}s)
                   </span>
                 )}
               </div>

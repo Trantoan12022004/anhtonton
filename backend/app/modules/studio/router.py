@@ -556,8 +556,11 @@ def put_ai_video_settings(
 
 
 @router.get("/ai-video/dopie/status", response_model=DopieStatusOut)
-async def get_dopie_status(db: Session = Depends(get_db)) -> DopieStatusOut:
-    return await ai_video_service.fetch_dopie_status(db)
+async def get_dopie_status(
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> DopieStatusOut:
+    return await ai_video_service.fetch_dopie_status(db, force_refresh=refresh)
 
 
 @router.post("/ai-video/dopie/estimate", response_model=DopieEstimateOut)

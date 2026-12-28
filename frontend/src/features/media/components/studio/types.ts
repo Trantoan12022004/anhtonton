@@ -289,16 +289,20 @@ export type AutoItemStatus =
 
 export type DopieMuse2Resolution =
   | "720p"
+  | "1080p"
   | "1080p-upscale"
+  | "2k"
   | "2k-upscale"
   | "2k-sv58-upscale"
+  | "4k"
   | "4k-upscale"
-  | "4k-sv58-upscale";
+  | "4k-sv58-upscale"
+  | string;
 
 export type DopieAspectRatio = "9:16" | "16:9" | "1:1" | "3:4" | "4:3" | "21:9";
 
 export interface DopieMuse2Config {
-  model: "muse-2";
+  model: string;
   server_id: string;
   resolution: DopieMuse2Resolution;
   aspect_ratio: DopieAspectRatio;
@@ -325,6 +329,7 @@ export interface AiVideoSettingsUpdate {
   dopie_api_key?: string | null;
   clear_dopie_api_key?: boolean;
   dopie_base_url?: string | null;
+  dopie_default_model?: string | null;
   dopie_default_server_id?: string | null;
   dopie_default_resolution?: DopieMuse2Resolution | null;
   dopie_default_aspect_ratio?: DopieAspectRatio | null;
@@ -334,9 +339,28 @@ export interface AiVideoSettingsUpdate {
 }
 
 export interface DopieServerStatusItem {
+  model_id: string;
   server_id: string;
   server_name: string;
+  display_name: string;
   status: string;
+  enabled: boolean;
+  maintenance: boolean;
+  min_price: number | null;
+  default_price: number | null;
+  price_10s: number | null;
+  max_price: number | null;
+  currency: string;
+  supports_duration: boolean;
+  duration_is_continuous: boolean;
+  duration_min: number | null;
+  duration_max: number | null;
+  duration_options: number[];
+  duration_summary: string;
+  supported_resolutions: string[];
+  supported_aspect_ratios: string[];
+  max_prompt_length: number;
+  is_recommended: boolean;
   queue_processing: number;
   queue_waiting: number;
   eta_seconds: number | null;
@@ -349,7 +373,10 @@ export interface DopieStatus {
   currency: string;
   discount_percent: number;
   concurrency: number;
+  recommended_model_id: string | null;
   recommended_server_id: string | null;
+  healthy_servers_count: number;
+  total_servers_count: number;
   servers: DopieServerStatusItem[];
   message: string;
 }
