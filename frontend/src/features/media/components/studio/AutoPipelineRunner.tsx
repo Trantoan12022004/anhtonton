@@ -16,6 +16,7 @@ import {
   FolderKanban,
   FolderOpen,
   Link2,
+  Link2Off,
   Loader2,
   LogIn,
   MessageSquare,
@@ -114,6 +115,13 @@ export function AutoPipelineRunner({
   );
   const [selectedPresetIds, setSelectedPresetIds] = useState<number[]>([]);
   const [pauseBeforeScrape, setPauseBeforeScrape] = useState(false);
+  const [noLinkInCaption, setNoLinkInCaption] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("studio_auto_no_link_in_caption") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [translateToEn, setTranslateToEn] = useState(true);
   const [translateTouched, setTranslateTouched] = useState(false);
   const [maxChaptersInput, setMaxChaptersInput] = useState<string>("");
@@ -370,6 +378,7 @@ export function AutoPipelineRunner({
         preset_ids: pipelineMode === "caption_only_wait_video" ? [] : selectedPresetIds,
         pipeline_mode: pipelineMode,
         pause_before_scrape: pauseBeforeScrape,
+        append_link_to_caption: !noLinkInCaption,
         translate_to_en: translateToEn,
         max_chapters: validMax,
         max_concurrency: selectedConcurrency,
@@ -954,6 +963,32 @@ export function AutoPipelineRunner({
             </span>
           </label>
 
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-950/20 px-3 py-2 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              checked={noLinkInCaption}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setNoLinkInCaption(next);
+                try {
+                  window.localStorage.setItem("studio_auto_no_link_in_caption", next ? "1" : "0");
+                } catch {
+                  // ignore
+                }
+              }}
+              className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-900 accent-sky-500"
+            />
+            <Link2Off className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            <span>
+              <strong>Không ghép Link Chương 1 vào Caption</strong>{" "}
+              <span className="text-zinc-400">
+                ({noLinkInCaption
+                  ? "Đang bật · Caption sạch không chứa URL; Link Chương 1 vẫn lưu riêng cho Bình luận đầu tiên"
+                  : "Đang tắt · Tự ghép Link Chương 1 vào cuối Caption"})
+              </span>
+            </span>
+          </label>
+
           <div className="grid gap-2 sm:grid-cols-2">
             <label className="flex items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300">
               <span className="inline-flex items-center gap-1.5 font-medium">
@@ -1126,8 +1161,12 @@ export function AutoPipelineRunner({
           </div>
           <p className="text-xs text-zinc-400">
             {isType2
-              ? "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption Reels ghép Link Chap 1) vào Tab Content → chờ bạn gắn nhiều video sau."
-              : "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1."}
+              ? noLinkInCaption
+                ? "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption sạch không ghép link; Link Chap 1 lưu riêng cho bình luận) vào Tab Content."
+                : "Mỗi Reels lưu thành 1 Gói Nguồn độc lập (kèm Video mẫu đối chiếu + Caption Reels ghép Link Chap 1) vào Tab Content → chờ bạn gắn nhiều video sau."
+              : noLinkInCaption
+                ? "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption sạch không ghép link (Link Chap 1 lưu riêng cho bình luận đầu tiên)."
+                : "Mỗi video đầu ra lưu thành 1 dòng Content độc lập gồm: Video đã biên tập + Caption Reels (bỏ link cũ) ghép Link Chap 1."}
             {hasHeavyAiSelected && (
               <span className="ml-1.5 text-amber-300">
                 (Model AI Upscale / phụ đề tự xếp hàng 1 luồng để chạy mượt; các bước khác vẫn chạy {configuredConcurrency} luồng)
@@ -1258,6 +1297,11 @@ export function AutoPipelineRunner({
                             Kiểu 2
                           </span>
                         )}
+                        {job.append_link_to_caption === false && (
+                          <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+                            Không link
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-400">
                         <span>
@@ -1305,6 +1349,11 @@ export function AutoPipelineRunner({
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-sm font-semibold text-white">{activeJob.batch_slug}</h3>
                     <AutoJobBadge status={activeJob.status} />
+                    {activeJob.append_link_to_caption === false && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                        <Link2Off className="h-2.5 w-2.5" /> Không ghép link caption
+                      </span>
+                    )}
                     {activeJobIsType2 ? (
                       <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                         Kiểu 2 · Chờ gắn Video

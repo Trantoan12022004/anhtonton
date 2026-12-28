@@ -51,6 +51,7 @@ export interface AutoPostSettings {
   default_comment_prefix: string;
   default_comment_mode: CommentMode;
   default_is_ai_generated: boolean;
+  default_strip_link_from_caption?: boolean;
   delay_min_seconds: number;
   delay_max_seconds: number;
   comment_delay_min_seconds: number;
@@ -79,6 +80,7 @@ export interface AutoPostSettingsUpdatePayload {
   default_comment_prefix?: string;
   default_comment_mode?: CommentMode;
   default_is_ai_generated?: boolean;
+  default_strip_link_from_caption?: boolean;
   delay_min_seconds?: number;
   delay_max_seconds?: number;
   comment_delay_min_seconds?: number;
@@ -254,6 +256,7 @@ export interface AutoPostPreviewPayload {
   explicit_pairs?: AutoPostPairInput[];
   comment_enabled?: boolean;
   comment_prefix?: string;
+  strip_link_from_caption?: boolean;
 }
 
 export interface AutoPostPreviewRow {
@@ -294,6 +297,7 @@ export interface AutoPostCampaignCreatePayload {
   comment_prefix?: string;
   comment_mode?: CommentMode;
   is_ai_generated?: boolean;
+  strip_link_from_caption?: boolean;
   delay_min_seconds?: number | null;
   delay_max_seconds?: number | null;
   scheduled_at?: string | null;
@@ -313,6 +317,7 @@ export interface AutoPostSingleRepostPayload {
   comment_prefix?: string;
   comment_mode?: CommentMode;
   is_ai_generated?: boolean;
+  strip_link_from_caption?: boolean;
   cooldown_hours?: number | null;
   scheduled_at?: string | null;
 }
@@ -328,6 +333,7 @@ export interface BulkTopViewRepostPayload {
   comment_prefix?: string;
   comment_mode?: CommentMode;
   is_ai_generated?: boolean;
+  strip_link_from_caption?: boolean;
   cooldown_hours?: number | null;
   delay_min_seconds?: number | null;
   delay_max_seconds?: number | null;
@@ -422,6 +428,7 @@ export interface AutoPostCampaign {
   comment_prefix: string;
   comment_mode?: CommentMode;
   is_ai_generated: boolean;
+  strip_link_from_caption?: boolean;
   token_distribution_mode?: TokenDistributionMode;
   delay_min_seconds: number;
   delay_max_seconds: number;

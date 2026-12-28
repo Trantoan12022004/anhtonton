@@ -10,6 +10,7 @@ import {
   Eye,
   Film,
   Layers,
+  Link2Off,
   Loader2,
   Lock,
   MessageSquareText,
@@ -66,6 +67,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
+  const [stripLinkFromCaption, setStripLinkFromCaption] = useState(false);
   const [tokenDistributionMode, setTokenDistributionMode] =
     useState<TokenDistributionMode>("daily_single_token");
   const [cooldownHours, setCooldownHours] = useState("5");
@@ -81,6 +83,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
     setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
+    setStripLinkFromCaption(s.default_strip_link_from_caption ?? false);
     setTokenDistributionMode(
       s.token_distribution_mode === "daily_single_token" ? "daily_single_token" : "round_robin",
     );
@@ -211,6 +214,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         content_item_ids: selectedContentIds.length > 0 ? selectedContentIds : undefined,
         comment_enabled: commentEnabled,
         comment_prefix: commentPrefix.trim() || "FULL STORY",
+        strip_link_from_caption: stripLinkFromCaption,
       });
     },
     onSuccess: (data) => {
@@ -244,6 +248,7 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
         comment_prefix: commentPrefix.trim() || "FULL STORY",
         comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
+        strip_link_from_caption: stripLinkFromCaption,
         scheduled_at: scheduledIso,
       });
     },
@@ -881,6 +886,22 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
               <Sparkles className="h-3 w-3 text-fuchsia-400" />
               Gắn nhãn AI (AI info)
             </label>
+            <label
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200"
+              title="Lọc bỏ mọi đường dẫn URL khỏi caption khi đăng; vẫn giữ Link Chương 1 để gửi ở Bình luận đầu tiên"
+            >
+              <input
+                type="checkbox"
+                checked={stripLinkFromCaption}
+                onChange={(e) => {
+                  setStripLinkFromCaption(e.target.checked);
+                  setPreviewData(null);
+                }}
+                className="accent-sky-500"
+              />
+              <Link2Off className="h-3 w-3 text-sky-400" />
+              Không ghép link vào caption
+            </label>
             {commentEnabled && (
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200">
                 <input
@@ -979,6 +1000,14 @@ export function AutoPostComposerPanel({ onCampaignCreated }: AutoPostComposerPan
                           <div>
                             <div className="text-zinc-200">{r.content_title}</div>
                             <div className="text-[10px] text-zinc-500">{r.video_filename}</div>
+                            {r.caption_preview && (
+                              <div
+                                className="mt-0.5 max-w-xs truncate text-[10px] text-zinc-400"
+                                title={r.caption_preview}
+                              >
+                                Caption: {r.caption_preview}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <span className="text-zinc-500">—</span>

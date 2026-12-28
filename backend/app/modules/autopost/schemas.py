@@ -46,6 +46,7 @@ class AutoPostSettingsOut(BaseModel):
     default_comment_prefix: str = "FULL STORY"
     default_comment_mode: CommentMode = "after_all"
     default_is_ai_generated: bool = True
+    default_strip_link_from_caption: bool = False
     delay_min_seconds: int = 60
     delay_max_seconds: int = 120
     comment_delay_min_seconds: int = 30
@@ -74,6 +75,7 @@ class AutoPostSettingsUpdate(BaseModel):
     default_comment_prefix: str | None = Field(default=None, min_length=1, max_length=120)
     default_comment_mode: CommentMode | None = None
     default_is_ai_generated: bool | None = None
+    default_strip_link_from_caption: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     comment_delay_min_seconds: int | None = Field(default=None, ge=0, le=1800)
@@ -264,6 +266,7 @@ class AutoPostPreviewRequest(BaseModel):
     explicit_pairs: list[AutoPostPairInput] = Field(default_factory=list)
     comment_enabled: bool = True
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
+    strip_link_from_caption: bool | None = None
 
 
 class AutoPostPreviewRowOut(BaseModel):
@@ -304,6 +307,7 @@ class AutoPostCampaignCreateRequest(BaseModel):
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
     comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
+    strip_link_from_caption: bool | None = None
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
     scheduled_at: datetime | None = None
@@ -323,6 +327,7 @@ class AutoPostSingleRepostRequest(BaseModel):
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
     comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
+    strip_link_from_caption: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     scheduled_at: datetime | None = None
 
@@ -338,6 +343,7 @@ class BulkTopViewRepostRequest(BaseModel):
     comment_prefix: str = Field(default="FULL STORY", max_length=120)
     comment_mode: CommentMode | None = None
     is_ai_generated: bool | None = None
+    strip_link_from_caption: bool | None = None
     cooldown_hours: float | None = Field(default=None, ge=0.0, le=168.0)
     delay_min_seconds: int | None = Field(default=None, ge=0, le=3600)
     delay_max_seconds: int | None = Field(default=None, ge=0, le=3600)
@@ -432,6 +438,7 @@ class AutoPostCampaignOut(BaseModel):
     comment_prefix: str
     comment_mode: CommentMode = "after_all"
     is_ai_generated: bool = False
+    strip_link_from_caption: bool = False
     token_distribution_mode: TokenDistributionMode = "round_robin"
     delay_min_seconds: int
     delay_max_seconds: int

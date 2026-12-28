@@ -349,6 +349,7 @@ export interface AutoPipelineJob {
   preset_ids: number[];
   preset_names: string[];
   pause_before_scrape: boolean;
+  append_link_to_caption?: boolean;
   translate_to_en?: boolean | null;
   max_chapters?: number | null;
   project_id?: number | null;

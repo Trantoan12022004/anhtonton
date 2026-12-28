@@ -173,6 +173,7 @@ class StudioAutoJob(Base):
     status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False, index=True)
     preset_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     pause_before_scrape: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    append_link_to_caption: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     translate_to_en: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     max_chapters: Mapped[int | None] = mapped_column(Integer, nullable=True)
     project_id: Mapped[int | None] = mapped_column(

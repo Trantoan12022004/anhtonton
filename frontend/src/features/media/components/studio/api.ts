@@ -274,6 +274,7 @@ export function startAutoPipelineJob(payload: {
   preset_ids: number[];
   pipeline_mode?: "render_with_presets" | "caption_only_wait_video";
   pause_before_scrape: boolean;
+  append_link_to_caption?: boolean;
   translate_to_en?: boolean | null;
   max_chapters?: number | null;
   max_concurrency?: number | null;

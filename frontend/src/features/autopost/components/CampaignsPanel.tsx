@@ -10,6 +10,7 @@ import {
   ExternalLink,
   Hourglass,
   Image as ImageIcon,
+  Link2Off,
   Loader2,
   MessageSquareText,
   Pause,
@@ -407,6 +408,11 @@ export function CampaignsPanel({ highlightCampaignId = null }: CampaignsPanelPro
                         {c.is_ai_generated && (
                           <span className="inline-flex items-center gap-1 rounded border border-fuchsia-500/30 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-300">
                             <Sparkles className="h-2.5 w-2.5" /> AI info
+                          </span>
+                        )}
+                        {c.strip_link_from_caption && (
+                          <span className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                            <Link2Off className="h-2.5 w-2.5" /> Không link caption
                           </span>
                         )}
                         {c.comment_enabled && c.comment_mode === "immediate" && (
