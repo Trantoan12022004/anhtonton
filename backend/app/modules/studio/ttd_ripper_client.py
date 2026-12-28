@@ -81,7 +81,7 @@ async def rip_prompt_via_ttd_bridge(
     *,
     ripper_url: str = DEFAULT_TTD_RIPPER_URL,
     mode: str = "1_part",
-    timeout_ms: int = 120000,
+    timeout_ms: int = 240000,
     show_window: bool = False,
 ) -> TtdRipPromptResult:
     bridge_url, bridge_token = get_electron_bridge_credentials()
