@@ -8,6 +8,7 @@ import {
   Gauge,
   Globe,
   Image as ImageIcon,
+  Link2Off,
   Loader2,
   MessageSquareText,
   Save,
@@ -42,6 +43,7 @@ export function AutoPostSettingsPanel() {
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
   const [defaultCommentMode, setDefaultCommentMode] = useState<CommentMode>("after_all");
   const [defaultIsAiGenerated, setDefaultIsAiGenerated] = useState<boolean>(true);
+  const [defaultStripLinkFromCaption, setDefaultStripLinkFromCaption] = useState<boolean>(false);
   const [delayMin, setDelayMin] = useState<string>("60");
   const [delayMax, setDelayMax] = useState<string>("120");
   const [commentDelayMin, setCommentDelayMin] = useState<string>("30");
@@ -69,6 +71,7 @@ export function AutoPostSettingsPanel() {
     setCommentPrefix(s.default_comment_prefix);
     setDefaultCommentMode(s.default_comment_mode ?? "after_all");
     setDefaultIsAiGenerated(s.default_is_ai_generated ?? true);
+    setDefaultStripLinkFromCaption(s.default_strip_link_from_caption ?? false);
     setDelayMin(String(s.delay_min_seconds));
     setDelayMax(String(s.delay_max_seconds));
     setCommentDelayMin(String(s.comment_delay_min_seconds ?? 30));
@@ -93,6 +96,7 @@ export function AutoPostSettingsPanel() {
         default_comment_prefix: commentPrefix.trim() || "FULL STORY",
         default_comment_mode: defaultCommentMode,
         default_is_ai_generated: defaultIsAiGenerated,
+        default_strip_link_from_caption: defaultStripLinkFromCaption,
         delay_min_seconds: Math.max(0, Math.min(3600, Number(delayMin) || 0)),
         delay_max_seconds: Math.max(0, Math.min(3600, Number(delayMax) || 0)),
         comment_delay_min_seconds: Math.max(0, Math.min(1800, Number(commentDelayMin) || 0)),
@@ -325,6 +329,24 @@ export function AutoPostSettingsPanel() {
             Mặc định bật. Khi xuất bản Reels qua Meta Graph API, hệ thống tự gửi{" "}
             <code className="rounded bg-fuchsia-500/15 px-1 py-0.5 text-fuchsia-200">is_ai_generated=true</code>{" "}
             để Facebook hiển thị nhãn minh bạch nội dung AI (có thể bật/tắt riêng cho từng chiến dịch).
+          </p>
+        </div>
+
+        {/* Strip Link from Caption Mode */}
+        <div className="space-y-2 rounded-xl border border-sky-500/25 bg-sky-950/15 p-4">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-sky-200">
+            <input
+              type="checkbox"
+              checked={defaultStripLinkFromCaption}
+              onChange={(e) => setDefaultStripLinkFromCaption(e.target.checked)}
+              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-sky-500"
+            />
+            <Link2Off className="h-3.5 w-3.5 text-sky-400" />
+            Chế độ không ghép link vào caption (tự lọc bỏ link khỏi caption khi đăng)
+          </label>
+          <p className="text-[11px] text-zinc-400">
+            Khi bật, hệ thống sẽ tự động loại bỏ mọi đường dẫn URL khỏi caption Reels lúc đăng mới hoặc đăng lại (kể cả video cũ trong Kho Content đã lỡ ghép link).{" "}
+            <strong className="text-sky-200">Link Chương 1 vẫn được trích xuất và giữ nguyên</strong> để gửi ở Bình luận đầu tiên (có thể bật/tắt riêng cho từng chiến dịch).
           </p>
         </div>
 

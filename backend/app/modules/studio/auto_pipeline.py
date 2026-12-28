@@ -181,8 +181,13 @@ def extract_story_url_from_caption(caption: str | None) -> str | None:
     return extract_story_url_from_text(caption)
 
 
-def compose_final_caption(raw_caption: str | None, first_chapter_url: str | None) -> str:
-    """Strip URLs from original Reels caption and append first_chapter_url on a clean new line."""
+def compose_final_caption(
+    raw_caption: str | None,
+    first_chapter_url: str | None,
+    *,
+    append_link: bool = True,
+) -> str:
+    """Strip URLs from original Reels caption and optionally append first_chapter_url on a clean new line."""
     cleaned_lines: list[str] = []
     if raw_caption:
         for line in raw_caption.splitlines():
@@ -201,6 +206,8 @@ def compose_final_caption(raw_caption: str | None, first_chapter_url: str | None
         cleaned_lines.pop()
 
     base_text = "\n".join(cleaned_lines).strip()
+    if not append_link:
+        return base_text
     ch1 = (first_chapter_url or "").strip()
     if base_text and ch1:
         return f"{base_text}\n{ch1}"
@@ -346,6 +353,7 @@ def _serialize_auto_job(db: Session, job: StudioAutoJob) -> AutoPipelineJobOut:
         preset_ids=preset_ids,
         preset_names=preset_names,
         pause_before_scrape=bool(job.pause_before_scrape),
+        append_link_to_caption=bool(getattr(job, "append_link_to_caption", True)),
         translate_to_en=job.translate_to_en,
         max_chapters=getattr(job, "max_chapters", None),
         project_id=getattr(job, "project_id", None),
@@ -392,13 +400,16 @@ def _build_export_rows_for_auto_job(db: Session, job: StudioAutoJob) -> list[Exp
         pass
     is_type2 = len(preset_ids) == 0
 
+    append_link = bool(getattr(job, "append_link_to_caption", True))
     rows: list[ExportContentRow] = []
     seq = 1
     for it in items:
         if it.status != "completed":
             continue
         first_ch = (it.first_chapter_url or "").strip()
-        full_cap = (it.final_caption or "").strip() or compose_final_caption(it.reels_caption, first_ch)
+        full_cap = (it.final_caption or "").strip() or compose_final_caption(
+            it.reels_caption, first_ch, append_link=append_link
+        )
         clean_cap = extract_clean_caption(full_cap, first_ch)
         title = (it.story_title or it.reels_title or f"Reels #{it.index_number}").strip()
 
@@ -1183,7 +1194,15 @@ async def _run_item_from_stage(
                 if not src_video.is_file():
                     raise RuntimeError("Không tìm thấy file video Reels đã tải để xử lý.")
                 first_ch_url = (it.first_chapter_url or "").strip()
-                final_cap = compose_final_caption(it.reels_caption, first_ch_url)
+                job_for_cap = db.get(StudioAutoJob, job_id)
+                append_link = (
+                    bool(getattr(job_for_cap, "append_link_to_caption", True))
+                    if job_for_cap is not None
+                    else True
+                )
+                final_cap = compose_final_caption(
+                    it.reels_caption, first_ch_url, append_link=append_link
+                )
                 story_title = it.story_title or it.reels_title or src_video.stem
                 source_story_url = it.story_url
                 total_chapters = it.total_chapters
@@ -1817,6 +1836,7 @@ async def start_auto_pipeline_job(
             status="queued",
             preset_ids_json=json.dumps(unique_preset_ids),
             pause_before_scrape=bool(payload.pause_before_scrape),
+            append_link_to_caption=bool(payload.append_link_to_caption),
             translate_to_en=payload.translate_to_en,
             max_chapters=payload.max_chapters,
             project_id=payload.project_id,

@@ -387,6 +387,10 @@ class AutoPipelineCreateRequest(BaseModel):
     preset_ids: list[int] = Field(default_factory=list)
     pipeline_mode: AutoPipelineModeLiteral = "render_with_presets"
     pause_before_scrape: bool = False
+    append_link_to_caption: bool = Field(
+        default=True,
+        description="Bật/tắt ghép Link Chương 1 vào cuối Caption (false = giữ caption sạch không có link; vẫn lưu Link Chương 1 riêng để bình luận).",
+    )
     translate_to_en: bool | None = Field(
         default=None,
         description="Bật/tắt tự dịch truyện sang tiếng Anh (false = giữ ngôn ngữ gốc, null = theo cấu hình Cào truyện).",
@@ -481,6 +485,7 @@ class AutoPipelineJobOut(BaseModel):
     preset_ids: list[int] = Field(default_factory=list)
     preset_names: list[str] = Field(default_factory=list)
     pause_before_scrape: bool = False
+    append_link_to_caption: bool = True
     translate_to_en: bool | None = None
     max_chapters: int | None = None
     project_id: int | None = None

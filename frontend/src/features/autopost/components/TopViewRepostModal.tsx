@@ -11,6 +11,7 @@ import {
   Film,
   FolderOpen,
   KeyRound,
+  Link2Off,
   Loader2,
   MessageSquareText,
   RefreshCw,
@@ -99,6 +100,7 @@ export function TopViewRepostModal({
   const [commentPrefix, setCommentPrefix] = useState<string>("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState<boolean>(true);
+  const [stripLinkFromCaption, setStripLinkFromCaption] = useState<boolean>(false);
   const [tokenDistributionMode, setTokenDistributionMode] =
     useState<TokenDistributionMode>("daily_single_token");
   const [captionOverride, setCaptionOverride] = useState<string>("");
@@ -115,6 +117,7 @@ export function TopViewRepostModal({
       setCommentPrefix(settingsQuery.data.default_comment_prefix || "FULL STORY");
       setCommentMode(settingsQuery.data.default_comment_mode ?? "after_all");
       setIsAiGenerated(settingsQuery.data.default_is_ai_generated ?? true);
+      setStripLinkFromCaption(settingsQuery.data.default_strip_link_from_caption ?? false);
       setTokenDistributionMode(
         settingsQuery.data.token_distribution_mode === "daily_single_token"
           ? "daily_single_token"
@@ -235,6 +238,7 @@ export function TopViewRepostModal({
         comment_prefix: commentPrefix.trim() || "FULL STORY",
         comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
+        strip_link_from_caption: stripLinkFromCaption,
         scheduled_at: scheduledIso,
       });
     },
@@ -694,7 +698,9 @@ export function TopViewRepostModal({
             {/* Caption override */}
             <div className="space-y-1.5 md:col-span-2">
               <label className="text-xs font-medium text-zinc-300">
-                Caption Reels (đã kèm sẵn Link Chương 1 ở cuối nếu có)
+                {stripLinkFromCaption
+                  ? "Caption Reels (đang bật chế độ không ghép link — mọi URL trong caption sẽ tự động được lọc bỏ khi đăng)"
+                  : "Caption Reels (đã kèm sẵn Link Chương 1 ở cuối nếu có)"}
               </label>
               <textarea
                 rows={3}
@@ -718,16 +724,31 @@ export function TopViewRepostModal({
                   <MessageSquareText className="h-3.5 w-3.5 text-emerald-400" />
                   Tự động bình luận đầu tiên kèm Link Chương 1
                 </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200">
-                  <input
-                    type="checkbox"
-                    checked={isAiGenerated}
-                    onChange={(e) => setIsAiGenerated(e.target.checked)}
-                    className="accent-fuchsia-500"
-                  />
-                  <Sparkles className="h-3 w-3 text-fuchsia-400" />
-                  Gắn nhãn AI (AI info)
-                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200">
+                    <input
+                      type="checkbox"
+                      checked={isAiGenerated}
+                      onChange={(e) => setIsAiGenerated(e.target.checked)}
+                      className="accent-fuchsia-500"
+                    />
+                    <Sparkles className="h-3 w-3 text-fuchsia-400" />
+                    Gắn nhãn AI (AI info)
+                  </label>
+                  <label
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200"
+                    title="Lọc bỏ mọi đường dẫn URL khỏi caption khi đăng; vẫn giữ Link Chương 1 để gửi ở Bình luận đầu tiên"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={stripLinkFromCaption}
+                      onChange={(e) => setStripLinkFromCaption(e.target.checked)}
+                      className="accent-sky-500"
+                    />
+                    <Link2Off className="h-3 w-3 text-sky-400" />
+                    Không ghép link vào caption
+                  </label>
+                </div>
               </div>
               {commentEnabled && (
                 <div className="grid gap-3 sm:grid-cols-3">

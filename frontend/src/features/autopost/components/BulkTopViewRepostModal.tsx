@@ -7,6 +7,7 @@ import {
   Clock,
   Download,
   Eye,
+  Link2Off,
   Loader2,
   Lock,
   MessageSquareText,
@@ -68,6 +69,7 @@ export function BulkTopViewRepostModal({
   const [commentPrefix, setCommentPrefix] = useState("FULL STORY");
   const [commentMode, setCommentMode] = useState<CommentMode>("after_all");
   const [isAiGenerated, setIsAiGenerated] = useState(true);
+  const [stripLinkFromCaption, setStripLinkFromCaption] = useState(false);
   const [tokenDistributionMode, setTokenDistributionMode] =
     useState<TokenDistributionMode>("daily_single_token");
   const [scheduledLocal, setScheduledLocal] = useState("");
@@ -80,6 +82,7 @@ export function BulkTopViewRepostModal({
     setCommentPrefix(s.default_comment_prefix || "FULL STORY");
     setCommentMode(s.default_comment_mode ?? "after_all");
     setIsAiGenerated(s.default_is_ai_generated ?? true);
+    setStripLinkFromCaption(s.default_strip_link_from_caption ?? false);
     setTokenDistributionMode(
       s.token_distribution_mode === "daily_single_token" ? "daily_single_token" : "round_robin",
     );
@@ -97,6 +100,7 @@ export function BulkTopViewRepostModal({
       effectivePageIds,
       effectiveGroupId,
       tokenDistributionMode,
+      stripLinkFromCaption,
     ],
     queryFn: () =>
       previewBulkTopViewsRepost({
@@ -105,6 +109,7 @@ export function BulkTopViewRepostModal({
         token_distribution_mode: tokenDistributionMode,
         page_ids: effectivePageIds,
         page_group_id: effectiveGroupId,
+        strip_link_from_caption: stripLinkFromCaption,
       }),
   });
 
@@ -121,6 +126,7 @@ export function BulkTopViewRepostModal({
         comment_prefix: commentPrefix.trim() || "FULL STORY",
         comment_mode: commentMode,
         is_ai_generated: isAiGenerated,
+        strip_link_from_caption: stripLinkFromCaption,
         scheduled_at: scheduledIso,
       });
     },
@@ -298,6 +304,19 @@ export function BulkTopViewRepostModal({
                   />
                   <Sparkles className="h-3 w-3 text-fuchsia-400" />
                   Gắn nhãn AI (AI info)
+                </label>
+                <label
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200"
+                  title="Lọc bỏ mọi đường dẫn URL khỏi caption khi đăng; vẫn giữ Link Chương 1 để gửi ở Bình luận đầu tiên"
+                >
+                  <input
+                    type="checkbox"
+                    checked={stripLinkFromCaption}
+                    onChange={(e) => setStripLinkFromCaption(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  <Link2Off className="h-3 w-3 text-sky-400" />
+                  Không ghép link vào caption
                 </label>
                 <label className="inline-flex cursor-pointer items-center gap-1.5 text-zinc-200">
                   <input

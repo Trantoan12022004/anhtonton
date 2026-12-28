@@ -64,6 +64,7 @@ from app.modules.autopost.schemas import (
     PageTopViewsResponse,
 )
 from app.modules.content import service as content_service
+from app.modules.content.exporter import extract_clean_caption
 from app.modules.content.models import ContentItem
 from app.modules.content.schemas import ContentItemCreate
 from app.modules.facebook import service as facebook_service
@@ -209,6 +210,19 @@ def _extract_first_url(text: str | None) -> str:
         return ""
     m = _URL_RE.search(text)
     return m.group(0).rstrip(".,;:!?…\"'”’)") if m else ""
+
+
+def _resolve_caption_and_chapter_url(
+    raw_caption: str | None,
+    raw_first_chapter_url: str | None,
+    *,
+    strip_link_from_caption: bool,
+) -> tuple[str, str]:
+    """Extract first_chapter_url BEFORE optionally stripping URLs from caption so First Comment stays intact."""
+    cap_raw = raw_caption or ""
+    ch1 = (raw_first_chapter_url or "").strip() or _extract_first_url(cap_raw)
+    final_cap = extract_clean_caption(cap_raw, ch1) if strip_link_from_caption else cap_raw
+    return final_cap, ch1
 
 
 ACTIVE_CAMPAIGN_STATUSES = ("scheduled", "queued", "running", "paused")
@@ -368,6 +382,7 @@ def get_or_create_settings(db: Session) -> AutoPostSettings:
             default_comment_prefix="FULL STORY",
             default_comment_mode="after_all",
             default_is_ai_generated=True,
+            default_strip_link_from_caption=False,
             delay_min_seconds=60,
             delay_max_seconds=120,
             comment_delay_min_seconds=30,
@@ -414,6 +429,7 @@ def get_settings_out(db: Session) -> AutoPostSettingsOut:
         default_comment_prefix=s.default_comment_prefix,
         default_comment_mode=_normalize_comment_mode(s.default_comment_mode),  # type: ignore[arg-type]
         default_is_ai_generated=bool(s.default_is_ai_generated),
+        default_strip_link_from_caption=bool(getattr(s, "default_strip_link_from_caption", False)),
         delay_min_seconds=s.delay_min_seconds,
         delay_max_seconds=s.delay_max_seconds,
         comment_delay_min_seconds=s.comment_delay_min_seconds,
@@ -454,6 +470,8 @@ def update_settings(db: Session, payload: AutoPostSettingsUpdate) -> AutoPostSet
         s.default_comment_mode = _normalize_comment_mode(payload.default_comment_mode)
     if payload.default_is_ai_generated is not None:
         s.default_is_ai_generated = bool(payload.default_is_ai_generated)
+    if payload.default_strip_link_from_caption is not None:
+        s.default_strip_link_from_caption = bool(payload.default_strip_link_from_caption)
     if payload.delay_min_seconds is not None:
         s.delay_min_seconds = payload.delay_min_seconds
     if payload.delay_max_seconds is not None:
@@ -1713,6 +1731,11 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
 
     # Build pairs: either explicit_pairs OR Smart 1-to-1 pairing of eligible Pages x unassigned ContentItems
     settings_prev = get_or_create_settings(db)
+    prev_strip_link = (
+        bool(payload.strip_link_from_caption)
+        if payload.strip_link_from_caption is not None
+        else bool(getattr(settings_prev, "default_strip_link_from_caption", False))
+    )
     prev_dist_mode = _normalize_token_distribution_mode(
         payload.token_distribution_mode
         if payload.token_distribution_mode is not None
@@ -1810,8 +1833,11 @@ def preview_campaign(db: Session, payload: AutoPostPreviewRequest) -> AutoPostPr
         if ci.source_id is not None:
             used_source_per_page.add((page.id, ci.source_id))
 
-        cap = cap_ov if cap_ov is not None else (ci.caption or "")
-        ch1 = ch1_ov if ch1_ov is not None else (ci.first_chapter_url or "")
+        raw_cap = cap_ov if cap_ov is not None else (ci.caption or "")
+        raw_ch1 = ch1_ov if ch1_ov is not None else (ci.first_chapter_url or "")
+        cap, ch1 = _resolve_caption_and_chapter_url(
+            raw_cap, raw_ch1, strip_link_from_caption=prev_strip_link
+        )
         comment_prev = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
         is_ready = len(warnings) == 0
         if is_ready:
@@ -2140,6 +2166,7 @@ def _serialize_campaign(
         comment_prefix=camp.comment_prefix,
         comment_mode=_normalize_comment_mode(camp.comment_mode),  # type: ignore[arg-type]
         is_ai_generated=bool(camp.is_ai_generated),
+        strip_link_from_caption=bool(getattr(camp, "strip_link_from_caption", False)),
         token_distribution_mode=camp_dist_mode,  # type: ignore[arg-type]
         delay_min_seconds=camp.delay_min_seconds,
         delay_max_seconds=camp.delay_max_seconds,
@@ -2422,6 +2449,7 @@ async def run_campaign_by_id(
             comment_prefix = camp.comment_prefix or "FULL STORY"
             camp_comment_mode = _normalize_comment_mode(camp.comment_mode)
             camp_is_ai_generated = bool(camp.is_ai_generated)
+            camp_strip_link = bool(getattr(camp, "strip_link_from_caption", False))
             delay_min = max(0, int(camp.delay_min_seconds))
             delay_max = max(delay_min, int(camp.delay_max_seconds))
             comment_delay_min = max(0, int(settings.comment_delay_min_seconds))
@@ -2985,7 +3013,15 @@ async def run_campaign_by_id(
                         it.content_item_id = bound_ci.id
                         it.video_path = bound_ci.video_path
                         if not it.caption_used and final_cap:
-                            it.caption_used = final_cap
+                            it.caption_used = (
+                                extract_clean_caption(final_cap, final_ch1)
+                                if camp_strip_link
+                                else final_cap
+                            )
+                        elif camp_strip_link and it.caption_used:
+                            it.caption_used = extract_clean_caption(
+                                it.caption_used, final_ch1 or it.first_chapter_url
+                            )
                         if not it.first_chapter_url and final_ch1:
                             it.first_chapter_url = final_ch1
                         if not it.comment_text and comment_enabled and it.first_chapter_url:
@@ -4102,14 +4138,14 @@ async def create_campaign(
         seen_cids.add(ci.id)
         if ci.source_id is not None:
             seen_page_source.add((page.id, ci.source_id))
-        cap = pair.caption_override if pair.caption_override is not None else (ci.caption or "")
-        ch1 = (
+        raw_cap = pair.caption_override if pair.caption_override is not None else (ci.caption or "")
+        raw_ch1 = (
             pair.first_chapter_url_override
             if pair.first_chapter_url_override is not None
             else (ci.first_chapter_url or "")
         )
         is_repost = ci.owner_page_id == page.id
-        resolved_items.append((page, ci, cap, ch1, is_repost))
+        resolved_items.append((page, ci, raw_cap, raw_ch1, is_repost))
 
     now = _utcnow()
     sched = _ensure_utc(payload.scheduled_at)
@@ -4125,6 +4161,11 @@ async def create_campaign(
         bool(payload.is_ai_generated)
         if payload.is_ai_generated is not None
         else bool(settings.default_is_ai_generated)
+    )
+    strip_link = (
+        bool(payload.strip_link_from_caption)
+        if payload.strip_link_from_caption is not None
+        else bool(getattr(settings, "default_strip_link_from_caption", False))
     )
     comment_mode_val = _normalize_comment_mode(
         payload.comment_mode if payload.comment_mode is not None else settings.default_comment_mode
@@ -4143,6 +4184,7 @@ async def create_campaign(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        strip_link_from_caption=strip_link,
         token_distribution_mode=dist_mode,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
@@ -4197,7 +4239,10 @@ async def create_campaign(
                 create_sticky_token_ids.add(lnk.token.id)
         picked_links_for_items.append(lnk)
 
-    for (page, ci, cap, ch1, is_rep), lnk in zip(resolved_items, picked_links_for_items):
+    for (page, ci, raw_cap, raw_ch1, is_rep), lnk in zip(resolved_items, picked_links_for_items):
+        cap, ch1 = _resolve_caption_and_chapter_url(
+            raw_cap, raw_ch1, strip_link_from_caption=strip_link
+        )
         comment_text = _build_first_comment(
             camp.comment_enabled, camp.comment_prefix, ch1
         )
@@ -4426,7 +4471,12 @@ async def create_single_repost(
         if payload.cooldown_hours is not None
         else settings.default_cooldown_hours
     )
-    cap = (
+    strip_link = (
+        bool(payload.strip_link_from_caption)
+        if payload.strip_link_from_caption is not None
+        else bool(getattr(settings, "default_strip_link_from_caption", False))
+    )
+    raw_cap = (
         payload.caption_override
         if payload.caption_override is not None
         else (
@@ -4436,14 +4486,17 @@ async def create_single_repost(
             or ""
         )
     )
-    ch1 = (
+    raw_ch1 = (
         payload.first_chapter_url_override
         if payload.first_chapter_url_override is not None
         else (
             (ci.first_chapter_url if ci is not None and ci.first_chapter_url else None)
             or (src_ap.first_chapter_url if src_ap is not None and src_ap.first_chapter_url else None)
-            or _extract_first_url(cap)
+            or ""
         )
+    )
+    cap, ch1 = _resolve_caption_and_chapter_url(
+        raw_cap, raw_ch1, strip_link_from_caption=strip_link
     )
     comment_text = _build_first_comment(payload.comment_enabled, payload.comment_prefix, ch1)
     repost_dist_mode = _normalize_token_distribution_mode(
@@ -4498,6 +4551,7 @@ async def create_single_repost(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        strip_link_from_caption=strip_link,
         token_distribution_mode=repost_dist_mode,
         delay_min_seconds=0,
         delay_max_seconds=0,
@@ -4604,6 +4658,11 @@ def _collect_bulk_top_views_plan(
 
     now = _utcnow()
     tv_settings = get_or_create_settings(db)
+    tv_strip_link = (
+        bool(payload.strip_link_from_caption)
+        if payload.strip_link_from_caption is not None
+        else bool(getattr(tv_settings, "default_strip_link_from_caption", False))
+    )
     tv_dist_mode = _normalize_token_distribution_mode(
         payload.token_distribution_mode
         if payload.token_distribution_mode is not None
@@ -4736,8 +4795,11 @@ def _collect_bulk_top_views_plan(
             else:
                 auto_download_count += 1
 
-            cap = chosen.caption or ""
-            ch1 = chosen.first_chapter_url or _extract_first_url(cap)
+            cap, ch1 = _resolve_caption_and_chapter_url(
+                chosen.caption or "",
+                chosen.first_chapter_url or "",
+                strip_link_from_caption=tv_strip_link,
+            )
             permalink = chosen.permalink_url
             chosen_ci = chosen.content_item
 
@@ -4809,8 +4871,11 @@ def _collect_bulk_top_views_plan(
             else:
                 auto_download_count += 1
 
-            cap = (ci.caption if ci else None) or (top_reel.description or "")
-            ch1 = (ci.first_chapter_url if ci else None) or _extract_first_url(cap)
+            raw_cap = (ci.caption if ci else None) or (top_reel.description or "")
+            raw_ch1 = (ci.first_chapter_url if ci else None) or ""
+            cap, ch1 = _resolve_caption_and_chapter_url(
+                raw_cap, raw_ch1, strip_link_from_caption=tv_strip_link
+            )
             permalink = top_reel.permalink_url or f"https://www.facebook.com/reel/{top_reel.fb_reel_id}"
 
             rows.append(
@@ -4937,6 +5002,11 @@ async def create_bulk_top_views_repost(
         if payload.is_ai_generated is not None
         else bool(settings.default_is_ai_generated)
     )
+    strip_link = (
+        bool(payload.strip_link_from_caption)
+        if payload.strip_link_from_caption is not None
+        else bool(getattr(settings, "default_strip_link_from_caption", False))
+    )
     comment_mode_val = _normalize_comment_mode(
         payload.comment_mode if payload.comment_mode is not None else settings.default_comment_mode
     )
@@ -4957,6 +5027,7 @@ async def create_bulk_top_views_repost(
         comment_prefix=payload.comment_prefix.strip() or "FULL STORY",
         comment_mode=comment_mode_val,
         is_ai_generated=is_ai_gen,
+        strip_link_from_caption=strip_link,
         token_distribution_mode=tv_preview.token_distribution_mode,
         delay_min_seconds=d_min,
         delay_max_seconds=d_max,
