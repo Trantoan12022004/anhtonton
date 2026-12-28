@@ -160,7 +160,7 @@ export function AutoPipelineRunner({
   const [aiPauseBeforeGenerate, setAiPauseBeforeGenerate] = useState<boolean>(false);
   const [aiDopieConfigured, setAiDopieConfigured] = useState<boolean>(false);
   const [aiVideoConfig, setAiVideoConfig] = useState<DopieMuse2Config>({
-    model: "muse-2",
+    model: "auto",
     server_id: "auto",
     resolution: "720p",
     aspect_ratio: "9:16",
@@ -1514,7 +1514,11 @@ export function AutoPipelineRunner({
                         {activeJob.ai_video_enabled && activeJob.ai_video_config && (
                           <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200">
                             <Bot className="h-2.5 w-2.5" />
-                            Muse 2 · {activeJob.ai_video_config.videos_per_prompt} video/prompt ·{" "}
+                            Muse 2 ·{" "}
+                            {activeJob.ai_video_config.server_id === "auto"
+                              ? "Rẻ nhất (Auto)"
+                              : activeJob.ai_video_config.server_id.toUpperCase()}{" "}
+                            · {activeJob.ai_video_config.videos_per_prompt} video/prompt ·{" "}
                             {activeJob.ai_video_config.resolution} · {activeJob.ai_video_config.aspect_ratio} ·{" "}
                             {activeJob.ai_video_config.duration}s
                           </span>

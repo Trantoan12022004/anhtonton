@@ -1297,6 +1297,7 @@ async def _run_type2_ai_video_stages(
 
                         state = await dopie.create_muse2_generation(
                             prompt=prompt_text,
+                            model=ai_video_config.model,
                             resolution=ai_video_config.resolution,
                             aspect_ratio=ai_video_config.aspect_ratio,
                             duration=ai_video_config.duration,
@@ -1418,8 +1419,13 @@ async def _run_type2_ai_video_stages(
                         str(video_url), out_file, cancel_event=cancel_event
                     )
 
+                    srv_tag = (
+                        f" ({str(entry.get('server_id')).upper()})"
+                        if entry.get("server_id")
+                        else ""
+                    )
                     preset_label = (
-                        f"Muse 2 · {ai_video_config.resolution} · {ai_video_config.duration}s (#{v_idx})"
+                        f"Muse 2{srv_tag} · {ai_video_config.resolution} · {ai_video_config.duration}s (#{v_idx})"
                     )
                     with session_factory() as db_c:
                         c_row = content_service.create_content_record(
@@ -2563,7 +2569,7 @@ async def start_auto_pipeline_job(
                 )
             ai_defaults = ai_video_service.get_ai_video_settings(db)
             eff_cfg = payload.ai_video_config or DopieMuse2Config(
-                model="muse-2",
+                model=ai_defaults.dopie_default_model or "auto",
                 server_id=ai_defaults.dopie_default_server_id,
                 resolution=ai_defaults.dopie_default_resolution,
                 aspect_ratio=ai_defaults.dopie_default_aspect_ratio,

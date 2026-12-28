@@ -382,11 +382,11 @@ DopieAspectRatioLiteral = Literal["9:16", "16:9", "1:1", "3:4", "4:3", "21:9"]
 
 
 class DopieMuse2Config(BaseModel):
-    model: Literal["muse-2"] = "muse-2"
-    server_id: str = Field(default="auto", min_length=1, max_length=32)
-    resolution: DopieMuse2ResolutionLiteral = "720p"
+    model: str = Field(default="auto", min_length=1, max_length=64)
+    server_id: str = Field(default="auto", min_length=1, max_length=64)
+    resolution: str = Field(default="720p", min_length=1, max_length=32)
     aspect_ratio: DopieAspectRatioLiteral = "9:16"
-    duration: int = Field(default=10, ge=4, le=60)
+    duration: int = Field(default=10, ge=1, le=60)
     videos_per_prompt: int = Field(default=1, ge=1, le=10)
     ripper_mode: Literal["1_part"] = "1_part"
     show_ripper_window: bool = False
@@ -396,10 +396,11 @@ class AiVideoSettingsUpdate(BaseModel):
     dopie_api_key: str | None = None
     clear_dopie_api_key: bool = False
     dopie_base_url: str | None = Field(default=None, max_length=255)
-    dopie_default_server_id: str | None = Field(default=None, max_length=32)
-    dopie_default_resolution: DopieMuse2ResolutionLiteral | None = None
+    dopie_default_model: str | None = Field(default=None, max_length=64)
+    dopie_default_server_id: str | None = Field(default=None, max_length=64)
+    dopie_default_resolution: str | None = Field(default=None, max_length=32)
     dopie_default_aspect_ratio: DopieAspectRatioLiteral | None = None
-    dopie_default_duration: int | None = Field(default=None, ge=4, le=60)
+    dopie_default_duration: int | None = Field(default=None, ge=1, le=60)
     dopie_default_videos_per_prompt: int | None = Field(default=None, ge=1, le=10)
     ttd_ripper_url: str | None = Field(default=None, max_length=255)
 
@@ -408,9 +409,9 @@ class AiVideoSettingsOut(BaseModel):
     has_dopie_api_key: bool = False
     dopie_api_key_masked: str | None = None
     dopie_base_url: str = "https://dopie.ai.vn/api"
-    dopie_default_model: str = "muse-2"
+    dopie_default_model: str = "auto"
     dopie_default_server_id: str = "auto"
-    dopie_default_resolution: DopieMuse2ResolutionLiteral = "720p"
+    dopie_default_resolution: str = "720p"
     dopie_default_aspect_ratio: DopieAspectRatioLiteral = "9:16"
     dopie_default_duration: int = 10
     dopie_default_videos_per_prompt: int = 1
@@ -418,9 +419,28 @@ class AiVideoSettingsOut(BaseModel):
 
 
 class DopieServerStatusItemOut(BaseModel):
+    model_id: str = "muse-2"
     server_id: str
     server_name: str = ""
+    display_name: str = ""
     status: str = "unknown"
+    enabled: bool = True
+    maintenance: bool = False
+    min_price: float | None = None
+    default_price: float | None = None
+    price_10s: float | None = None
+    max_price: float | None = None
+    currency: str = "VND"
+    supports_duration: bool = True
+    duration_is_continuous: bool = True
+    duration_min: int | None = None
+    duration_max: int | None = None
+    duration_options: list[int] = Field(default_factory=list)
+    duration_summary: str = "4–60s"
+    supported_resolutions: list[str] = Field(default_factory=list)
+    supported_aspect_ratios: list[str] = Field(default_factory=list)
+    max_prompt_length: int = 10000
+    is_recommended: bool = False
     queue_processing: int = 0
     queue_waiting: int = 0
     eta_seconds: int | None = None
@@ -433,7 +453,10 @@ class DopieStatusOut(BaseModel):
     currency: str = "VND"
     discount_percent: float = 0.0
     concurrency: int = 15
+    recommended_model_id: str | None = None
     recommended_server_id: str | None = None
+    healthy_servers_count: int = 0
+    total_servers_count: int = 0
     servers: list[DopieServerStatusItemOut] = Field(default_factory=list)
     message: str = ""
 

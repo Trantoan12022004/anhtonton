@@ -26,7 +26,10 @@ from app.modules.studio.dopie_client import (
     DopieGenerationState,
     DopieModelsServersResult,
     DopieServerInfo,
+    _parse_catalog_model_to_server,
+    _sort_muse2_servers_optimal,
     build_muse2_payload,
+    build_muse2_payload_for_spec,
 )
 from app.modules.studio.fb_comment_extractor import CommentLinkResult
 from app.modules.studio.ttd_ripper_client import TtdRipPromptResult, TtdSessionInfo
@@ -140,35 +143,77 @@ class _FakeDopieClient:
     async def get_account_credits(self) -> DopieCreditsInfo:
         return DopieCreditsInfo(balance=50000.0, currency="VND", discount_percent=10.0, concurrency=15)
 
-    async def get_model_servers(self, model: str = "muse-2") -> DopieModelsServersResult:
-        return DopieModelsServersResult(
-            recommended_server_id="sv60",
-            servers=[
+    async def get_muse2_servers(self, *, force_refresh: bool = False) -> DopieModelsServersResult:
+        _ = force_refresh
+        servers = _sort_muse2_servers_optimal(
+            [
                 DopieServerInfo(
+                    model_id="muse-2",
                     server_id="sv60",
-                    server_name="SV60 Muse 2",
+                    server_name="SV60",
+                    display_name="SV60 - Muse Video 2",
                     status="healthy",
-                    queue_processing=1,
-                    queue_waiting=2,
-                    eta_seconds=45,
-                )
-            ],
+                    enabled=True,
+                    maintenance=False,
+                    min_price=1094.0,
+                    price_10s=2734.0,
+                    supported_resolutions=["720p", "1080p-upscale", "4k-upscale"],
+                    supported_aspect_ratios=["9:16", "16:9", "1:1"],
+                ),
+                DopieServerInfo(
+                    model_id="muse-video-2-0-3-30s-per-second",
+                    server_id="sv28",
+                    server_name="SV28",
+                    display_name="SV28 - Muse Video 2.0 · 3-30s",
+                    status="healthy",
+                    enabled=True,
+                    maintenance=False,
+                    min_price=45.0,
+                    price_10s=148.0,
+                    duration_options=[3, 4, 5, 8, 10, 12, 15, 20, 30],
+                    supported_resolutions=["720p", "1080p-upscale", "4k-upscale"],
+                    supported_aspect_ratios=["9:16", "16:9", "1:1"],
+                ),
+                DopieServerInfo(
+                    model_id="muse-2-s8-720p",
+                    server_id="sv33",
+                    server_name="SV33",
+                    display_name="SV33 - Muse 2 Maintenance",
+                    status="maintenance",
+                    enabled=True,
+                    maintenance=True,
+                    min_price=10.0,
+                    price_10s=10.0,
+                ),
+            ]
         )
+        return DopieModelsServersResult(
+            recommended_model_id=servers[0].model_id,
+            recommended_server_id=servers[0].server_id,
+            servers=servers,
+        )
+
+    async def get_model_servers(self, model: str = "muse-2") -> DopieModelsServersResult:
+        _ = model
+        return await self.get_muse2_servers()
 
     async def estimate_muse2(
         self,
         *,
         prompt: str,
+        model: str = "auto",
         resolution: str = "720p",
         aspect_ratio: str = "9:16",
         duration: int = 10,
         server_id: str = "auto",
     ) -> DopieEstimateResult:
-        _ = (prompt, resolution, aspect_ratio, duration, server_id)
+        _ = (prompt, resolution, aspect_ratio, duration)
+        eff_model = "muse-video-2-0-3-30s-per-second" if model == "auto" else model
+        eff_srv = "sv28" if server_id == "auto" else server_id
         return DopieEstimateResult(
-            model="muse-2",
-            server_id="sv60",
-            server_name="SV60 Muse 2",
+            model=eff_model,
+            server_id=eff_srv,
+            server_name=f"{eff_srv.upper()} Muse 2",
             cost=4500.0,
             original_cost=5000.0,
             discount_percent=10.0,
@@ -179,6 +224,7 @@ class _FakeDopieClient:
         self,
         *,
         prompt: str,
+        model: str = "auto",
         resolution: str = "720p",
         aspect_ratio: str = "9:16",
         duration: int = 10,
@@ -187,14 +233,17 @@ class _FakeDopieClient:
     ) -> DopieGenerationState:
         self._counter += 1
         call_no = self._counter
+        eff_model = "muse-video-2-0-3-30s-per-second" if model == "auto" else model
+        eff_srv = "sv28" if server_id == "auto" else server_id
         self.create_calls.append(
             {
                 "call_no": call_no,
+                "model": eff_model,
                 "prompt": prompt,
                 "resolution": resolution,
                 "aspect_ratio": aspect_ratio,
                 "duration": duration,
-                "server_id": server_id,
+                "server_id": eff_srv,
                 "idempotency_key": idempotency_key,
             }
         )
@@ -202,8 +251,8 @@ class _FakeDopieClient:
         return DopieGenerationState(
             id=gen_id,
             code=f"M2-{call_no:03d}",
-            model="muse-2",
-            server_id="sv60",
+            model=eff_model,
+            server_id=eff_srv,
             status="queued",
             progress=10.0,
             cost=4500.0,
@@ -356,13 +405,19 @@ def test_ai_video_settings_masking_dopie_status_and_estimate(tmp_path: Path, mon
         assert secret_key not in body["dopie_api_key_masked"]
         assert body["dopie_default_videos_per_prompt"] == 3
 
-        # Dopie status returns credits & sv60 server
+        # Dopie status returns credits & ALL servers ranked cheapest healthy first (sv28 before sv60, maintenance last)
         st = client.get("/api/v1/studio/ai-video/dopie/status")
         assert st.status_code == 200
         st_data = st.json()
         assert st_data["connected"] is True
         assert st_data["balance"] == 50000.0
-        assert st_data["recommended_server_id"] == "sv60"
+        assert st_data["recommended_server_id"] == "sv28"
+        assert st_data["recommended_model_id"] == "muse-video-2-0-3-30s-per-second"
+        assert st_data["healthy_servers_count"] == 2
+        assert st_data["total_servers_count"] == 3
+        assert st_data["servers"][0]["server_id"] == "sv28"
+        assert st_data["servers"][0]["is_recommended"] is True
+        assert st_data["servers"][-1]["server_id"] == "sv33"
 
         # Cost estimate for 2 reels * 3 videos = 6 videos -> 27,000 <= 50,000
         est = client.post(
@@ -665,3 +720,132 @@ def test_type2_ai_muse2_cancel_calls_dopie_cancel(tmp_path: Path, monkeypatch) -
 
     asyncio.run(_run_cancel())
     assert "gen-queued-777" in fake_dopie.cancelled_ids
+
+
+def test_dynamic_muse2_payload_builder_across_server_schemas() -> None:
+    # 1. SV28 schema: mode="t2v", enum string duration, audio="sound", upscale4k="goc", skips only_if file_url
+    sv28_spec = _parse_catalog_model_to_server(
+        {
+            "id": "muse-video-2-0-3-30s-per-second",
+            "server_id": "sv28",
+            "server_name": "SV28",
+            "display_name": "SV28 - Muse Video 2.0",
+            "server_status": "healthy",
+            "enabled": True,
+            "maintenance": False,
+            "pricing": {
+                "currency": "VND",
+                "min_price": 45,
+                "default_price": 45,
+                "items": [{"label": "3s", "price": 45}, {"label": "10s", "price": 148}],
+            },
+            "params": [
+                {"name": "prompt", "type": "string", "required": True, "max": 30000},
+                {
+                    "name": "mode",
+                    "type": "enum",
+                    "required": True,
+                    "default": "ref",
+                    "options": [{"value": "ref"}, {"value": "i2v"}, {"value": "t2v"}],
+                },
+                {
+                    "name": "image_url",
+                    "type": "file_url",
+                    "required": True,
+                    "only_if": {"param": "mode", "in": ["i2v"]},
+                },
+                {
+                    "name": "duration",
+                    "type": "enum",
+                    "required": True,
+                    "default": "3",
+                    "options": [{"value": "3"}, {"value": "5"}, {"value": "10"}, {"value": "15"}],
+                },
+                {
+                    "name": "aspect_ratio",
+                    "type": "enum",
+                    "required": True,
+                    "default": "9:16",
+                    "options": [{"value": "9:16"}, {"value": "16:9"}],
+                },
+                {
+                    "name": "audio",
+                    "type": "enum",
+                    "required": True,
+                    "default": "sound",
+                    "options": [{"value": "sound"}, {"value": "none"}],
+                },
+                {
+                    "name": "upscale4k",
+                    "type": "enum",
+                    "required": False,
+                    "default": "goc",
+                    "options": [{"value": "goc"}, {"value": "1080p"}, {"value": "4k"}],
+                },
+            ],
+        }
+    )
+    assert sv28_spec is not None
+    assert sv28_spec.price_10s == 148.0
+    assert sv28_spec.duration_is_continuous is False
+    assert sv28_spec.duration_summary == "3s/5s/10s/15s"
+    p_sv28 = build_muse2_payload_for_spec(
+        sv28_spec,
+        prompt="Vertical drama scene",
+        resolution="1080p-upscale",
+        aspect_ratio="9:16",
+        duration=11,  # snaps to closest option "10"
+    )
+    assert p_sv28 == {
+        "model": "muse-video-2-0-3-30s-per-second",
+        "server_id": "sv28",
+        "mode": "t2v",
+        "prompt": "Vertical drama scene",
+        "duration": "10",
+        "aspect_ratio": "9:16",
+        "audio": "sound",
+        "upscale4k": "1080p",
+    }
+
+    # 2. SV51 fixed-duration schema: no duration param, no mode param
+    sv51_spec = _parse_catalog_model_to_server(
+        {
+            "id": "muse-video-pro",
+            "server_id": "sv51",
+            "server_name": "SV51",
+            "server_status": "healthy",
+            "enabled": True,
+            "pricing": {"min_price": 203, "default_price": 203},
+            "params": [
+                {"name": "prompt", "type": "string", "required": True, "max": 4000},
+                {
+                    "name": "aspect_ratio",
+                    "type": "enum",
+                    "required": True,
+                    "default": "9:16",
+                    "options": [{"value": "9:16"}, {"value": "16:9"}],
+                },
+                {
+                    "name": "upscale4k",
+                    "type": "enum",
+                    "required": False,
+                    "default": "goc",
+                    "options": [{"value": "goc"}, {"value": "1080p"}],
+                },
+            ],
+        }
+    )
+    assert sv51_spec is not None
+    assert sv51_spec.supports_duration is False
+    p_sv51 = build_muse2_payload_for_spec(
+        sv51_spec, prompt="Fixed 10s scene", resolution="720p", aspect_ratio="9:16", duration=10
+    )
+    assert p_sv51 == {
+        "model": "muse-video-pro",
+        "server_id": "sv51",
+        "prompt": "Fixed 10s scene",
+        "aspect_ratio": "9:16",
+        "upscale4k": "goc",
+    }
+    assert "duration" not in p_sv51
+    assert "mode" not in p_sv51
