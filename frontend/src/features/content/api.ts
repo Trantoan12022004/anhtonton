@@ -4,6 +4,7 @@ import type {
   ContentBundleExportPayload,
   ContentBundleExportResponse,
   ContentCreatePayload,
+  ContentDeleteOptions,
   ContentExportPayload,
   ContentFilterParams,
   ContentItem,
@@ -20,6 +21,8 @@ import type {
   ContentSourceUpdatePayload,
   ContentStatus,
   ContentUpdatePayload,
+  UnifiedContentFilterParams,
+  UnifiedContentListResponse,
 } from "./types";
 
 // --- Content Projects ---
@@ -59,6 +62,44 @@ export async function deleteContentProject(
     throw new Error(raw || `Lỗi xóa Dự án (${resp.status})`);
   }
   return (await resp.json()) as ContentBulkActionResponse;
+}
+
+// --- Unified Paginated Content Feed ---
+
+export function fetchUnifiedContent(
+  params: UnifiedContentFilterParams = {},
+): Promise<UnifiedContentListResponse> {
+  const qs = new URLSearchParams();
+  if (params.status && params.status !== "all") qs.set("status", params.status);
+  if (params.origin_mode && params.origin_mode !== "all") {
+    qs.set("origin_mode", params.origin_mode);
+  }
+  if (params.preset_name && params.preset_name !== "all") {
+    qs.set("preset_name", params.preset_name);
+  }
+  if (params.batch_id && params.batch_id !== "all") {
+    qs.set("batch_id", params.batch_id);
+  }
+  if (params.project_id && params.project_id !== "all") {
+    qs.set("project_id", params.project_id);
+  }
+  if (params.sort_by) qs.set("sort_by", params.sort_by);
+  if (params.search && params.search.trim()) {
+    qs.set("search", params.search.trim());
+  }
+  if (params.page !== undefined) qs.set("page", String(params.page));
+  if (params.page_size !== undefined) qs.set("page_size", String(params.page_size));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiGet<UnifiedContentListResponse>(`/content/unified${suffix}`);
+}
+
+export function moveContentOrder(payload: {
+  kind: "item" | "source";
+  id: number;
+  direction: "up" | "down" | "top" | "bottom";
+  project_id?: string | null;
+}): Promise<ContentBulkActionResponse> {
+  return apiPost<ContentBulkActionResponse>("/content/move-order", payload);
 }
 
 // --- Content Items ---
@@ -106,11 +147,17 @@ export function updateContentItem(
 
 export async function deleteContentItem(
   itemId: number,
-  deleteVideoFile = false,
+  options: boolean | ContentDeleteOptions = false,
 ): Promise<ContentBulkActionResponse> {
   const baseUrl = await getBackendBaseUrl();
-  const qs = deleteVideoFile ? "?delete_video_file=true" : "";
-  const resp = await fetch(`${baseUrl}/api/v1/content/${itemId}${qs}`, {
+  const opts: ContentDeleteOptions =
+    typeof options === "boolean" ? { deleteVideoFile: options } : options;
+  const qs = new URLSearchParams();
+  if (opts.deleteVideoFile) qs.set("delete_video_file", "true");
+  if (opts.deleteOriginalFile) qs.set("delete_original_file", "true");
+  if (opts.cleanupEmptySource) qs.set("cleanup_empty_source", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetch(`${baseUrl}/api/v1/content/${itemId}${suffix}`, {
     method: "DELETE",
     headers: { Accept: "application/json" },
   });
@@ -131,10 +178,13 @@ export function bulkUpdateContentStatus(
 export function bulkDeleteContentItems(
   ids: number[],
   deleteVideoFiles = false,
+  opts?: { deleteOriginalFiles?: boolean; cleanupEmptySources?: boolean },
 ): Promise<ContentBulkActionResponse> {
   return apiPost<ContentBulkActionResponse>("/content/bulk-delete", {
     ids,
     delete_video_files: deleteVideoFiles,
+    delete_original_files: opts?.deleteOriginalFiles ?? false,
+    cleanup_empty_sources: opts?.cleanupEmptySources ?? false,
   });
 }
 
@@ -142,6 +192,8 @@ export function bulkDeleteContentMixed(payload: {
   item_ids: number[];
   source_ids: number[];
   delete_video_files: boolean;
+  delete_original_files?: boolean;
+  cleanup_empty_sources?: boolean;
 }): Promise<ContentBulkActionResponse> {
   return apiPost<ContentBulkActionResponse>("/content/bulk-delete-mixed", payload);
 }
@@ -236,12 +288,17 @@ export function attachVideosToSource(
 
 export async function deleteContentSource(
   sourceId: number,
-  opts?: { deleteChildren?: boolean; deleteSampleFile?: boolean },
+  opts?: {
+    deleteChildren?: boolean;
+    deleteSampleFile?: boolean;
+    deleteChildrenFiles?: boolean;
+  },
 ): Promise<ContentBulkActionResponse> {
   const baseUrl = await getBackendBaseUrl();
   const qs = new URLSearchParams();
   if (opts?.deleteChildren) qs.set("delete_children", "true");
   if (opts?.deleteSampleFile) qs.set("delete_sample_file", "true");
+  if (opts?.deleteChildrenFiles) qs.set("delete_children_files", "true");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const resp = await fetch(`${baseUrl}/api/v1/content/sources/${sourceId}${suffix}`, {
     method: "DELETE",

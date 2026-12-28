@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Film, Folder, Link2, Plus, X } from "lucide-react";
+import { Film, Folder, FolderOpen, Link2, Plus, Search, X } from "lucide-react";
 import {
   fetchMediaFolders,
   fetchVideos,
@@ -22,6 +22,7 @@ export function ContentCreateModal({
   onCreated,
 }: ContentCreateModalProps) {
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
+  const [videoSearch, setVideoSearch] = useState("");
   const [videoPath, setVideoPath] = useState("");
   const [title, setTitle] = useState("");
   const [caption, setCaption] = useState("");
@@ -86,7 +87,12 @@ export function ContentCreateModal({
     });
   };
 
-  const videos = videosQuery.data?.videos ?? [];
+  const videos = useMemo(() => {
+    const raw = videosQuery.data?.videos ?? [];
+    const q = videoSearch.trim().toLowerCase();
+    if (!q) return raw;
+    return raw.filter((v) => v.name.toLowerCase().includes(q));
+  }, [videosQuery.data?.videos, videoSearch]);
 
   return (
     <div
@@ -133,6 +139,17 @@ export function ContentCreateModal({
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={videoSearch}
+                onChange={(e) => setVideoSearch(e.target.value)}
+                placeholder="Lọc nhanh tên file video..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 py-1.5 pl-8 pr-3 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              />
             </div>
 
             <div className="grid max-h-[340px] grid-cols-3 gap-2 overflow-y-auto pr-1 sm:grid-cols-4">
@@ -188,15 +205,36 @@ export function ContentCreateModal({
 
             <div>
               <label className="block text-[11px] font-medium text-zinc-400">
-                Hoặc đường dẫn file video cục bộ
+                Hoặc chọn / dán đường dẫn file video cục bộ
               </label>
-              <input
-                type="text"
-                value={videoPath}
-                onChange={(e) => setVideoPath(e.target.value)}
-                placeholder="C:\...\video.mp4"
-                className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="mt-1 flex gap-1.5">
+                <input
+                  type="text"
+                  value={videoPath}
+                  onChange={(e) => setVideoPath(e.target.value)}
+                  placeholder="C:\...\video.mp4"
+                  className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
+                />
+                {window.desktopApi?.selectVideoFiles && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await window.desktopApi?.selectVideoFiles();
+                      if (picked && picked[0]) {
+                        setVideoPath(picked[0]);
+                        if (!title.trim()) {
+                          const stem = picked[0].split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "";
+                          if (stem) setTitle(stem);
+                        }
+                      }
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Chọn file
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
