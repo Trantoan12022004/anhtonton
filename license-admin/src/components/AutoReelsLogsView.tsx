@@ -6,12 +6,14 @@ import {
   ExternalLink,
   Film,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   User,
 } from "lucide-react";
 import { fetchAdminAutoReelsLogs } from "../api/adminApi";
 import type { AdminCredentials, AutoReelsLogEntry } from "../types";
+import { ReelsPreviewModal } from "./ReelsPreviewModal";
 
 interface AutoReelsLogsViewProps {
   creds: AdminCredentials;
@@ -65,6 +67,7 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
   const [uniqueOnly, setUniqueOnly] = useState(false);
   const [checkedRowIds, setCheckedRowIds] = useState<string[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [previewRowId, setPreviewRowId] = useState<string | null>(null);
 
   const loadLogs = useCallback(
     async (dateParam?: string) => {
@@ -227,6 +230,11 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
   const totalUniqueInView = useMemo(
     () => new Set(filteredItems.map((it) => it.reels_url)).size,
     [filteredItems],
+  );
+
+  const previewIndex = useMemo(
+    () => (previewRowId ? filteredItems.findIndex((it) => it.row_id === previewRowId) : -1),
+    [filteredItems, previewRowId],
   );
 
   return (
@@ -517,15 +525,14 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
                         </div>
                       </td>
                       <td className="max-w-md px-3 py-2.5">
-                        <a
-                          href={row.reels_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block truncate font-mono text-[11px] text-sky-400 hover:text-sky-300 hover:underline"
-                          title={row.reels_url}
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRowId(row.row_id)}
+                          className="block max-w-full truncate text-left font-mono text-[11px] text-sky-400 hover:text-sky-300 hover:underline"
+                          title={`Bấm để xem Preview Popup: ${row.reels_url}`}
                         >
                           {row.reels_url}
-                        </a>
+                        </button>
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5">
                         <span
@@ -542,6 +549,15 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewRowId(row.row_id)}
+                            title="Xem trước Reels trong popup ngay trên trang"
+                            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/45 bg-indigo-500/20 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/35"
+                          >
+                            <Play className="h-3 w-3 fill-current" />
+                            Preview
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleCopySingle(row)}
@@ -565,6 +581,7 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
                             href={row.reels_url}
                             target="_blank"
                             rel="noopener noreferrer"
+                            title="Mở link ở tab mới"
                             className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25"
                           >
                             <ExternalLink className="h-3 w-3" />
@@ -580,6 +597,21 @@ export function AutoReelsLogsView({ creds, onBanner }: AutoReelsLogsViewProps) {
           </div>
         )}
       </div>
+
+      {previewIndex >= 0 && (
+        <ReelsPreviewModal
+          items={filteredItems}
+          currentIndex={previewIndex}
+          isCurrentChecked={checkedSet.has(filteredItems[previewIndex].row_id)}
+          onChangeIndex={(nextIdx) => {
+            const target = filteredItems[nextIdx];
+            if (target) setPreviewRowId(target.row_id);
+          }}
+          onToggleCheck={toggleRow}
+          onCopyUrl={(row) => void handleCopySingle(row)}
+          onClose={() => setPreviewRowId(null)}
+        />
+      )}
     </div>
   );
 }
