@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   Film,
+  Heart,
   Loader2,
   X,
 } from "lucide-react";
@@ -94,7 +95,7 @@ function buildEmbedSpec(rawUrl: string, showFacebookText: boolean): EmbedSpec {
     const qs = new URLSearchParams({
       href: canonical,
       show_text: showFacebookText ? "true" : "false",
-      width: "360",
+      width: "380",
       t: "0",
     });
     return {
@@ -114,7 +115,10 @@ function buildEmbedSpec(rawUrl: string, showFacebookText: boolean): EmbedSpec {
       return {
         kind: "iframe",
         platform: "Instagram Reels",
-        embedUrl: `https://www.instagram.com/reel/${code}/embed/`,
+        embedUrl: showFacebookText
+          ? `https://www.instagram.com/reel/${code}/embed/captioned/`
+          : `https://www.instagram.com/reel/${code}/embed/`,
+        supportsTextToggle: true,
       };
     }
   }
@@ -183,19 +187,20 @@ export function ReelsPreviewModal({
   onClose,
 }: ReelsPreviewModalProps) {
   const current = items[currentIndex];
-  const [showFacebookText, setShowFacebookText] = useState(false);
+  // Default ON so Facebook/Instagram embed shows likes, comments, shares, views & caption
+  const [showEngagement, setShowEngagement] = useState(true);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [copiedLocal, setCopiedLocal] = useState(false);
 
   const spec = useMemo(
-    () => buildEmbedSpec(current?.reels_url ?? "", showFacebookText),
-    [current?.reels_url, showFacebookText],
+    () => buildEmbedSpec(current?.reels_url ?? "", showEngagement),
+    [current?.reels_url, showEngagement],
   );
 
-  // Reset loading spinner when switching reel or toggling show_text
+  // Reset loading spinner when switching reel or toggling engagement view
   useEffect(() => {
     setIframeLoaded(false);
-  }, [current?.row_id, showFacebookText]);
+  }, [current?.row_id, showEngagement]);
 
   // Keyboard shortcuts: Esc to close, Left/Right arrows to navigate
   useEffect(() => {
@@ -230,7 +235,7 @@ export function ReelsPreviewModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[94vh] w-full max-w-[470px] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
+        className="flex max-h-[95vh] w-full max-w-[500px] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
       >
         {/* Modal Header */}
         <div className="flex items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
@@ -281,24 +286,35 @@ export function ReelsPreviewModal({
         </div>
 
         {/* Video Preview Frame */}
-        <div className="relative flex flex-1 flex-col items-center justify-center overflow-y-auto bg-black/90 p-3">
+        <div className="relative flex flex-1 flex-col items-center overflow-y-auto bg-black/90 p-3">
           {spec.kind === "iframe" ? (
-            <div className="relative flex w-full max-w-[360px] flex-col items-center">
-              <div className="relative aspect-[9/16] max-h-[66vh] w-full overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
+            <div className="relative flex w-full max-w-[400px] flex-col items-center">
+              <div
+                className={`relative w-full overflow-hidden rounded-xl border border-zinc-800 ${
+                  showEngagement && spec.supportsTextToggle
+                    ? "max-h-[72vh] overflow-y-auto bg-white"
+                    : "aspect-[9/16] max-h-[68vh] bg-zinc-950"
+                }`}
+              >
                 {!iframeLoaded && (
                   <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-zinc-950/90 text-xs text-zinc-400">
                     <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
-                    <span>Đang tải khung phát {spec.platform}...</span>
+                    <span>Đang tải {spec.platform} &amp; lượt tương tác...</span>
                   </div>
                 )}
                 <iframe
-                  key={`${current.row_id}-${showFacebookText ? "txt" : "vid"}`}
+                  key={`${current.row_id}-${showEngagement ? "eng" : "vid"}`}
                   src={spec.embedUrl}
                   title={`Preview ${current.reels_url}`}
                   onLoad={() => setIframeLoaded(true)}
                   allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"
                   allowFullScreen
-                  className="h-full w-full border-0 bg-black"
+                  scrolling={showEngagement && spec.supportsTextToggle ? "yes" : "no"}
+                  className={
+                    showEngagement && spec.supportsTextToggle
+                      ? "block h-[760px] w-full border-0 bg-white"
+                      : "h-full w-full border-0 bg-black"
+                  }
                 />
               </div>
 
@@ -307,9 +323,14 @@ export function ReelsPreviewModal({
                   <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                   <span>
                     Link rút gọn Facebook (<code className="text-amber-100">/share/r/</code> hoặc{" "}
-                    <code className="text-amber-100">fb.watch</code>) đôi khi bị Facebook hạn chế nhúng iframe. Nếu khung đen, bấm <strong>Popup nhỏ</strong> bên dưới.
+                    <code className="text-amber-100">fb.watch</code>) đôi khi bị Facebook hạn chế nhúng iframe. Nếu khung đen hoặc không hiện số view, bấm <strong>Popup nhỏ</strong> bên dưới.
                   </span>
                 </div>
+              )}
+              {showEngagement && spec.supportsTextToggle && !spec.isFacebookShareShortlink && (
+                <p className="mt-2 text-center text-[10px] text-zinc-500">
+                  Cuộn nhẹ trong khung để xem đầy đủ Thích / Bình luận / Chia sẻ / Lượt xem (hoặc bấm <strong>Popup nhỏ</strong> để xem giao diện gốc).
+                </p>
               )}
             </div>
           ) : spec.kind === "video" ? (
@@ -360,14 +381,15 @@ export function ReelsPreviewModal({
               </label>
 
               {spec.kind === "iframe" && spec.supportsTextToggle && (
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-zinc-700">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20">
                   <input
                     type="checkbox"
-                    checked={showFacebookText}
-                    onChange={(e) => setShowFacebookText(e.target.checked)}
-                    className="accent-indigo-500"
+                    checked={showEngagement}
+                    onChange={(e) => setShowEngagement(e.target.checked)}
+                    className="accent-rose-500"
                   />
-                  Kèm caption
+                  <Heart className="h-3 w-3 text-rose-400" />
+                  Hiện tương tác &amp; caption
                 </label>
               )}
             </div>
