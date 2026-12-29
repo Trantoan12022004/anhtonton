@@ -85,7 +85,8 @@ from app.modules.studio.upscale_engine import terminate_subprocess_safely
 
 MAX_AUTO_CONCURRENCY = 8
 AI_VIDEO_POLL_INTERVAL_SECONDS = 6.0
-AI_VIDEO_MAX_POLL_SECONDS = 1200.0
+AI_VIDEO_SLOW_POLL_INTERVAL_SECONDS = 12.0
+AI_VIDEO_MAX_POLL_SECONDS = 5400.0  # 90 minutes (busy Muse 2 servers can queue 15-30+ min)
 
 _auto_tasks: set[asyncio.Task[Any]] = set()
 _auto_tasks_by_id: dict[int, asyncio.Task[Any]] = {}
@@ -1275,10 +1276,38 @@ async def _run_type2_ai_video_stages(
                     gen_id = entry.get("generation_id")
                     cur_status = str(entry.get("status") or "pending")
                     video_url = entry.get("remote_video_url")
+                    reused_state = None
 
-                    # Reuse existing in-flight generation_id (poll-only) so resume never double-charges
-                    if gen_id and cur_status in ("queued", "processing", "downloading"):
-                        state = await dopie.get_generation(str(gen_id))
+                    # Always check existing generation_id on Dopie first (unless Dopie already returned
+                    # terminal failed/cancelled) so long-queue timeouts or resumes NEVER double-charge!
+                    if gen_id and (
+                        cur_status in ("queued", "processing", "downloading")
+                        or not entry.get("dopie_terminal_failed")
+                    ):
+                        try:
+                            probe = await dopie.get_generation(str(gen_id))
+                            if probe.status in ("succeeded", "queued", "processing"):
+                                reused_state = probe
+                                entry["generation_code"] = probe.code or entry.get("generation_code")
+                                entry["server_id"] = probe.server_id or entry.get("server_id")
+                                if probe.cost is not None:
+                                    entry["cost"] = probe.cost
+                                if probe.video_url:
+                                    entry["remote_video_url"] = probe.video_url
+                                entry["error_message"] = None
+                        except DopieApiError as probe_exc:
+                            if probe_exc.status_code != 404:
+                                raise
+
+                    if reused_state is not None:
+                        state = reused_state
+                        if state.status != "succeeded":
+                            entry["status"] = (
+                                "processing" if state.status == "processing" else "queued"
+                            )
+                            await _persist_variants(
+                                f"Đang tiếp tục theo dõi Muse 2 #{v_idx}/{target_k} ({state.code or gen_id})..."
+                            )
                     else:
                         if gen_id or cur_status in ("failed", "cancelled"):
                             retry_n = int(entry.get("retry_count") or 0) + 1
@@ -1290,6 +1319,7 @@ async def _run_type2_ai_video_stages(
                                 or f"att-auto-{job_id}-{item_id}-v{v_idx}"
                             )
                         entry["idempotency_key"] = idem_key
+                        entry["dopie_terminal_failed"] = False
                         entry["error_message"] = None
                         entry["status"] = "queued"
                         entry["progress"] = 5.0
@@ -1320,7 +1350,7 @@ async def _run_type2_ai_video_stages(
                             f"Đã xếp hàng Muse 2 #{v_idx}/{target_k} ({state.code or gen_id})..."
                         )
 
-                    # Poll until succeeded / failed / cancelled
+                    # Poll until succeeded / failed / cancelled (up to 90 min for busy cheap Muse 2 queues)
                     poll_start = asyncio.get_running_loop().time()
                     consecutive_poll_errors = 0
                     while state.status not in ("succeeded", "failed", "cancelled"):
@@ -1332,16 +1362,19 @@ async def _run_type2_ai_video_stages(
                                     pass
                             raise asyncio.CancelledError("Tiến trình Auto đã bị hủy.")
 
-                        if (
-                            asyncio.get_running_loop().time() - poll_start
-                            > AI_VIDEO_MAX_POLL_SECONDS
-                        ):
+                        elapsed_sec = asyncio.get_running_loop().time() - poll_start
+                        if elapsed_sec > AI_VIDEO_MAX_POLL_SECONDS:
                             raise DopieApiError(
-                                f"Hết thời gian chờ Dopie Muse 2 hoàn thành video #{v_idx} (> {int(AI_VIDEO_MAX_POLL_SECONDS // 60)} phút)."
+                                f"Hết thời gian chờ Dopie Muse 2 hoàn thành video #{v_idx} (> {int(AI_VIDEO_MAX_POLL_SECONDS // 60)} phút). Nếu video hoàn tất trên web Dopie, bấm 'Tạo lại video lỗi' để tự tải lại mà không bị trừ tiền thêm."
                             )
 
+                        poll_wait = (
+                            max(AI_VIDEO_POLL_INTERVAL_SECONDS, AI_VIDEO_SLOW_POLL_INTERVAL_SECONDS)
+                            if (elapsed_sec >= 180.0 and AI_VIDEO_POLL_INTERVAL_SECONDS >= 1.0)
+                            else AI_VIDEO_POLL_INTERVAL_SECONDS
+                        )
                         cancelled_during_wait = await _sleep_cancellable(
-                            AI_VIDEO_POLL_INTERVAL_SECONDS, cancel_event
+                            poll_wait, cancel_event
                         )
                         if cancelled_during_wait:
                             if state.status == "queued" and gen_id:
@@ -1356,7 +1389,7 @@ async def _run_type2_ai_video_stages(
                             consecutive_poll_errors = 0
                         except DopieApiError:
                             consecutive_poll_errors += 1
-                            if consecutive_poll_errors >= 3:
+                            if consecutive_poll_errors >= 5:
                                 raise
                             continue
 
@@ -1381,12 +1414,17 @@ async def _run_type2_ai_video_stages(
                             float(entry.get("progress") or 10.0),
                             min(90.0, state.progress if state.progress > 0 else 25.0),
                         )
+                        elapsed_now = int(asyncio.get_running_loop().time() - poll_start)
+                        mins, secs = divmod(elapsed_now, 60)
+                        elapsed_txt = f"{mins}p {secs:02d}s" if mins > 0 else f"{secs}s"
+                        st_vn = "đang xử lý" if entry["status"] == "processing" else "đang xếp hàng"
                         await _persist_variants(
-                            f"Muse 2 #{v_idx}/{target_k}: {entry['status']} ({int(entry['progress'])}%)..."
+                            f"Muse 2 #{v_idx}/{target_k}: {st_vn} {int(entry['progress'])}% ({elapsed_txt})..."
                         )
 
                     if state.status in ("failed", "cancelled"):
                         entry["status"] = "cancelled" if state.status == "cancelled" else "failed"
+                        entry["dopie_terminal_failed"] = True
                         entry["refunded"] = state.refunded
                         entry["error_message"] = (
                             state.error_detail
