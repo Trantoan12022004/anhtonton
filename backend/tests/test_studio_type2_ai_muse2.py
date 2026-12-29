@@ -849,3 +849,99 @@ def test_dynamic_muse2_payload_builder_across_server_schemas() -> None:
     }
     assert "duration" not in p_sv51
     assert "mode" not in p_sv51
+
+
+def test_type2_ai_muse2_retry_reuses_timed_out_succeeded_generation_without_recharging(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If local polling timed out (>20m) but video later succeeded on Dopie, retry downloads it with 0 new create calls."""
+    import json
+    from app.modules.studio.models import StudioAutoItem, StudioAutoJob
+
+    class _SucceededExistingDopie(_FakeDopieClient):
+        async def get_generation(self, generation_id: str) -> DopieGenerationState:
+            return DopieGenerationState(
+                id=generation_id,
+                code="M2-OLD",
+                model="muse-video-2-0-3-30s-per-second",
+                server_id="sv28",
+                status="succeeded",
+                progress=100.0,
+                cost=148.0,
+                video_url=f"https://cdn.dopie.ai.vn/outputs/{generation_id}.mp4",
+            )
+
+    fake_dopie = _SucceededExistingDopie()
+    app, SessionMaker = _setup_test_app(tmp_path, monkeypatch, fake_dopie)
+
+    sample_src = tmp_path / "src_reel.mp4"
+    _make_sample_mp4(sample_src, color="0x0ea5e9")
+
+    with TestClient(app) as client:
+        client.put(
+            "/api/v1/studio/ai-video/settings",
+            json={"dopie_api_key": "dk_live_reuse_test_key"},
+        )
+
+        with SessionMaker() as db:
+            job = StudioAutoJob(
+                batch_slug="auto-reuse-test",
+                status="failed",
+                preset_ids_json="[]",
+                ai_video_enabled=True,
+                ai_video_config_json=json.dumps(
+                    {
+                        "model": "auto",
+                        "server_id": "auto",
+                        "resolution": "720p",
+                        "aspect_ratio": "9:16",
+                        "duration": 10,
+                        "videos_per_prompt": 1,
+                        "ripper_mode": "1_part",
+                    }
+                ),
+                total_items=1,
+                output_dir=str(tmp_path),
+            )
+            db.add(job)
+            db.flush()
+            it = StudioAutoItem(
+                job_id=job.id,
+                index_number=1,
+                reels_url="https://www.facebook.com/reel/1514497557282694",
+                status="failed",
+                checkpoint_stage="generate_ai_video",
+                downloaded_video_path=str(sample_src),
+                first_chapter_url="https://cms.example.com/ch-1",
+                final_caption="Caption\nhttps://cms.example.com/ch-1",
+                ai_prompt="Cinematic vertical prompt",
+                ai_prompt_source="ttd_ripper",
+                ai_generations_json=json.dumps(
+                    [
+                        {
+                            "variant_index": 1,
+                            "idempotency_key": "att-auto-1-1-v1",
+                            "generation_id": "gen-already-done-26m",
+                            "status": "failed",
+                            "error_message": "Hết thời gian chờ Dopie Muse 2 hoàn thành video #1 (> 20 phút).",
+                            "progress": 45.0,
+                        }
+                    ]
+                ),
+            )
+            db.add(it)
+            db.commit()
+            item_id = it.id
+
+        res = client.post(
+            f"/api/v1/studio/jobs/auto-pipeline/items/{item_id}/resume?inline=true",
+            json={"retry_failed_variants_only": True},
+        )
+        assert res.status_code == 200, res.text
+        updated = res.json()
+        assert updated["status"] == "completed"
+        assert len(fake_dopie.create_calls) == 0  # ZERO new create calls -> NO double charge!
+        assert updated["ai_generations"][0]["generation_id"] == "gen-already-done-26m"
+        assert updated["ai_generations"][0]["status"] == "completed"
+        assert updated["ai_generations"][0]["content_item_id"] is not None
+        assert Path(updated["ai_generations"][0]["output_video_path"]).is_file()
