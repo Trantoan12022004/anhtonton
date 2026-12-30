@@ -64,6 +64,7 @@ from app.modules.studio.fb_comment_extractor import (
 )
 from app.modules.studio.job_guard import (
     STUDIO_JOB_START_LOCK,
+    ensure_can_start_auto_job,
     ensure_no_other_studio_job_running,
 )
 from app.modules.studio.models import StudioAutoItem, StudioAutoJob, StudioPreset
@@ -2664,7 +2665,7 @@ async def start_auto_pipeline_job(
     cm = cms_client or get_cms_client()
 
     with STUDIO_JOB_START_LOCK:
-        ensure_no_other_studio_job_running(db)
+        ensure_can_start_auto_job(db)
 
         job = StudioAutoJob(
             batch_slug=batch_slug,
@@ -2762,7 +2763,7 @@ async def resume_auto_pipeline_job(
     cm = cms_client or get_cms_client()
 
     with STUDIO_JOB_START_LOCK:
-        ensure_no_other_studio_job_running(db, exclude_auto_job_id=job_id)
+        ensure_can_start_auto_job(db, exclude_auto_job_id=job_id)
         job = db.get(StudioAutoJob, job_id)
         if job is None:
             raise HTTPException(
@@ -2903,7 +2904,7 @@ async def resume_auto_pipeline_item(
     if is_type2_parent:
         require_full_features_license(db)
 
-    ensure_no_other_studio_job_running(db, exclude_auto_job_id=item.job_id)
+    ensure_can_start_auto_job(db, exclude_auto_job_id=item.job_id)
     if item.status in (
         "downloading",
         "scraping_story",

@@ -561,6 +561,18 @@ def require_valid_license(db: Session = Depends(get_db)) -> None:
         )
 
 
+def is_full_features_enabled(db: Session) -> bool:
+    """Return True when the active license has Full mode enabled (Studio tier + allow_full_features)."""
+    settings = get_settings()
+    if not settings.license_enforcement_enabled:
+        return True
+    try:
+        tier, ent = get_effective_entitlements(db)
+        return tier == "studio" and bool(ent.allow_full_features)
+    except Exception:
+        return False
+
+
 def require_full_features_license(db: Session = Depends(get_db)) -> None:
     """Enforce that Full-mode modules (Facebook/Analytics/AutoPost) are only accessible on Studio tier with Full mode enabled."""
     settings = get_settings()

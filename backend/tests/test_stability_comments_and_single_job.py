@@ -503,7 +503,7 @@ def test_facebook_comment_link_extraction_and_fbcdn_filtering(monkeypatch, tmp_p
         assert "bình luận" in it.progress_message
 
 
-def test_single_active_job_guard_and_story_url_rejection_api(tmp_path: Path) -> None:
+def test_single_active_job_guard_and_story_url_rejection_api(tmp_path: Path, monkeypatch) -> None:
     _engine, SessionTesting = _make_test_db()
 
     def override_get_db():
@@ -546,14 +546,21 @@ def test_single_active_job_guard_and_story_url_rejection_api(tmp_path: Path) -> 
         sample_vid.write_bytes(b"fake-mp4")
 
         client = TestClient(app)
+        from app.modules.studio import job_guard
+
         try:
-            # 1. /jobs/active reports the active Auto job
+            # --- LITE MODE (full_features=False): strictly 1 active Auto/Batch job at a time ---
+            monkeypatch.setattr(job_guard, "is_full_features_enabled", lambda _db: False)
+
+            # 1. /jobs/active reports the active Auto job & blocks starting a new one in Lite mode
             r_act = client.get("/api/v1/studio/jobs/active")
             assert r_act.status_code == 200
             assert r_act.json()["active"] is True
             assert r_act.json()["batch_slug"] == "auto-running-guard-1"
+            assert r_act.json()["max_concurrent_auto_jobs"] == 1
+            assert r_act.json()["can_start_new_auto_job"] is False
 
-            # 2. Starting a 2nd Auto job is blocked with HTTP 409
+            # 2. Starting a 2nd Auto job in Lite mode is blocked with HTTP 409
             r_auto2 = client.post(
                 "/api/v1/studio/jobs/auto-pipeline",
                 json={"reels_urls": ["https://www.facebook.com/reel/123"], "preset_ids": [preset_id]},
@@ -568,6 +575,49 @@ def test_single_active_job_guard_and_story_url_rejection_api(tmp_path: Path) -> 
             )
             assert r_batch.status_code == 409
             assert "1 job" in r_batch.json()["detail"]
+
+            # --- FULL MODE (full_features=True): allows up to 20 concurrent Auto jobs ---
+            monkeypatch.setattr(job_guard, "is_full_features_enabled", lambda _db: True)
+            r_act_full = client.get("/api/v1/studio/jobs/active")
+            assert r_act_full.status_code == 200
+            assert r_act_full.json()["active_auto_jobs_count"] == 1
+            assert r_act_full.json()["max_concurrent_auto_jobs"] == 20
+            assert r_act_full.json()["can_start_new_auto_job"] is True
+
+            # Verify ensure_can_start_auto_job passes in Full mode with 1 active job, and blocks when cap reached
+            with SessionTesting() as db:
+                job_guard.ensure_can_start_auto_job(db)  # should NOT raise!
+                second_job = StudioAutoJob(
+                    batch_slug="auto-running-guard-2",
+                    status="running",
+                    preset_ids_json=f"[{preset_id}]",
+                    total_items=1,
+                    completed_items=0,
+                    waiting_items=0,
+                    failed_items=0,
+                    max_concurrency=2,
+                    output_dir=str(tmp_path),
+                )
+                db.add(second_job)
+                db.commit()
+                second_job_id = second_job.id
+            auto_pipeline._auto_tasks_by_id[second_job_id] = FakeLiveTask()  # type: ignore[assignment]
+            try:
+                monkeypatch.setattr(job_guard, "MAX_CONCURRENT_AUTO_JOBS_FULL", 2)
+                r_auto_full_cap = client.post(
+                    "/api/v1/studio/jobs/auto-pipeline",
+                    json={"reels_urls": ["https://www.facebook.com/reel/456"], "preset_ids": [preset_id]},
+                )
+                assert r_auto_full_cap.status_code == 409
+                assert "Bản Full" in r_auto_full_cap.json()["detail"]
+            finally:
+                auto_pipeline._auto_tasks_by_id.pop(second_job_id, None)
+                monkeypatch.setattr(job_guard, "MAX_CONCURRENT_AUTO_JOBS_FULL", 20)
+                with SessionTesting() as db:
+                    j2 = db.get(StudioAutoJob, second_job_id)
+                    if j2 is not None:
+                        j2.status = "completed"
+                        db.commit()
 
             # 4. Pasting a story article URL into Auto Pipeline is rejected upfront with HTTP 400 + guidance
             r_story_url = client.post(
