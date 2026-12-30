@@ -682,6 +682,9 @@ class ActiveStudioJobOut(BaseModel):
     batch_slug: str | None = None
     status: str | None = None
     label: str | None = None
+    active_auto_jobs_count: int = 0
+    max_concurrent_auto_jobs: int = 1
+    can_start_new_auto_job: bool = True
 
 
 class CommentScanOut(BaseModel):

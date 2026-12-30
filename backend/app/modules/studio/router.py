@@ -507,9 +507,7 @@ async def post_resume_auto_pipeline_item(
 
 @router.get("/jobs/active", response_model=ActiveStudioJobOut)
 def get_active_job_status(db: Session = Depends(get_db)) -> ActiveStudioJobOut:
-    info = job_guard.get_active_studio_job(db)
-    if info is None:
-        return ActiveStudioJobOut(active=False)
+    info = job_guard.get_active_studio_job_summary(db)
     return ActiveStudioJobOut(**info)
 
 

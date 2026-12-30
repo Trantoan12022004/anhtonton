@@ -532,6 +532,9 @@ export interface ActiveStudioJob {
   batch_slug: string | null;
   status: string | null;
   label: string | null;
+  active_auto_jobs_count?: number;
+  max_concurrent_auto_jobs?: number;
+  can_start_new_auto_job?: boolean;
 }
 
 export interface CommentScanResult {

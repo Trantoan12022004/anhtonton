@@ -300,6 +300,13 @@ export function AutoPipelineRunner({
   const jobsQuery = useQuery({
     queryKey: ["studio-auto-jobs"],
     queryFn: () => fetchAutoPipelineJobs(20),
+    refetchInterval: (query) => {
+      const list = query.state.data ?? [];
+      const hasAnyRunning = list.some(
+        (j) => j.status === "queued" || j.status === "running" || j.status === "pausing",
+      );
+      return hasAnyRunning ? 2500 : false;
+    },
   });
 
   const activeStudioJobQuery = useQuery({
@@ -309,6 +316,14 @@ export function AutoPipelineRunner({
   });
   const anyStudioJobActive = Boolean(activeStudioJobQuery.data?.active);
   const activeStudioJobLabel = activeStudioJobQuery.data?.label ?? null;
+  const maxConcurrentAutoJobs =
+    activeStudioJobQuery.data?.max_concurrent_auto_jobs ?? (showPipelineType2 ? 20 : 1);
+  const activeAutoJobsCount =
+    activeStudioJobQuery.data?.active_auto_jobs_count ?? (anyStudioJobActive ? 1 : 0);
+  const canStartNewAutoJob =
+    activeStudioJobQuery.data?.can_start_new_auto_job ??
+    (maxConcurrentAutoJobs > 1 ? activeAutoJobsCount < maxConcurrentAutoJobs : !anyStudioJobActive);
+  const autoJobStartBlocked = !canStartNewAutoJob;
 
   const presets = presetsQuery.data ?? [];
   const jobs = jobsQuery.data ?? [];
@@ -1355,7 +1370,7 @@ export function AutoPipelineRunner({
             disabled={
               totalExpectedOutputs === 0 ||
               startMutation.isPending ||
-              anyStudioJobActive ||
+              autoJobStartBlocked ||
               suspiciousStoryUrls.length > 0 ||
               aiVideoMissingKey
             }
@@ -1363,8 +1378,12 @@ export function AutoPipelineRunner({
             title={
               aiVideoMissingKey
                 ? "Hãy nhập Dopie API Key ở khung Cấu hình AI Video trước khi chạy"
-                : anyStudioJobActive && activeStudioJobLabel
-                  ? `Đang có ${activeStudioJobLabel} chạy — chỉ cho phép 1 job chạy cùng lúc`
+                : autoJobStartBlocked
+                  ? maxConcurrentAutoJobs > 1
+                    ? `Đang chạy ${activeAutoJobsCount}/${maxConcurrentAutoJobs} phiên Auto cùng lúc (đạt giới hạn Bản Full)`
+                    : activeStudioJobLabel
+                      ? `Đang có ${activeStudioJobLabel} chạy — Bản Lite chỉ cho phép 1 job chạy cùng lúc`
+                      : "Bản Lite chỉ cho phép 1 job chạy cùng lúc"
                   : undefined
             }
             className="inline-flex items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-xs font-semibold text-white shadow-lg shadow-amber-950/40 transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
@@ -1376,14 +1395,35 @@ export function AutoPipelineRunner({
             )}
             {aiVideoMissingKey
               ? "Cần nhập Dopie API Key"
-              : anyStudioJobActive
-                ? "Đang có 1 job chạy (Chờ hoàn tất)"
-                : "Bắt đầu Tự động hóa"}
+              : autoJobStartBlocked
+                ? maxConcurrentAutoJobs > 1
+                  ? `Đạt giới hạn ${activeAutoJobsCount}/${maxConcurrentAutoJobs} job`
+                  : "Đang có 1 job chạy (Chờ hoàn tất)"
+                : maxConcurrentAutoJobs > 1 && activeAutoJobsCount > 0
+                  ? `Chạy thêm phiên Auto (${activeAutoJobsCount}/${maxConcurrentAutoJobs})`
+                  : "Bắt đầu Tự động hóa"}
           </button>
         </div>
-        {anyStudioJobActive && activeStudioJobLabel && (
+        {autoJobStartBlocked && (
           <div className="w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-            Đang có <strong>{activeStudioJobLabel}</strong> hoạt động. Hệ thống chỉ cho phép chạy <strong>1 job cùng lúc</strong> để đảm bảo ổn định RAM và tránh lỗi quá tải CMS — vui lòng chờ hoàn tất, bấm Tạm dừng hoặc Hủy job đang chạy trước.
+            {maxConcurrentAutoJobs > 1 ? (
+              <>
+                Đang chạy đồng thời <strong>{activeAutoJobsCount}/{maxConcurrentAutoJobs}</strong> phiên Auto Pipeline (mức tối đa của Bản Full). Vui lòng chờ 1 phiên hoàn tất, bấm Tạm dừng hoặc Hủy trước khi chạy thêm.
+              </>
+            ) : (
+              <>
+                Đang có <strong>{activeStudioJobLabel || "1 tiến trình"}</strong> hoạt động. Bản Lite chỉ cho phép chạy <strong>1 job cùng lúc</strong> để đảm bảo ổn định RAM và tránh lỗi quá tải CMS — vui lòng chờ hoàn tất, bấm Tạm dừng hoặc Hủy job đang chạy trước.
+              </>
+            )}
+          </div>
+        )}
+        {!autoJobStartBlocked && maxConcurrentAutoJobs > 1 && activeAutoJobsCount > 0 && (
+          <div className="w-full rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+            <strong>Bản Full · Chạy nhiều phiên cùng lúc:</strong> Đang chạy song song{" "}
+            <strong>
+              {activeAutoJobsCount}/{maxConcurrentAutoJobs}
+            </strong>{" "}
+            phiên Auto Pipeline — bạn có thể dán thêm link và bấm chạy phiên mới ngay mà không cần đợi phiên cũ xong.
           </div>
         )}
       </div>
@@ -1392,10 +1432,17 @@ export function AutoPipelineRunner({
       <div className="grid gap-4 xl:grid-cols-[260px_1fr]">
         {/* Left: Auto Job History */}
         <div className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-3.5">
-          <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Lịch sử Auto ({jobs.length})
-            </span>
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Lịch sử Auto ({jobs.length})
+              </span>
+              {activeAutoJobsCount > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  {activeAutoJobsCount} chạy
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => void queryClient.invalidateQueries({ queryKey: ["studio-auto-jobs"] })}
@@ -1599,7 +1646,7 @@ export function AutoPipelineRunner({
                   {activeJob.status === "paused" && (
                     <button
                       type="button"
-                      disabled={resumeJobMutation.isPending || anyStudioJobActive}
+                      disabled={resumeJobMutation.isPending || autoJobStartBlocked}
                       onClick={() =>
                         resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: false })
                       }
@@ -1616,7 +1663,7 @@ export function AutoPipelineRunner({
                     activeJob.completed_items < activeJob.total_items && (
                       <button
                         type="button"
-                        disabled={resumeJobMutation.isPending || anyStudioJobActive}
+                        disabled={resumeJobMutation.isPending || autoJobStartBlocked}
                         onClick={() =>
                           resumeJobMutation.mutate({ jobId: activeJob.id, retryFailed: true })
                         }
